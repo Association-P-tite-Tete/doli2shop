@@ -1,0 +1,2305 @@
+# ========================================================================
+# Translation file for Shopify Integration module
+# copyright   2022-2025 Robert Steinbacher<robert.steinbacher@xivtech.de>
+# copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
+# copyright   2024-2025 P'tite Tête <shopifyintegration@ptitetete.com>
+# ========================================================================
+
+# Module label
+ModuleShopifyIntegrationName = Shopify Integration
+
+# Rights (permissions) - Story 54-2
+Doli2ShopRightRead = Read objects of Doli2Shop
+Doli2ShopRightWrite = Create/Update objects of Doli2Shop
+Doli2ShopRightDelete = Delete objects of Doli2Shop
+Doli2ShopRightApiRead = Read module state via REST API
+Doli2ShopRightApiOperate = Trigger sync actions via REST API
+
+# Admin page
+Settings = Settings
+OrderConfiguration = Order Configuration
+ShopifyConfiguration = Shopify Configuration
+SyncSettings = Synchronization Settings
+ShippingMethodsMapping = Shipping Methods Mapping
+
+# Configuration
+CompleteSettingsFirstToAccessOtherTabs = Please authenticate with Shopify first, then complete and save the configuration to access other tabs.
+ShopifyStoreHostname = Shopify Store Hostname
+ShopifyAccessToken = Shopify Access Token
+ShopifyApiKey = Shopify API Key
+ShopifyApiSecretKey = Shopify API Secret Key
+DolibarrProductCategory = Dolibarr Product Category
+SelectProductCategory = Select a product category
+ShopifyVendor = Shopify Vendor
+MaxOrdersPerSync = Orders per pagination batch
+ProductsPerCronUpdate = Products Per Cron Update
+MissingRequiredModules = Missing required Dolibarr modules
+PleaseActivateModulesFirst = Please activate these modules before configuring Shopify integration.
+GoToModulesPage = Go to modules page
+UseVirtualStock = Use Virtual Stock for Shopify
+UseVirtualStockHelp = Sends the virtual stock (actual stock - customer orders + supplier orders) to Shopify instead of the real stock. Recommended to avoid overselling.
+
+# Order
+OrderPrefix = Order Prefix
+DeliveryDelay = Delivery Delay
+WorkingDays = Working Days
+CalendarDays = Calendar Days
+OrderOrigin = Order Origin
+PaymentTerms = Payment Terms
+SyncNonPaidOrders = Sync non-paid orders
+SyncNonPaidOrdersHelp = Enable this option to also synchronize orders that don't have the "Paid" status in Shopify (useful for Ankorstore and other marketplaces with deferred payment). By default, only orders with "Paid" status are synchronized. This setting applies to ALL import paths: Shopify webhooks (create, update, paid), automatic catch-up and historical import.
+AutoCreateInvoice = Automatically create draft invoice
+AutoCreateInvoiceHelp = Automatically creates a draft invoice in Dolibarr for each imported Shopify order. The invoice is linked to the order and remains in draft status for manual validation.
+AutoValidateInvoice = Automatically validate invoice
+AutoValidateInvoiceHelp = Automatically validates the invoice after creation (invoice moves from draft to validated and receives an official number). Requires "Automatically create draft invoice" to be enabled. Disable to keep invoices in draft and validate manually.
+# Story 12.2: Differentiate orders/create and orders/paid
+# Story 12.3: Automatic payment creation from Shopify
+AutoCreatePayment = Automatically create payment
+AutoCreatePaymentHelp = Automatically creates a Dolibarr payment when an orders/paid webhook is received from Shopify. The payment is linked to the invoice, recorded in the bank if the Bank module is active, and the invoice is marked as paid. Requires "Automatically create draft invoice" and "Automatically validate invoice" to be enabled.
+AutoCreateExpedition = Automatically create shipment
+AutoCreateExpeditionHelp = Automatically creates a shipment in Dolibarr when a Shopify order is marked as fulfilled. The shipment is validated and tracking information is recorded.
+AutoCloseOrder = Automatically close orders
+AutoCloseOrderHelp = Closes the Dolibarr order when all lines are fully shipped. Enabled by default. If disabled, the order remains in "Partially shipped" status even when all lines are delivered.
+# Keys reserved for Epic 3 (admin log viewer) — used in structured log messages
+DefaultShippingMethod = Default Shipping Method
+DefaultShippingMethodHelp = This shipping method will be used for orders when no specific mapping is found.
+AddShippingMapping = Add shipping mapping
+ShippingMappingSaved=Shipping mapping saved
+ShippingProduct = Shipping Service Product
+ShippingProductIdHelp = Product used to add shipping costs as a line item in orders
+TipProduct = Tip Service Product
+TipProductIdHelp = Product used to add tips as a line item in orders (voluntary tips from Shopify customers)
+DefaultWarehouse = Default Warehouse
+DefaultDeliveryDays = Default Delivery Days
+DefaultDeliveryDaysHelp = Number of days to add to order date to calculate expected delivery date
+OrderBankAccount = Order Bank Account
+OrderBankAccountHelp = Bank account for payments
+DeliveryDelayTypeHelp = Type of days for calculating delivery date (working days exclude weekends and holidays)
+OrderPrefixHelp = Prefix added to Shopify order numbers when creating orders in Dolibarr (e.g., SHOPIFY-)
+OrderOriginHelp = Source channel for orders. Useful for analyzing where orders come from.
+PaymentTermsHelp = Default payment terms applied to orders imported from Shopify
+
+# Helps for configuration fields
+ShopifyStoreHostnameHelp = Your Shopify store URL (e.g., mystore.myshopify.com). Do not include https://
+ShopifyAccessTokenHelp = Access token generated in your Shopify admin panel under Apps > Manage private apps
+ShopifyApiKeyHelp = API key from your Shopify private app. Found in Apps > Manage private apps
+ShopifyApiSecretKeyHelp = API secret key from your Shopify private app. Keep this confidential.
+CredentialsBelongToDefaultStore = These credentials belong to the default store, shared with all secondary stores.
+DolibarrProductCategoryHelp = Products from this category will be synchronized with Shopify
+DolibarrCustomerCategory = Shopify customer category
+DolibarrCustomerCategoryHelp = Dolibarr category to automatically assign to new customers created from Shopify
+
+# v2.2.0: Third-party type mapping B2B/B2C (Story 13.1)
+ThirdPartyTypeMapping = Third-party type mapping B2B/B2C
+TypentWithCompany = Third-party type (company provided)
+TypentWithCompanyHelp = Third-party type automatically assigned when the Shopify order Company field is filled (e.g., Company, Professional). Select "Do not set" to disable.
+TypentWithoutCompany = Third-party type (no company)
+TypentWithoutCompanyHelp = Third-party type automatically assigned when the Company field is empty or contains only a civility (e.g., Individual). Select "Do not set" to disable.
+DoNotSet = Do not set
+ShopifyLocationIdHelp = Shopify location ID for inventory tracking. Found in Settings > Locations
+ShopifyVendorHelp = Default vendor name to use when exporting products to Shopify
+ShopifyVendorPlaceholder=Select or enter a vendor
+ExistingVendorsFound=existing vendors in Shopify
+
+# Cron Jobs v2.1.6 - Consistent names with module prefix
+Doli2ShopProductsExport=Products Export to Shopify
+Doli2ShopProductsExportDesc=Automatic export of products from Dolibarr to Shopify
+Doli2ShopOrdersHistoricalImport=Historical Orders Import
+Doli2ShopOrdersHistoricalImportDesc=Bulk import of old orders from Shopify based on configured period
+Doli2ShopHistoricalCleanup=Historical Import Cleanup
+Doli2ShopHistoricalCleanupDesc=Automatically disables the historical import CRON once import is complete
+Doli2ShopProductsImport=Shopify Products Import
+Doli2ShopProductsImportDesc=Automatic import of products from Shopify to Dolibarr
+Doli2ShopWebhookHealthCheck=Webhook Health Check
+Doli2ShopWebhookHealthCheckDesc=Checks that all Shopify webhooks are active and automatically recreates missing ones
+Doli2ShopOrdersCatchup=Missed orders catchup
+Doli2ShopOrdersCatchupDesc=Compares recent Shopify orders with Dolibarr and imports missing ones
+Doli2ShopFulfillmentCatchup=Missing expeditions catchup
+Doli2ShopFulfillmentCatchupDesc=Detects fulfilled Shopify orders without Dolibarr expedition and creates them automatically
+Doli2ShopWebhookProcess=Process pending webhooks
+Doli2ShopWebhookProcessDesc=Processes queued Shopify webhook events and purges old processed events
+# Legacy keys (backward compatibility)
+CronJobOrdersSync=Shopify Orders Import
+CronJobProductsSync=Products Export to Shopify
+CronJobOrdersSyncDesc=Automatic import of orders from Shopify to Dolibarr
+CronJobProductsSyncDesc=Automatic export of products from Dolibarr to Shopify
+
+# v2.2.0: OrdersImport CRON keys removed (OrdersCronSection, OrdersCronEnabled, etc.)
+
+# Sync Settings
+MaxOrdersPerSyncHelp = Number of orders retrieved per batch during pagination. Synchronization continues automatically with subsequent batches. Recommended: 10-50.
+ProductsPerCronUpdateHelp = Maximum number of products to sync per cron job execution. Useful for large catalogs. Products whose price changed in Dolibarr go first; up to a third of this number is reserved for other content changes (label, description, photos), oldest first, and up to half of the rest for products with variants, so that simple products cannot starve them.
+
+# Order settings help
+DeliveryDelayHelp = Number of days between order and expected delivery date
+
+# Payment configuration
+PaymentMethodsMapping = Payment Methods Mapping
+PaymentMappingSaved = Payment mapping saved
+AddPaymentMapping = Add payment mapping
+ShopifyPaymentMethod = Shopify Payment Method
+DolibarrPaymentMethod = Dolibarr Payment Method
+
+# Product configuration and sync settings
+SyncProductPrices=Synchronize Prices
+SyncProductDescriptions=Synchronize Descriptions
+SyncProductImages=Synchronize Images
+SyncProductStocks=Synchronize Stocks
+SyncProductAttributes=Synchronize Attributes
+SyncProductCollections=Synchronize Collections
+SyncProductPricesHelp=Enable to sync product prices from Dolibarr to Shopify
+SyncProductDescriptionsHelp=Enable to sync product descriptions from Dolibarr to Shopify
+SyncProductImagesHelp=Enable to sync product images from Dolibarr to Shopify
+SyncProductStocksHelp=Enable to sync product stock levels from Dolibarr to Shopify
+SyncProductAttributesHelp=Enable to sync product variants/attributes from Dolibarr to Shopify
+SyncProductsOnlyActive=Only push "For Sale" products
+SyncProductsOnlyActiveHelp=Creation only: a product not marked "For Sale" in Dolibarr will not be created on Shopify. A product already present on Shopify keeps being synced and switched to draft if it goes out of sale — this filter never removes an already pushed product.
+SyncProductCollectionsHelp=Automatically create Shopify collections from Dolibarr categories
+SyncCollectionsDirection=Collections sync direction
+SyncCollectionsDirectionHelp=Choose synchronization direction: Dolibarr to Shopify, Shopify to Dolibarr or bidirectional
+SyncCollectionsConflictResolution=Conflict resolution
+SyncCollectionsConflictResolutionHelp=In bidirectional mode, choose which source has priority in case of conflicts
+CollectionsSalesChannels=Sales channels for collections
+CollectionsSalesChannelsHelp=Select the sales channels where new collections should be automatically published
+CollectionsSalesChannelsNote=Collections will be automatically published to selected channels when created
+NoSalesChannelsAvailable=No sales channels available
+ConfigureShopifyConnectionFirst=Configure Shopify connection first to see available sales channels
+Bidirectional=Bidirectional
+DolibarrPriority=Dolibarr priority
+ShopifyPriority=Shopify priority
+NewestWins=Newest wins
+
+# Collections mapping interface
+CollectionsMappingManagement=Collections-Categories Mapping Management
+ImportCollectionsFromShopify=Import collections from Shopify
+ResolveAllConflicts=Resolve all conflicts
+CleanupOrphanedMappings=Cleanup orphaned mappings
+ConflictsDetected=%s conflicts detected
+ErrorDeletingMapping=Error deleting mapping
+CollectionsImported=Collections imported: %s created, %s updated, %s skipped
+ConflictsResolved=Conflicts resolved: %s out of %s
+OrphanedMappingsCleaned=%s orphaned mappings cleaned
+DolibarrCategory=Dolibarr Category
+ShopifyCollection=Shopify Collection
+LastSyncDate=Last synchronization
+SyncStatus=Status
+NoMappingsFound=No mappings found
+CategoryNotFound=Category not found
+NotSet=Not set
+Never=Never
+Active=Active
+Deleted=Deleted
+ConfirmDeleteMapping=Are you sure you want to delete this mapping?
+DeletionConflict=Deletion conflict
+ModificationConflict=Modification conflict
+ItemDeleted=item deleted
+ImportCollectionsHelp=Imports all Shopify collections and creates corresponding categories in Dolibarr
+ResolveConflictsHelp=Automatically resolves all conflicts according to the configured strategy
+CleanupOrphanedHelp=Removes mappings for which Shopify collections no longer exist
+InventoryPolicyContinueSelling=Continue selling when out of stock
+InventoryPolicyContinueSellingHelp=Allow customers to order products even when stock is zero. If disabled, Shopify will automatically stop sales when stock reaches zero.
+ProductSyncOptions=Product Synchronization Options
+SelectAllOptions=Select All
+UnselectAllOptions=Unselect All
+ProductSyncOptionsSaved=Product synchronization options saved
+PriceLevel = Price Level
+PriceLevelHelp = Select which price level to use when synchronizing prices with Shopify (if multi-price module is enabled)
+SyncOptionsNote = Note: Only the options you select here will be synchronized. Deselected options will not be updated in Shopify even if they change in Dolibarr.
+
+# Setup guide
+ProductSyncExplanation = Configure which product data should be synchronized with Shopify.
+
+# Dolibarr API Diagnostic (v2.0.31)
+DolibarrApiDiagnostic = Dolibarr API Verification
+Unauthorized = Unauthorized (401)
+ModuleDisabled = Module disabled
+
+# API Module Status
+ApiModuleStatus = API/Web Services module status (API exposed by Doli2Shop)
+ApiModuleEnabled = API/Web Services module enabled — required for the API exposed by Doli2Shop
+ApiModuleDisabled = API/Web Services module disabled
+ApiModuleDisabledHelp = The Dolibarr API/Web Services module must be enabled in Configuration > Modules for the API exposed by Doli2Shop (used by third-party applications) to work. Unrelated to product/category image synchronization, which uses direct disk access. Search for "API" and enable the "API/Web services (APIs REST - dol/api/index.php)" module.
+
+# API Endpoint Details
+
+# Story 56.1: real product photo diagnostic (replaces the old documents/documents_download test against the company logo)
+DiagProductPhotoOldPathLabel = Product photo path (real test)
+DiagProductPhotoOldPathValue = Old format detected (PRODUCT_USE_OLD_PATH_FOR_PHOTO=1)
+DiagProductPhotoOldPathHelp = Your product photos are stored in the old Dolibarr directory format. The module still finds them (direct access tries both formats), but this setting remains a frequent source of confusion — see docs/troubleshooting/IMAGES_FAQ.md for the migration procedure.
+DiagProductPhotoTestLabel = Real product image retrieval test
+DiagProductPhotoTestSkipped = Skipped
+DiagProductPhotoTestSkippedHelp = No product with at least one photo (indexed in the database OR present on disk) was found in a sample of 50 products in this Dolibarr installation. This test cannot run until at least one product has a photo.
+DiagProductPhotoDiskOnlyValue = Photos found on disk, not indexed (product %s)
+DiagProductPhotoDiskOnlyHelp = At least one product has photos on disk with no matching row in llx_ecm_files — they will NEVER be synced to Shopify until the index is rebuilt. Common cause: a migration, a backup restore, or files dropped outside the Dolibarr interface. Fix: reindex the product documents in Dolibarr (or re-upload the photo via the product sheet).
+DiagProductPhotoTestProductLabel = Tested product (image diagnostic)
+DiagProductPhotoUnexpectedError = Unexpected error
+
+# Story 57-4: product photo diagnostic via DIRECT ACCESS (DolibarrDirectFileResolver), replaces the self REST API replay (Story 56.1)
+DiagProductPhotoDirLabel = Resolved product photos directory
+DiagProductPhotoDirUnresolvedValue = Not resolved
+DiagProductPhotoDirUnresolvedHelp = The product photo storage directory (multidir_output) could not be resolved. Check the Products module configuration in Dolibarr (Setup > Modules > Products).
+DiagProductPhotoDirNotFoundValue = Directory not found on disk
+DiagProductPhotoDirNotFoundHelp = The resolved directory does not exist on the server. Check the Dolibarr document storage path (multidir_output) and available disk space.
+DiagProductPhotoDirNotReadableValue = Directory not readable
+DiagProductPhotoDirNotReadableHelp = The directory exists but the PHP process does not have read permission. Common on shared hosting: check the directory permissions (chmod) and its owner.
+DiagProductPhotoFileMissingOnDiskValue = %s indexed image(s), 0 found on disk
+DiagProductPhotoFileMissingOnDiskHelp = The product has images indexed in the database (llx_ecm_files) but no matching file is present on disk. Likely database/disk desynchronization — check whether a backup/restore omitted the files, or the disk was purged.
+DiagProductPhotoNoIndexedImagesValue = No image indexed for this product
+DiagProductPhotoNoIndexedImagesHelp = The directory is accessible but no image is indexed for this product. Normally unexpected here (the tested product was selected because it has an indexed image) — report this case if it persists.
+DiagProductPhotoOkValue = %s image(s) found on disk
+DiagProductPhotoOkHelp = The module successfully listed this product's images directly from disk, without going through the Dolibarr REST API.
+DiagProductPhotoResultLabel = Product photo diagnostic result
+DiagProductPhotoReadLabel = Real binary read (end-to-end test)
+DiagProductPhotoReadOkValue = %s byte(s) read successfully
+DiagProductPhotoReadHelp = The module successfully read the binary content of a product image directly from disk.
+DiagProductPhotoReadFailedValue = Read failed
+DiagProductPhotoReadFailedHelp = The image was listed but its binary read failed. Check the read permissions on the file itself.
+DiagProductPhotoEntityMismatchLabel = Entity of the tested product
+DiagProductPhotoEntityMismatchValue = Entity %s (current entity: %s) — multi-company installation
+
+# Story 57-4 (AC3): category counterpart of the direct-access photo diagnostic
+DiagCategoryPhotoTestLabel = Real category image retrieval test
+DiagCategoryPhotoTestSkipped = Skipped
+DiagCategoryPhotoTestSkippedHelp = No category with at least one photo was found in the sample checked (first 50 categories of the current entity). This test cannot run until a category has a photo within this sample.
+DiagCategoryPhotoTestCategoryLabel = Tested category (image diagnostic)
+DiagCategoryPhotoDirLabel = Resolved category photos directory
+DiagCategoryPhotoDirUnresolvedValue = Not resolved
+DiagCategoryPhotoDirUnresolvedHelp = The category photo storage directory (multidir_output) could not be resolved. Check the Categories module configuration in Dolibarr.
+DiagCategoryPhotoDirNotFoundValue = Directory not found on disk
+DiagCategoryPhotoDirNotFoundHelp = The resolved directory does not exist on the server. Check the Dolibarr document storage path and available disk space.
+DiagCategoryPhotoDirNotReadableValue = Directory not readable
+DiagCategoryPhotoDirNotReadableHelp = The directory exists but the PHP process does not have read permission. Common on shared hosting: check the directory permissions (chmod) and its owner.
+DiagCategoryPhotoNoImagesValue = No image found for this category
+DiagCategoryPhotoOkValue = %s image(s) found on disk
+DiagCategoryPhotoOkHelp = The module successfully listed this category's images directly from disk, without going through the Dolibarr REST API.
+DiagCategoryPhotoResultLabel = Category photo diagnostic result
+DiagCategoryPhotoReadLabel = Real binary read (end-to-end test)
+DiagCategoryPhotoReadOkValue = %s byte(s) read successfully
+DiagCategoryPhotoReadHelp = The module successfully read the binary content of a category image directly from disk.
+DiagCategoryPhotoReadFailedValue = Read failed
+DiagCategoryPhotoReadFailedHelp = The image was listed but its binary read failed. Check the read permissions on the file itself.
+DiagCategoryPhotoEntityMismatchLabel = Entity of the tested category
+DiagCategoryPhotoEntityMismatchValue = Entity %s (current entity: %s) — multi-company installation
+DiagCategoryPhotoUnexpectedError = Unexpected error
+
+# Cron setup
+
+# Auto update check
+
+# Order management
+
+# New translations for unified interface
+SyncOverview=Synchronization Overview
+ProductsWithVariants=Products with Variants
+SynchronizedProducts=Synchronized Products
+TotalProducts=Total Products
+
+# Test orders
+
+# Permissions
+
+# Tabs
+ProductSynchronization=Product Sync
+
+# Sync messages
+SyncInProgress=Synchronization in progress...
+NoProductsToSync=No products to synchronize
+
+# Status
+
+# Errors
+ErrorDatabaseQuery = Database query error
+
+# New features v2.0.23 for about.php
+
+# GraphQL queries
+
+# Success messages
+SetupSaved=Configuration saved
+
+SetupSavedPartially=%s webhook(s) updated, %s failed. The webhooks reported in error above were left unchanged — the others were applied.
+SetupNoWebhookChangeApplied=No webhook change could be applied. The errors are detailed above; the page's general settings were saved.
+WebhookCreateLockTimeout=Webhook synchronization is already in progress by another process (admin page or scheduled task), please try again in a few moments.
+WebhookTopicVerificationUnavailable=Could not reach Shopify to verify the state of webhook %s: this setting was not applied. Please try again in a few moments.
+SetupSavedWithUnverifiableTopics=%s webhook(s) applied, %s unverifiable: the module could not reach Shopify to confirm their state, these settings were not applied. Please try again.
+SetupSavedPartiallyWithUnverifiableTopics=%s webhook(s) updated, %s failed, %s unverifiable: the module could not reach Shopify to confirm their state, these settings were not applied.
+SetupNoWebhookChangeAppliedWithUnverifiableTopics=No webhook change could be applied, and %s topic(s) could not be verified with Shopify (settings not applied). The errors are detailed above.
+
+MappingDeleted=Mapping deleted
+
+# Stock management
+
+# About page
+ProductSync = Product Synchronization
+OrderSync = Order Synchronization
+TechnicalFeatures = Technical Features
+ConfigurableProductSync = Configurable product synchronization
+MultiLevelPricing = Multi-level pricing support
+VariantSupport = Full variant support
+ImageSync = Image synchronization
+StockSync = Stock synchronization
+AutoOrderImport = Automatic order import
+CustomerCreation = Customer creation
+InvoiceGeneration = Invoice generation
+TipHandling = Tip handling
+StatusSync = Status synchronization
+MultiEntitySupport = Multi-entity support
+AdvancedLogging = Advanced logging
+CronAutomation = Cron automation
+FlexibleMapping = Flexible mapping
+APIIntegration = API integration
+WhatsNew = What's New
+Support = Support & Resources
+Website = Website
+Documentation = Documentation
+
+# Product search
+Searching = Searching...
+NoProductsFound = No products found
+SearchError = Search error
+TypeAtLeast2CharsToSearch = Type at least 2 characters to search
+Variants = Variants
+
+# Product
+
+# Product list preview
+ManualSyncIgnores24hDelay=Manual synchronization ignores 24h delay and forces updates
+
+# Setup guide missing translations
+
+# Setup guide hierarchy sections
+FoundProducts=Found products
+
+# Import/Export
+
+# Logs
+
+# Additional
+Actions = Actions
+Save = Save
+Cancel = Cancel
+Delete = Delete
+Add = Add
+Create = Create
+Yes = Yes
+No = No
+Confirm = Confirm
+Next = Next
+Previous = Previous
+
+# Diagnostic interface improvements v2.0.27
+ShopifyScopeStatus=Permissions status
+ScopeProducts=Products
+ScopeCustomers=Customers
+ScopeOrders=Orders
+ScopeInventory=Inventory
+ScopeShipping=Shipping
+ScopeLocations=Locations
+RequiredScope=Required
+OptionalScope=Optional
+ScopePresent=Present
+ScopeMissing=Missing
+ScopeGranted=Granted
+ScopeNotGrantedOptional=Not granted (optional)
+DiagnosticSummary=Diagnostic Summary
+Permission=Permission
+ExportDiagnosticJSON=Export Diagnostic (JSON)
+Optional = Optional
+Enabled = Enabled
+Disabled = Disabled
+Inactive = Inactive
+All = All
+None = None
+
+# Import instructions
+# ========================================================================
+# How to properly update this configuration file:
+# 
+# 1. Do not change the keys on the left side of the "=" sign.
+# 2. Only modify the text on the right side of the "=" sign.
+# 3. The translation must be in English
+#
+# To modify an existing translation:
+# 1. Locate the line containing the key to modify
+# 2. Modify only the part after the "=" sign
+#
+# Example:
+# SHOPIFY_API_KEY = Shopify API Key
+#
+# Note: Lines starting with "#" are comments and are ignored.
+
+# Purge button
+# Maintenance
+Maintenance=Maintenance
+PurgeSyncTable = Purge synchronization table
+ConfirmPurgeSyncTable = Are you sure you want to purge the synchronization table?<br><br>This action will delete all mappings between Dolibarr and Shopify products.<br><br>Products will need to be resynchronized during the next execution.
+SyncTablePurged = Synchronization table purged (%s records deleted)
+ErrorPurgingSyncTable = Error while purging synchronization table
+PurgeSyncTableHelp=Remove the mappings of the displayed store to force its complete resynchronization (with no store configured: all mappings). Other stores are not modified.
+PurgeSpecificProduct=Purge Specific Product
+PurgeProduct=Purge
+PleaseSelectProduct=Please select a product
+SearchProductByRef=Search by reference
+PurgeSpecificProductHelp=Select a product to remove from the synchronization table of the displayed store. All its variants will also be removed. Other stores are not modified.
+ConfirmPurgeProduct=Are you sure you want to purge product
+AndItsVariants=and its variants?
+ProductSyncPurged=Product %s and %s entries purged from synchronization table
+ConfirmPurgeSyncTableStore = Are you sure you want to purge the synchronization table of the store "%s"?<br><br>This action will delete the mappings between Dolibarr and Shopify products for this store only. Other stores are not modified.<br><br>Products of this store will need to be resynchronized during the next execution.
+SyncTablePurgedStore = Synchronization table purged for store %s (%s records deleted)
+ProductSyncPurgedStore=Product %s and %s entries purged from synchronization table (store %s)
+PurgeProductStoreScopeNote=Only the mappings of the store "%s" will be deleted.
+PurgeStoreUnknown=Unknown store or outdated form: nothing was deleted. Reload the page and try again.
+ProductNotFound=Product %s not found
+ProductRefRequired=Product reference is required
+PurgeAllProducts=Purge All Products
+ForceResyncProductImages=Force full image resync
+ForceResyncProductImagesUseSameSearch=Uses the product selected above. Only clears this product's image memory and immediately resends all its photos to Shopify — the product mapping is not touched.
+ForceResyncProductImagesHelp=Use this when a product's images have disappeared on Shopify (product or media deleted, recreated, or restored from backup) even though synchronization reports no error: this product's image memory is cleared and all its photos are immediately resent.
+ConfirmForceResyncProductImages=Force full image resync for product
+ProductImagesResyncForced=Full image resync forced for product %s
+ProductImagesResyncFailed=Forcing an image resync for product %s synchronized nothing (no Shopify mapping for this store, or an internal error) — see logs for details
+
+# Missing translations for setup_guide.php
+ShopifyPattern = Shopify Pattern
+Description = Description
+
+# Step 1: Create Shopify Private App
+
+# Manual Synchronization
+
+# ========================================================================
+
+# Price configuration
+PricePriorityTTC=Prioritize stored VAT-inclusive prices
+PricePriorityTTCHelp=If enabled, uses stored VAT-inclusive prices in priority instead of recalculating VAT-exclusive+VAT (fixes rounding issues)
+
+# About page v2.0.22
+
+# Setup Guide - Cron Activation
+
+# Setup Guide - Module Update
+Diagnostic=Diagnostic
+
+# Manual Sync
+ManualSync=Manual Sync
+ManualProductSync=Manual Product Synchronization
+SyncStatistics=Synchronization Statistics
+ManualSyncWarning=Warning: Manual synchronization may take time depending on the number of products.
+SyncDirection=Synchronization Direction
+SelectSyncDirection=Select synchronization direction
+DolibarrToShopify=Dolibarr to Shopify
+ShopifyToDolibarr=Shopify to Dolibarr
+AllStatuses=All Statuses
+FilterByReference=Filter by Reference
+ProductRefOrBarcode=Product reference or barcode
+Info=Information
+SyncInfoDolibarrToShopify=Synchronizes products from Dolibarr to your Shopify store
+SyncInfoFilters=Use filters to synchronize only specific products
+StartSync=Start Synchronization
+PleaseSelectSyncDirection=Please select a synchronization direction
+ErrorSync=Error during synchronization
+
+# General
+Loading=Loading
+
+# Historical Order Import (v2.0.24)
+HistoricalOrdersImport=Historical Orders Import
+EnableHistoricalImport=Enable historical import
+EnableHistoricalImportHelp=Allows automatic import of previous Shopify orders during the next CRON execution. Automatically unchecks after successful import to prevent duplicates.
+HistoricalImportStartDate=Import start date
+HistoricalImportStartDateHelp=Date from which to import historical orders (leave empty to import from beginning). This date is never updated automatically: it is the resume point (shown above, distinct from this date) that advances on each CRON run.
+HistoricalImportResumeDateAdvancedWarning=The current resume point (%s) is older than the new start date (%s): it has been advanced to match it — orders between these two dates will not be imported.
+HistoricalImportEndDate=Import end date
+HistoricalImportEndDateHelp=Date until which to import historical orders (leave empty to import until today)
+HistoricalImportActivatedAndReset=Historical import activated - Counters and status reset for new import
+HistoricalImportStatistics=Import statistics
+HistoricalImportStatisticsHelp=Shows the number of orders imported compared to total expected during last historical import
+HistoricalImportNoData=No import data available
+HistoricalImportCompleted=Historical import completed
+HistoricalImportCompletedHelp=Indicates if historical import has been performed. Once completed, only new orders will be imported
+
+# CRON Auto-activation (v2.0.24)
+CronAutomaticallyActivated=CRON tasks automatically activated: %s
+CronAutomaticallyDeactivated=CRON tasks automatically deactivated: %s
+
+# About page v2.0.24 features
+
+# Setup Guide - Historical Import  
+HowItWorks=How it works
+
+# About page v2.0.26 features
+
+# Rights Check page - v2.0.27
+UserRightsCheck=User Rights Check
+
+# Automatic API and rights tests
+ShopifyConnectionTest=Shopify Connection Test
+ShopifyConnectionSuccess=Shopify connection successful
+ShopifyConnectionFailed=Shopify connection failed
+ShopInfo=Shop Information
+DiagnosticDescription=Automatic verification of configuration, migration, Shopify API connection and user rights
+
+# User rights translations
+RightsSummary=Rights Summary
+RightsTotal=Total Rights
+RightsActive=Active Rights
+RightsMissing=Missing Optional Rights
+RightsCritical=Missing Critical Rights
+Orders=Orders
+Bills=Bills
+ThirdParties=Third Parties
+GenerateRightsSQL=Generate Rights SQL
+ShowRightsInstructions=Show Instructions
+
+# Specific user rights
+Read=Read
+CronJobs=CRON Jobs
+
+# Shopify sales channels translations (v2.0.33)
+ChannelOnlineStore=Online Store
+ChannelPointOfSale=Point of Sale
+ChannelGoogleYouTube=Google & YouTube
+ChannelInbox=Inbox
+ChannelFacebookInstagram=Facebook & Instagram
+ChannelShopApp=Shop App
+ChannelBuyButton=Buy Button
+
+# Shopify scopes categories translations (v2.0.33)
+ScopeFulfillment=Order fulfillment
+ScopeChannels=Sales channels
+ScopeFiles=Files
+
+# File scopes specific for fileCreate workflow (v2.0.34)
+
+# Parent categories translations v2.0.34
+IncludeParentCategories=Automatically include parent categories
+IncludeParentCategoriesHelp=Automatically adds the product to parent collections in Shopify when associated with a child category in Dolibarr
+
+# Support System (v2.0.34)
+SupportSerialNumber=Support Serial Number
+SupportValidationEnabled=Support validation enabled
+SupportCacheEnabled=Validation cache enabled
+SupportStatus=Support Status
+SupportValidity=Support validity
+SupportValid=Support valid
+SupportInvalid=Support invalid
+SupportUnverifiedStale=Support not recently verified
+SupportValidationFailed=Support validation failed
+
+# Support System - Additional translations v2.0.34
+SupportEmail=Support email
+Total=Total
+Expired=Expired
+SerialNumber=Serial number
+Status=Status
+
+# Support System - FIX #150 v2.1.2 - Purchase email priority
+SupportPurchaseEmail=Purchase Email
+NoPurchaseEmailConfigured=No purchase email configured
+SupportExpiryDate=Support Expiry Date
+NotConfigured=Not configured
+
+# v2.0.34 - Support system enhancements
+
+# About page - What's New section
+
+# Version 2.1.1
+
+# About page - What's New v2.1.2 (2025-10-16)
+
+# Version 2.1.0
+
+
+# v2.1.1 - Multi-duration licenses
+
+
+
+# FIX #141 v2.1.2 - Automatic historical import CRON
+HistoricalImportDisabled=Automatic historical import disabled
+
+# FIX #147 v2.1.2 - Consistent product synchronization statistics
+ProductsNotSynced=Products NOT Synced
+SimpleProductsNotSynced=simple products not synced
+ProductsWithVariantsNotSynced=products with variants not synced
+VariantsConcerned=variants concerned
+ProductsAlreadySynced=Products ALREADY Synced
+SyncFailures=Sync Failures
+CheckLogsOrRetrySync=Check logs for more details or retry manual synchronization
+
+# FIX #146 v2.1.2 - Service search in product purge
+ProductType=Product Type
+ProductsAndServices=Products and Services
+ProductsOnly=Products only
+ServicesOnly=Services only
+
+# Version 2.1.3 - What's New
+
+# Version 2.1.5 - Address contact history system + Pickup points + Raw metafields traceability
+
+# Configuration v2.1.5
+
+# Address contact system
+
+# Pickup points
+
+# Raw metafields
+
+# Technical logs v2.1.5
+
+# Errors v2.1.5
+
+# User messages v2.1.5
+
+# Installation Doli2Shop App (v2.1.5)
+
+# =============================================
+# Import products Shopify → Dolibarr (v2.1.6)
+# =============================================
+
+# Titles and navigation
+
+# Status messages
+
+# CRON configuration
+
+# Manual import
+
+# Products table
+
+# Logs and debug
+
+# CRON v2.1.6
+NoSynchronization=No synchronization
+NoSynchronizationHelp=Product synchronization is disabled
+ConformToConfig=matches configuration
+CronConfigNone=Configuration correct: product synchronization disabled
+CronConfigImportOnly=Configuration correct: import Shopify → Dolibarr only
+CronConfigExportOnly=Configuration correct: export Dolibarr → Shopify only
+CronConfigBoth=Configuration correct: bidirectional synchronization active
+
+# Extrafields Import v2.1.6
+ShopifyTagsExtrafield=Shopify Tags
+ShopifyVendorExtrafield=Shopify Vendor
+
+# Sync Options v2.1.6
+SyncDirectionConfiguration=Synchronization Direction Configuration
+SyncOptionsTab=Sync Directions
+SyncDirectionExplanation=Configure the synchronization direction for each data type between Dolibarr and Shopify
+OutboundOrderPaymentShippingNotImplementedWarning=Dolibarr → Shopify is not implemented yet for orders, payments and shipments: the corresponding Shopify API layer does not exist yet. A setting that includes this direction is saved but currently has no effect. Shopify → Dolibarr, on the other hand, is fully operational.
+StocksDirectionDefaultChangedNotice=As of version 2.5.4, the default STOCK direction is "Dolibarr to Shopify" (instead of "Both directions" previously): Dolibarr is now treated as the source of truth for stock (restocking, production, inventory adjustments), and Shopify no longer writes to it by default. This change only applies if no setting was ever explicitly saved on this screen for stock. To revert to the previous behavior, select "Both directions" below and save.
+OutboundNotImplementedHelp=⚠ Dolibarr → Shopify direction not implemented yet: this setting currently has no effect (see the warning above).
+OutboundNotImplementedBothHelp=Shopify → Dolibarr direction is active. Dolibarr → Shopify is not implemented yet: that half of the setting currently has no effect (see the warning above).
+SynchronizationType=Synchronization Type
+Direction=Direction
+BothDirections=Bidirectional
+ShopifyToDolibarrHelp=Data is synchronized from Shopify to Dolibarr only
+DolibarrToShopifyHelp=Data is synchronized from Dolibarr to Shopify only
+BothDirectionsHelp=Data is synchronized in both directions
+StocksShopifyToDolibarrHelp=Shopify stock overwrites Dolibarr stock: Dolibarr follows what Shopify reports, in this direction only
+StocksDolibarrToShopifyHelp=Dolibarr stock overwrites Shopify stock: Shopify follows what Dolibarr reports, in this direction only
+StocksBothDirectionsHelp=Both directions are active: a Shopify inventory webhook writes a stock movement directly into Dolibarr, and a Dolibarr-side update is pushed back to Shopify
+SyncProductsDirection=Products Synchronization
+SyncOrdersDirection=Orders Synchronization
+SyncPaymentsDirection=Payments Synchronization
+SyncShippingDirection=Shipping Synchronization
+SyncStocksDirection=Stocks Synchronization
+ConflictResolutionStrategy=Conflict Resolution Strategy
+ShopifyWins=Shopify Priority
+DolibarrWins=Dolibarr Priority
+OldestWins=Oldest Wins
+ManualResolution=Manual Resolution
+ShopifyWinsHelp=In case of conflict, the Shopify version is kept
+DolibarrWinsHelp=In case of conflict, the Dolibarr version is kept
+NewestWinsHelp=In case of conflict, the most recent version is kept
+OldestWinsHelp=In case of conflict, the oldest version is kept
+ManualResolutionHelp=In case of conflict, manual intervention is required
+SyncOptionsDependencies=Options Dependencies
+PaymentsSyncRequiresOrders=Payment synchronization requires order synchronization
+ShippingSyncRequiresOrders=Shipping synchronization requires order synchronization
+
+# Maintenance v2.1.6
+
+# Diagnostic v2.1.6
+CronDuplicatesCleanedSuccess=%s duplicate CRON(s) successfully removed
+NoCronDuplicatesToClean=No duplicate CRONs to clean
+ErrorCleaningCronDuplicates=Error cleaning duplicate CRONs
+CronActivatedSuccess=CRON activated successfully
+ErrorActivatingCron=Error activating CRON
+CronNotFoundOrNotAccessible=CRON not found or not accessible
+InvalidCronId=Invalid CRON ID
+WarningCouldNotFetchSalesChannels=Could not fetch sales channels from Shopify. Configuration will work but sales channels list may be incomplete.
+
+# v2.1.6 - Migration shopifyintegration → doli2shop
+OldModuleFolderDeleted=Old module folder "%s" automatically deleted
+OldModuleFolderDetected=⚠️ Old module folder "%s" detected
+OldModuleFolderInstructions=To finalize the migration, please manually delete the folder: %s
+ManualAction=Manual action required
+
+# Shipping/Payment Mappings v2.1.6
+NoShippingMethodMappingDefined=No shipping method mapping is currently defined.
+RestoreDefaultCarriers=Restore Defaults
+RestoreDefaultCarriersConfirm=Replace current mappings with common French carriers (with shipment matching enabled)?
+# v2.2.0 Story 19.1: Unified shipping mapping
+# v2.2.0 Story 19.3: Auto-detected carriers section
+AutoDetectedCarriersHelp=These shipping modes were automatically created by Doli2Shop when processing Shopify orders. You can associate them with a pattern by clicking "Create mapping".
+CreateMapping=Create mapping
+CreateMappingFromAuto=Create a mapping from this auto-detected carrier
+# v2.2.0 Story 19.4: Wizard mappings integration
+WizardStep2Mappings=Shipping and payment mappings
+WizardMappingsCount=%s mapping(s) configured
+WizardMappingsNone=No mappings configured
+WizardPrefillShippingSuccess=%s default carriers have been pre-configured
+WizardShippingAutoDetectWarning=Shipments will use auto-detection (functional but less precise)
+# v2.2.0 Story 22.1: Shipping rules 2-level model
+ShippingRulesAtOrder=Order-time rules (shipping line title)
+ShippingRulesAtOrderHelp=These rules match the Shopify shipping line title when importing the order.
+ShippingRulesAtFulfillment=Fulfillment-time rules (tracking company)
+ShippingRulesAtFulfillmentHelp=These rules match the carrier (tracking_company) when creating the shipment. If a match is found, it overrides the order-time rule.
+ShippingRulesAutoDetected=Auto-detected carriers
+BuyingPriceSource=Buying price source
+BuyingPriceSourcePMP=WAP (Weighted Average Price)
+BuyingPriceSourceCostPrice=Cost price (fixed cost)
+BuyingPriceSourceHelp=Defines the source of the buying price (pa_ht) on order lines imported from Shopify. WAP uses Dolibarr's calculated average, cost price uses the fixed value entered on the product.
+
+# v2.2.2 Story 24.2: Bundle/gift lines from third-party Shopify apps
+BundleLinesBehavior=Shopify bundle / gift lines
+BundleLinesBehaviorIgnore=Ignore (recommended)
+BundleLinesBehaviorComment=Import as comment
+BundleLinesBehaviorImport=Import as standard line
+BundleLinesBehaviorHelp=Behavior for sub-lines injected by third-party bundle or gift Shopify apps (USH Bundles, Frequently Bought Together, etc.). These lines are identified by the presence of private properties (key prefixed with "_") and are typically priced at 0.00. Recommended: Ignore to keep the Dolibarr order clean.
+
+NoPaymentMethodMappingDefined=No payment method mapping is currently defined.
+ClickAddButtonToCreate=Click the '+' button to add one.
+
+# Module Description v2.2.0
+Doli2ShopDescription=Doli2Shop - Shopify ↔ Dolibarr synchronization with real-time webhooks
+Doli2ShopDescriptionLong=Synchronization module between Dolibarr ERP/CRM and Shopify. Real-time orders via webhooks (creation, payment, shipment). Bidirectional synchronization of products, inventory and customers. Guided 6-step configuration wizard.
+
+# Shipping Methods Warning v2.1.6
+NoDolibarrShippingMethodsAvailable=No Dolibarr shipping methods available
+NoDolibarrShippingMethodsAvailableHelp=You must first enable the "Shipments" module and configure shipping methods in Dolibarr (Setup > Dictionaries > Shipment modes).
+NoDolibarrPaymentMethodsAvailable=No Dolibarr payment methods available
+NoDolibarrPaymentMethodsAvailableHelp=You must configure payment methods in Dolibarr (Setup > Dictionaries > Payment modes).
+
+# Product sync direction v2.1.6
+SyncProductsDirectionHelp=Choose the automatic product synchronization direction between Dolibarr and Shopify
+DolibarrToShopifyOnly=Dolibarr → Shopify only
+ShopifyToDolibarrOnly=Shopify → Dolibarr only
+SyncOptionsDetail=Detailed sync options
+SyncProductsDirectionDolibarrInfo=This direction expects the export CRON active and the import CRON inactive: Dolibarr products are sent to Shopify while the export CRON is active. A CRON that was paused is not re-enabled by saving.
+SyncProductsDirectionShopifyInfo=This direction expects the import CRON active and the export CRON inactive: Shopify products are imported into Dolibarr while the import CRON is active. A CRON that was paused is not re-enabled by saving.
+SyncProductsDirectionBothInfo=This direction expects both CRONs active (bidirectional synchronization). A CRON that was paused is not re-enabled by saving.
+NoSyncDisabled=No synchronization (disabled)
+SyncProductsDirectionNoneInfo=This direction expects both CRONs inactive: no automatic product synchronization.
+CronProductsActivated=Product CRONs enabled: %s
+CronProductsDeactivated=Product CRONs disabled: %s
+DirectionLimitedByConfig=Direction is limited by automatic configuration
+SyncInfoShopifyToDolibarr=Shopify → Dolibarr: Imports new Shopify products into Dolibarr
+ErrorSyncDirectionRequired=Please select a sync direction
+SyncDirectionNotConfigured=⚠️ Product sync direction is not configured. Please select it and save.
+SelectSyncDirectionFirst=Please first select a sync direction
+SyncDirectionNotConfiguredManual=Sync direction is not configured. Please configure it first in the "Product Synchronization" tab.
+ConfigureSyncDirection=Configure direction
+SyncCategoryNotConfiguredManual=No root category is configured. Until it is, the synchronization scope is EMPTY (no products) on this screen, on manual sync and on the scheduled task — never "the entire catalog" by default.
+ConfigureCategoryScope=Configure category
+
+# About Page v2.1.6
+Doli2ShopAbout=About Doli2Shop
+ModuleDoli2ShopDesc=Bidirectional synchronization module between Dolibarr ERP/CRM and Shopify. Automatically synchronize your products, orders, stock levels and customers between both platforms.
+AboutMigrationDoli2Shop=Complete migration to Doli2Shop (new module name)
+AboutSecurityAudit=Complete security audit - Score 9/10
+AboutCronOrdersToggle=Orders CRON activation toggle
+AboutProductImport=Import products from Shopify to Dolibarr
+AboutTablesMigration=Tables migration to new prefix
+AboutDependenciesUpdate=Module dependencies update
+
+# Setup Guide v2.1.6
+SetupGuide=Setup Guide
+
+# Step 1 - Shopify App
+
+# Step 2 - Credentials
+
+# Step 3 - Orders
+
+# Step 4 - Mappings
+
+# Step 5 - CRON
+
+# Step 6 - Test
+RunDiagnostic=Run diagnostic
+
+# Video Tutorials v2.1.6
+VideoTutorials=Video Tutorials
+VideoTutorialsIntro=Learn how to configure Doli2Shop step by step with our video tutorials. Each video covers a specific aspect of the configuration.
+Video1Title=Installation & OAuth Connection
+Video2Title=General Settings
+Video3Title=Order Configuration
+Video4Title=Product Synchronization
+Video5Title=Manual Synchronization
+Video6Title=Support & Diagnostic
+SubscribeYouTube=Subscribe to our YouTube channel
+
+# OAuth Guide v2.1.6
+
+# Quick Links
+
+# Manual Sync Shopify→Dolibarr v2.1.6
+Created=created
+Updated=updated
+ShopifyImportInfo=Import fetches products directly from your Shopify store
+ShopifyImportBatch=Up to 50 products are imported per synchronization
+ShopifyImportNote=Existing products will be updated, new ones will be created
+ShopifyImportCategories=Products will be placed in the configured category
+
+# ========================================================================
+# OAuth v2.1.6
+# ========================================================================
+ShopifyOAuthConnection=Shopify OAuth Connection
+ConnectToShopify=Connect to Shopify
+ReconnectToShopify=Reconnect to Shopify
+ConnectViaOAuth=Connect via OAuth
+ReconnectViaOAuth=Reconnect via OAuth
+ConnectedTo=Connected to
+ConnectedOn=Connected on
+OAuthNotConnected=Not connected - Click the button to connect
+OAuthConnectionSuccessful=OAuth connection successful! Your credentials have been configured automatically.
+OAuthFieldsAutoFilled=These fields have been configured automatically via OAuth. You can modify them manually if needed.
+OAuthConnectionActive=OAuth Connection Active
+ConnectedStore=Connected Store
+ManualConfigurationMode=Manual Configuration Mode - Use OAuth for secure connection
+AlreadyConnectedToShopify=You are already connected to %s
+ReconnectWarning=Reconnecting will replace current credentials. Use this option only if you need to change store or if your token has expired.
+ConnectYourShopifyStore=Connect your Shopify store
+OAuthConnectionDescription=Connect your Shopify store in one click. No need to manually copy API tokens.
+OAuthBenefit1=Automatic credential configuration
+OAuthBenefit2=Secured via OAuth 2.0 protocol
+OAuthBenefit3=Location ID auto-detected
+OAuthStep1=Click the "Connect to Shopify" button
+OAuthStep2=You will be redirected to Shopify to authorize the application
+OAuthStep3=Approve the requested permissions
+OAuthStep4=You will be automatically redirected to Dolibarr with your credentials configured
+OAuthSecurityNote=Your data is secure. The access token is transmitted directly to your Dolibarr installation and is never stored on our servers.
+OAuthMultiStoreWarning=If you have multiple Shopify stores, the last used store may be automatically selected. Log out of Shopify first, then restart the connection to choose the correct store.
+OAuthError=OAuth Error
+OAuthMissingParameters=Missing OAuth parameters
+OAuthInvalidSignature=Invalid OAuth signature
+OAuthPublicKeyUnreachable=Unable to verify the connection: the Doli2Shop server security key is temporarily unreachable. Please try again in a few moments; contact support if the problem persists.
+OAuthPickupTokenExpired=The OAuth pickup token is invalid, already used, or has expired. Please reconnect to Shopify.
+OAuthExpired=OAuth session expired
+OAuthInvalidShop=Invalid shop format
+OAuthStoreFailed=Failed to store credentials
+OAuthSuccess=Successfully connected to %s!
+OAuthShopChangedPurged=Shop change detected (from %s to %s). Sync data has been automatically purged.
+OAuthHttpsRequired=Your Dolibarr is using an insecure HTTP connection. Shopify requires HTTPS for OAuth authentication. Please install an SSL certificate on your server and update $dolibarr_main_url_root in your conf.php file to use https://.
+OAuthTokenReconnectRequired=Shopify reconnection required for store %s: automatic token refresh failed. Click "Reconnect" to restore synchronization.
+StoreTokenMigrationRequiredBadge=Token migration required
+StoreTokenMigrationRequiredHint=This store still uses a non-expiring OAuth token. Shopify will require expiring tokens for all apps by January 1st, 2027. Reconnect via the "Reconnect" button to automatically switch to the new mechanism (no further action needed afterwards).
+
+# ========================================================================
+# OAuth Disconnect v2.1.6
+# ========================================================================
+DisconnectShopify=Disconnect Shopify
+DisconnectShopifyConfirmTitle=Disconnect Confirmation
+CurrentlyConnectedTo=Currently connected to
+DisconnectShopifyWarning=This action will disconnect the store "%s" and permanently delete its synchronized order data.
+DisconnectShopifyNoDefaultStore=Unable to determine the default store: no store is flagged as “default”. Disconnection refused for safety, please contact support before continuing.
+DisconnectWarningCredentials=OAuth credentials will be deleted
+DisconnectWarningOrders=Synchronized order data for this store will be deleted
+DisconnectWarningMappingsKept=Product and collection mappings are not affected and are kept
+DisconnectWarningSecondaryCredentialsUnchanged=This store's own Shopify connection settings are not changed by this action
+DisconnectActionIrreversible=This action is irreversible!
+ConfirmDisconnect=Confirm Disconnect
+ShopifyDisconnectSuccess=Shopify store disconnected successfully. All synchronization data has been deleted.
+ShopifyDisconnectError=Error during disconnection. Please try again.
+
+# ========================================================================
+# License Management v2.1.7 - Dual-Channel Billing
+# ========================================================================
+ShopifyLicenseManagement=License Management
+ExpiresOn=Expires on
+DaysRemaining=Days remaining
+CheckNow=Check Now
+LicenseSource=License Source
+AccessShopifyApp=Access Shopify App
+LicenseExpiredWarning=Your license has expired!
+RenewViaShopify=Renew via Shopify
+LicenseNeverLinkedWarning=No license is linked to this store
+LicenseNeverLinkedDescription=You have not yet linked a Doli2Shop license to this store. Enter your DoliStore serial number to activate it.
+LicenseCheckUnavailableWarning=Unable to verify your license right now
+LicenseCheckUnavailableDescription=Our licensing server did not respond (network issue or maintenance). Nothing is blocked: the check will be retried automatically in a few minutes.
+LicenseGracePeriodWarningTitle=Synchronization will stop soon
+LicenseGracePeriodWarningDescription=Without renewal, all synchronization (including the retrieval of your Shopify orders) will stop on %s. Renew your license to avoid this.
+LicenseExpiresSoon=Your license expires in %s days
+ConfigureLicense=Configure your license to enable all features
+LinkDoliStoreLicense=Link DoliStore License
+LicenseTab=License
+
+# Licence v2.1.7 - Shopify Validation
+ShopDomain=Shop Domain
+
+# License v2.1.7 - New interface
+ShopifyNotConnected=Shopify not connected
+ShopifyNotConnectedDesc=First configure your Shopify connection to automatically retrieve your license.
+ConfigureShopifyConnection=Configure Shopify connection
+LicenseActive=License Active
+LicenseExpired=License Expired
+SubscriptionCanceled=Subscription Canceled
+Canceled=Canceled
+LicenseUnlinked=License unlinked
+LicenseUnlinkedNote=No license linked to this store. The DoliStore license is not canceled: it can be reused. You can link this license or another one with the button below or from the Doli2Shop app in Shopify.
+LicenseRelinkAction=Link a DoliStore license
+NoLicenseFound=No license found
+NoLicenseFoundForShop=No license is associated with this shop
+LinkSerialOrSubscribe=Link a DoliStore serial number or subscribe via Shopify.
+AvailableActions=Available actions
+RefreshStatus=Refresh status
+LicenseStatusRefreshed=License status refreshed
+LicenseStatusRefreshError=Error refreshing license status
+CustomerEmail=Customer email
+CustomerName=Customer name
+LicenseType=License type
+LicenseMode=License mode
+LicenseModeShopify=Shopify App Store
+LicenseModeDolistore=Dolistore (legacy)
+LicenseModeNone=No system detected
+LicenseModeNoneHelp=Install the Shopify app or purchase on Dolistore to activate your license
+SubscriptionPlan=Subscription plan
+ActivatedOn=Activated on
+Plan=Plan
+ShopifyConnected=Shopify connected
+LicenseUnverifiedStale=License not recently verified
+LicenseUnverifiedStaleDetail=The license server has been unreachable for %s day(s). Synchronization is not affected.
+
+# Page Titles v2.1.7
+Doli2ShopSetup=Doli2Shop Configuration
+
+# Support Page v2.1.7
+NeedHelp=Need help?
+SupportPageDesc=Our team is here to help you. Download the diagnostic and contact us.
+DownloadDiagnostic=Download diagnostic
+ContactSupport=Contact support
+HowToGetSupport=How to get help
+SupportStep1=Download the JSON diagnostic file above
+SupportStep2=Send us an email with this file attached
+SupportStep3=Describe your problem as precisely as possible
+
+# ============================================================================
+# Support Tickets v2.1.8
+# ============================================================================
+
+# Navigation and titles
+SupportTickets=Support Tickets
+CreateNewTicket=Create new ticket
+CreateTicket=Create ticket
+MyTickets=My tickets
+NoTicketsYet=No tickets yet
+TicketCreatedSuccess=Ticket created successfully
+
+# Ticket creation form
+
+# Ticket categories
+CategoryTechnical=Technical issue
+CategoryBilling=Billing
+CategoryFeatureRequest=Feature request
+CategoryBug=Bug report
+CategoryOther=Other
+
+# Ticket priorities
+PriorityLow=Low
+PriorityMedium=Medium
+PriorityHigh=High
+PriorityUrgent=Urgent
+
+# Ticket statuses
+TicketStatusOpen=Open
+TicketStatusResolved=Resolved
+TicketStatusClosed=Closed
+
+# Ticket list
+
+# Ticket detail
+
+# System messages
+
+# Errors
+
+# Support login page
+
+# Support info
+
+# Support dashboard
+
+# Admin statistics
+
+# Email notifications
+
+# Dolibarr interface
+LicenseExpiredNoSupport=Your license has expired. Renew it to access support.
+LicenseExpiredNoSupportDescription=Your Doli2Shop license has expired. Synchronization continues to work (degraded mode), but you need to renew your license to create support tickets and download updates.
+
+# Degraded mode v2.1.8
+LicenseExpiredDegradedMode=Your license has expired. Synchronization continues to work, but support and downloads are disabled.
+# Story licence-gate-des-ecritures-sortantes (AC9, v2.6.0): replaces LicenseExpiredDegradedMode
+# once sync_stops_at has passed - all synchronization, including imports, is then stopped.
+SyncStoppedByLicenseDescription=Your license has expired and the grace period is over: all synchronization with Shopify (including retrieving your orders) has stopped. Renew your license to restore it.
+RenewNow=Renew now
+DegradedModeActive=Degraded mode active
+DegradedModeDescription=Your license has expired but synchronization remains active.
+DegradedModeSyncStoppedDescription=Your license has expired and the grace period is over: synchronization has stopped.
+SyncStillWorking=Synchronization still working
+SyncStoppedByLicense=Synchronization stopped (license)
+SupportDisabled=Support disabled
+SupportAvailable=Support available
+DownloadsDisabled=Downloads disabled
+DownloadsAvailable=Downloads available
+RenewToRestore=Renew to restore all features
+FeaturesStatus=Features status
+
+# Webhooks v2.1.8
+ShopifyWebhooksConfiguration=Webhooks Configuration
+WebhooksConfigurationIntro=Real-time Webhooks
+WebhooksConfigurationDesc=Webhooks allow receiving Shopify notifications in real time (products, orders, stock).
+WebhookCallbackURL=Webhook callback URL
+WebhookHMACStatus=HMAC security status
+WebhookHMACNotConfiguredWarning=Webhooks cannot be validated without a configured secret
+Configured=Configured
+ActivateAllWebhooksForStore=Activate all webhooks (store: %s)
+AllWebhooksActivatedForStore=All webhooks have been activated successfully for store "%s"
+SomeWebhooksDurablyRefusedForStore=%s topic(s) durably refused by Shopify for store "%s" (missing scope or feature not enabled) — a manual fix on Shopify's side is required before trying again
+SomeWebhooksFailedForStore=%s topic(s) failed for store "%s" — try again, or check the log for details
+WebhooksSynchronized=Webhooks synchronized (%s found)
+NoWebhooksToSynchronize=No webhooks to synchronize
+ErrorInvalidCSRFTokenRetry=Invalid or expired security token. Please reload the page and try again.
+SyncWebhooks=Sync with Shopify
+PurgeOldEvents=Purge old events
+EventsPurged=%s events purged
+WebhooksNotConfigured=Real-time webhooks not configured
+WebhookProcessLimit=Events per CRON run
+WebhookProcessLimitDesc=Maximum number of webhook events to process per CRON execution
+WebhookKeepDays=Retention days
+WebhookKeepDaysDesc=Number of days to keep processed webhook events
+WebhookImmediateProcess=Immediate processing
+WebhookImmediateProcessDesc=Process webhooks immediately upon reception (otherwise via CRON)
+WebhooksConfiguration=Webhooks configuration
+WebhookEventsStatistics=Events statistics
+WebhookTestNotImplemented=Webhook testing is not yet implemented
+Webhook_products/create=Product created
+Webhook_products/update=Product updated
+Webhook_products/delete=Product deleted
+Webhook_orders/create=Order created
+Webhook_orders/updated=Order updated
+Webhook_orders/cancelled=Order cancelled
+Webhook_orders/fulfilled=Order fulfilled
+Webhook_orders/paid=Order paid
+Webhook_orders/partially_fulfilled=Order partially fulfilled
+Webhook_refunds/create=Order refunded
+Webhook_inventory_levels/update=Inventory level updated
+Webhook_app/uninstalled=App uninstalled
+EventStatus_0=Pending
+EventStatus_1=Processed
+EventStatus_2=Error
+EventStatus_4=To re-read from Shopify (too large)
+# Webhook Events List (v2.1.8)
+WebhookRecentEvents=Recent webhook events
+ViewPayload=View payload
+NoWebhookEvents=No webhook events recorded
+AllTopics=All Topics
+ResetFilters=Reset
+NoPayload=No payload available
+ErrorDetail=Error detail
+ProcessedDate=Processed date
+Pending=Pending
+Processed=Processed
+Error=Error
+Page=Page
+Events=events
+ExportJSON=Export JSON
+UpgradeWebhooksApiVersion=Upgrade API version
+WebhooksApiVersionUpgraded=%s webhook(s) upgraded to latest API version
+NoWebhooksToUpgrade=No webhooks to upgrade
+WebhookProcessingUser=Webhook processing user
+WebhookProcessingUserDesc=Dolibarr user used to process incoming webhooks (creating orders, updating products, etc.). Must have permissions on relevant modules.
+
+# Order cancellation (v2.2.0 Story 2.4) — reserved for Epic 3 (log viewer admin)
+
+# Webhook Events Log Viewer (v2.2.0 Story 3.3)
+WebhookEventsTab=Events
+WebhookEventsLogTitle=Webhook Events History
+WebhookEventsLogDesc=Browse and filter webhook events received from Shopify. Each event shows the processing result, the Dolibarr object created, and execution time.
+WebhookFilterTopic=Topic
+WebhookFilterResult=Result
+WebhookFilterDateFrom=Date from
+WebhookFilterDateTo=Date to
+WebhookFilterApply=Filter
+WebhookFilterReset=Reset
+WebhookResultSuccess=Success
+WebhookResultError=Error
+WebhookResultSkipped=Skipped
+WebhookResultSkippedUnpaid=Unpaid - skipped
+WebhookResultSkippedLicense=License expired - blocked
+WebhookResultSkippedFinUnknown=Unknown financial status - skipped
+WebhookResultSkippedTaxesUnknown=Unknown tax regime - skipped
+WebhookResultDuplicate=Duplicate
+WebhookColumnDate=Date
+WebhookColumnTopic=Topic
+WebhookColumnApiVersion=API version
+WebhookApiVersionOutdatedHint=Outdated API version — re-register this webhook (store's "Register webhooks" button)
+WebhookColumnResult=Result
+WebhookColumnObject=Dolibarr Object
+WebhookColumnProcessingTime=Time
+WebhookColumnActions=Actions
+WebhookViewDetails=Details
+WebhookExportJSON=Export JSON
+WebhookNoEvents=No webhook events recorded
+WebhookNoEventsDesc=Events will appear here when webhooks are received from Shopify.
+WebhookPayloadTitle=JSON Payload
+WebhookErrorMessage=Error message
+WebhookDolibarrObject=Dolibarr Object
+WebhookEventsShowing=Showing %s to %s of %s events
+WebhookEventsCount=events
+EventNotFound=Event not found
+WebhookTries=Tries
+WebhookStatusPending=Pending
+WebhookStatusProcessed=Processed
+WebhookStatusError=Error
+WebhookStatusProcessing=Processing
+#
+# Health Dashboard Widget (v2.2.0 - Story 4.2)
+#
+HealthStatusGreen=Operational
+HealthStatusOrange=Attention required
+HealthStatusRed=Error detected
+HealthReadyToSync=Ready to sync
+HealthNeverSynced=Never synced
+HealthSyncJustNow=Last sync: just now
+HealthSyncMinutesAgo=Last sync: %s min ago
+HealthSyncHoursAgo=Last sync: %s h ago
+HealthSyncDaysAgo=Last sync: %s d ago
+HealthKpiOrders=Orders (30d)
+HealthKpiProducts=Products synced
+HealthKpiErrors=Errors (24h)
+HealthKpiWebhooks=Webhooks
+HealthLoadError=Unable to load metrics
+HealthConfigWizardLink=Configure Doli2Shop
+
+# Configuration Wizard (Story 6.1 — Epic 6)
+WizardTab=Wizard
+Doli2ShopWizardTitle=Doli2Shop Configuration Wizard
+Doli2ShopWizardStep2CommonSettings=These settings apply to all stores. They can only be edited from the default store.
+Doli2ShopWizardForStore=Configuring store
+Doli2ShopWizardSaveError=Error saving data
+Doli2ShopWizardStoreNotConnectedWarning=This store is not yet connected to Shopify — your settings are saved but synchronization will only start once the connection is established (step 1)
+WizardStep1Title=Shopify Connection
+WizardStep2Title=Dolibarr Setup
+WizardStep3Title=Orders
+WizardStep4Title=Shipping
+WizardStep5Title=Payment
+WizardConfigureStore=Configure store:
+WizardConfigureStoreHelp=Each store has its own shipping and payment mappings.
+WizardStep6Title=Activation
+WizardStep4SaveSuccess=Shipping mappings saved
+WizardStep5SaveSuccess=Payment mappings saved
+WizardStep1Description=Connect your Shopify store
+WizardConnectButton=Connect my Shopify store
+WizardReconnectButton=Reconnect
+WizardConnected=Connected to %s
+WizardNotConnected=Not connected
+WizardNext=Next
+WizardPrevious=Previous
+WizardVerificationMode=Existing configuration detected — verification mode
+WizardNewInstallMode=New installation
+# Wizard Step 2 — Story 15.2 (Basic Dolibarr configuration)
+WizardStep2Description=Essential Dolibarr settings for the module to work properly
+WizardStep2DefaultWarehouse=Default warehouse
+WizardStep2CronUser=CRON / Webhook user
+WizardStep2RequiredFields=Please fill in the required fields
+WizardStep2SaveSuccess=Dolibarr configuration saved successfully
+# Wizard Step 2 — Story 6.2 (old sync keys — kept for backward compatibility)
+# Wizard Step 3 — Story 15.3 (Order processing configuration)
+WizardStep3Description=Automatic order processing settings
+WizardStep3SectionExpeditions=Shipments
+WizardStep3SectionBilling=Invoicing
+WizardStep3SectionPayment=Payment
+WizardStep3AutoCreateExpedition=Automatically create shipment orders
+WizardStep3AutoCreateExpeditionHelp=Creates a shipment order in Dolibarr when a Shopify order is marked as fulfilled. Disabled by default.
+WizardStep3AutoCloseOrder=Automatically close orders after shipment
+WizardStep3AutoCloseOrderHelp=Sets the order to Delivered status after the full shipment is closed.
+WizardStep3AutoCreateInvoice=Automatically create invoices
+WizardStep3AutoCreateInvoiceHelp=Automatically creates a draft invoice linked to the order.
+WizardStep3AutoValidateInvoice=Automatically validate invoices
+WizardStep3AutoValidateInvoiceHelp=Automatically validates the invoice after creation (requires invoice > validate permission).
+WizardStep3AutoCreatePayment=Automatically register payments
+WizardStep3AutoCreatePaymentHelp=Creates a Dolibarr payment and marks the invoice as paid when Shopify payment is received.
+WizardStep3AutoClassifyBilled=Classify order as Billed
+WizardStep3AutoClassifyBilledHelp=Automatically classifies the order as Billed after invoice and payment creation.
+WizardStep3SaveSuccess=Order processing configuration saved successfully
+WizardStep4SectionConfig=Configuration verification
+WizardStep4SectionWebhooks=Shopify Webhooks
+WizardStep4SectionCrons=Processing CRONs
+WizardStep4ConnectionLabel=Shopify Connection
+WizardStep4ConnectionOk=Connected to %s
+WizardStep4ConnectionKo=Not connected
+WizardStep4WarehouseOk=Configured
+WizardStep4WarehouseKo=Not configured
+WizardStep4CronUserOk=Configured
+WizardStep4CronUserKo=Not configured
+WizardStep4WebhooksLabel=Registered webhooks
+WizardStep4WebhooksCount=%s/%s active webhooks
+WizardStep4CronsLabel=Active CRONs
+WizardStep4CronsCount=%s/%s active CRONs
+WizardStep4ActivateWebhooks=Activate webhooks
+WizardStep4ActivateWebhooksSuccess=Webhooks synchronized successfully
+WizardStep4ActivateCrons=Activate CRONs
+WizardStep4ActivateCronsSuccess=CRONs activated successfully
+WizardStep4Complete=Finish configuration
+WizardStep4CompleteSuccess=Congratulations! Your Doli2Shop module is configured and operational.
+WizardStep4WarningIncomplete=Warning: some items are not yet configured
+WizardStep4GoToDashboard=Go to dashboard
+WizardConnectionRequired=You must first connect your Shopify store before proceeding to the next step.
+WizardConnectionSuccess=Successfully connected to %s
+WizardConnectionDetails=Connection details
+WizardConnectedAt=Connected on
+WizardLocationId=Location ID
+WizardNoConnectionYet=No Shopify connection configured. Click the button to start the OAuth connection.
+# Wizard Step 3 — Story 6.3 (old sync keys — kept for backward compatibility)
+#
+# Story 6.4 — Structured OAuth errors
+#
+WizardErrorWhat_credentials=Connection to your Shopify store failed
+WizardErrorWhy_credentials=The Doli2Shop app is not installed on your store or the credentials are invalid
+WizardErrorAction_credentials=Install the Doli2Shop app
+WizardErrorWhat_ssl=HTTPS connection required
+WizardErrorWhy_ssl=Your Dolibarr server must be accessible via HTTPS to communicate with Shopify
+WizardErrorAction_ssl=HTTPS setup guide
+WizardErrorWhat_timeout=Shopify is temporarily unavailable
+WizardErrorWhy_timeout=The Shopify server is temporarily unavailable. This usually resolves itself within a few minutes.
+WizardErrorAction_timeout=Retry connection
+WizardErrorWhat_signature=Invalid security signature
+WizardErrorWhy_signature=The OAuth response from Shopify could not be verified. This may indicate a configuration issue.
+WizardErrorAction_signature=Retry connection
+WizardErrorWhat_expired=Connection session expired
+WizardErrorWhy_expired=The OAuth process took too long. This happens if you waited before authorizing the app.
+WizardErrorAction_expired=Retry connection
+WizardErrorWhat_shop_format=Invalid store address
+WizardErrorWhy_shop_format=The store name format returned by Shopify is incorrect (expected: yourstore.myshopify.com).
+WizardErrorAction_shop_format=Check your store
+WizardErrorWhat_store_failed=Storage error
+WizardErrorWhy_store_failed=The connection credentials could not be saved in Dolibarr. Check database access permissions.
+WizardErrorAction_store_failed=Contact support
+#
+# Story 6.4 — Contextual help (FAQ)
+#
+WizardNeedHelp=Need help?
+WizardHelpDocLink=Full documentation
+WizardHelp1Q_step1=Where can I find the Doli2Shop app on Shopify?
+WizardHelp1A_step1=Go to the <a href="https://apps.shopify.com/doli2shop" target="_blank" rel="noopener noreferrer">Shopify App Store</a> and install the Doli2Shop app on your store.
+WizardHelp2Q_step1=Why does the connection fail?
+WizardHelp2A_step1=Check that: 1) Your server uses HTTPS, 2) The app is installed, 3) Your browser does not block popups.
+WizardHelp3Q_step1=Can I connect multiple Shopify stores?
+WizardHelp3A_step1=Yes, by using Dolibarr's multi-entity mode. Each entity can be connected to a different store.
+#
+# Story 6.4 — Resume banners
+#
+WizardResumeInfo=You have already completed step %s. You can resume or start over.
+WizardRestart=Restart wizard
+WizardRestartConfirm=Are you sure you want to restart the wizard from the beginning?
+WizardRestarted=The wizard has been reset to step 1.
+
+# Story 7.1 — Manual sync batch with report
+SyncBatchProgress=Synchronization in progress...
+SyncBatchComplete=Synchronization completed
+SyncReportTitle=Synchronization Report
+SyncReportCreated=Created
+SyncReportUpdated=Updated
+SyncReportSkipped=Skipped
+SyncReportErrors=Errors
+SyncReportNoErrors=No errors — synchronization successful
+SyncReportErrorDetail=Error details
+SyncReportStocks=Stock levels were also synchronized
+SyncReportImagesResyncForced=Images fully resent for %s product(s): Shopify no longer held the expected media despite an identical Dolibarr hash (product or media deleted/recreated on Shopify)
+SyncReportImagesNoSource=%s product(s) left WITHOUT IMAGES on Shopify: no image found on the Dolibarr side, neither in the file index nor on disk. The upload was aborted so that existing Shopify visuals are not removed without a replacement
+SyncReportStockSyncFailed=%s item(s) not synchronized this cycle (stock not sent — see logs for detail)
+SyncReportStockLocationErrors=%s Shopify location error(s) detected: check the store's location configuration (shopify_location_id)
+SyncReportStockLocationCapped=%s item(s) capped: never activated at the configured Shopify location for several consecutive cycles — manual action required in Shopify (Locations on the product page)
+SyncRetry=Retry synchronization
+Synchronized=Synchronized
+NotSynchronized=Not synchronized
+#
+# Story 6.4 — Tooltips step 2
+#
+#
+# Story 7.2 — Manual order synchronization
+#
+
+# Diagnostic missing CRONs v2.1.8
+CronMissing=CRON missing — not created in the database
+CronMissingHelp=This CRON does not exist in the scheduled tasks table. Click Recreate to create it.
+CronRecreatedSuccess=CRON task recreated successfully (status: disabled)
+CronRecreateError=Error recreating CRON: %s
+CronTypeInvalid=Invalid or unrecognized CRON type
+CronAlreadyExists=This CRON already exists in the database
+RecreateCron=Recreate
+ConfirmRecreateCron=Recreate this missing CRON? It will be created with disabled status.
+CronSummaryAllMissing=%s CRON(s) missing — no CRONs found in database
+CronSummaryPartialMissing=%s CRON(s) found, %s missing
+
+# Proactive alerts v2.2.1 (Story 30.1)
+AlertsTitle=Proactive Alerts
+AlertsDesc=Configure email alerts for critical errors
+AlertEnabled=Enable alerts
+AlertEnabledHelp=Send an email when critical errors are detected
+AlertEmail=Alert recipient email
+AlertEmailHelp=Email address that will receive alert notifications
+AlertThreshold=Error threshold
+AlertThresholdHelp=Number of consecutive errors before sending an alert
+AlertTypes=Active alert types
+AlertTypeWebhook=Webhook errors
+AlertTypeHealth=Degraded system health
+AlertTypeSync=Synchronization errors
+AlertTypeLicense=License validation failures
+AlertEmailSubjectWebhook=%s webhook error(s) detected - %s
+AlertEmailSubjectHealth=Degraded system health - %s
+AlertEmailSubjectLicense=%s - %s consecutive license validation failure(s)
+AlertEmailSubjectGeneric=Doli2Shop Alert - %s
+AlertEmailTitle=Doli2Shop Alert
+AlertStore=Store
+AlertTimestamp=Date/Time
+AlertType=Alert type
+AlertErrorCount=Error count
+AlertLatestError=Latest error
+AlertErrors24h=errors in the last 24h
+AlertWebhooksActive=Active webhooks
+AlertViewAdmin=View admin panel
+AlertFooter=This alert was sent automatically by the Doli2Shop module. You can disable alerts in the module settings.
+Doli2ShopAlertCheck=Doli2Shop Alert Check
+Doli2ShopAlertCheckDesc=Check for critical errors and send alert emails if needed
+
+# Alert throttling v2.2.1 (Story 30.2)
+AlertCooldown=Minimum frequency between alerts
+AlertCooldownHelp=Minimum delay between two alert emails to prevent spam
+AlertCooldown15=Every 15 minutes
+AlertCooldown60=Every hour
+AlertCooldown240=Every 4 hours
+AlertCooldown1440=Once a day
+
+# Community Edition (Story 41.2 review — P14)
+CommunityEditionPageTitle=Doli2Shop — Community Edition
+CommunityEditionTitle=Doli2Shop — Community Version
+CommunityEditionEncartHeading=You are using the Community Edition of Doli2Shop
+CommunityEditionEncartIntro=This version is free and released under the GPL open-source license. The module is fully functional for standard usage.
+CommunityEditionBenefitsTitle=For direct technical support, priority updates and the embedded Shopify App:
+# NOTE: &lt; intentionnel — rendu HTML brut dans shopify_license.community.php:64, NE PAS convertir en UTF-8 réel
+CommunityEditionBenefitPriority=Become a member of the P'tite Tête association (€30/year) to access member pricing and priority support (&lt; 12h).
+CommunityEditionBenefitBeta=Early access to beta releases and voting rights on new features.
+CommunityEditionBenefitApp=For the premium version with embedded Shopify App: see the Doli2Shop app on the Shopify App Store.
+CommunityEditionCtaJoin=Join & get the premium version
+CommunityEditionCtaDocs=Documentation
+CommunityEditionFooterNote=The Community version has no license system: the module works without a key. Technical support is provided only to P'tite Tête members.
+CommunityEditionDiagnosticEncart=Community Edition active. No license required. For technical support, join the P'tite Tête association.
+
+# Order JSON export (support) — #275 v2.3.0
+OrderJsonExportTitle=Export Shopify order (JSON)
+OrderJsonExportHelp=Support tool: fetches the raw JSON of an order from Shopify in real time (GraphQL API), including line item custom attributes (bundles, third-party apps). Useful to diagnose an import.
+OrderJsonExportNeedConfig=The Shopify connection must be configured before using this tool.
+OrderJsonExportFormTitle=Order to export
+OrderJsonExportIdentifier=Order number or ID
+OrderJsonExportIdentifierHint=E.g. #1234 (order number) or a GraphQL identifier
+OrderJsonExportFetch=Fetch JSON
+OrderJsonExportNoIdentifier=Please enter an order number or identifier.
+OrderJsonExportNotFound=Order not found on Shopify.
+OrderJsonExportResultFor=JSON for order 
+OrderJsonExportDownload=Download JSON
+OrderJsonExportCopy=Copy
+ProductJsonExportTitle=Export a Shopify product (JSON)
+ProductJsonExportHelp=Support tool: fetches the raw JSON of a product from Shopify in real time (GraphQL API), including variants, options, metafields and media. Useful to diagnose a product sync.
+ProductJsonExportNeedConfig=The Shopify connection must be configured before using this tool.
+ProductJsonExportFormTitle=Product to export
+ProductJsonExportIdentifier=Product SKU, title or ID
+ProductJsonExportIdentifierHint=E.g. a variant SKU, a product title or a GraphQL identifier
+ProductJsonExportFetch=Fetch JSON
+ProductJsonExportNoIdentifier=Please enter a product SKU, title or identifier.
+ProductJsonExportNotFound=Product not found on Shopify.
+ProductJsonExportNotFoundNumeric=No product matches "%s" (searched as variant SKU, title, then product ID).
+ProductJsonExportResolveError=Shopify error while resolving the product identifier. Please try again shortly.
+ProductJsonExportIdentifierNotFound=No product found for the given identifier.
+ProductJsonExportResultFor=Product JSON
+ProductJsonExportDownload=Download JSON
+ProductJsonExportCopy=Copy
+OrdersZipExportTitle=Export multiple orders (ZIP)
+OrdersZipExportHelp=Support tool: fetches the raw JSON of several orders and bundles them into a ZIP archive (one JSON file per order), to send to support in a single shot.
+OrdersZipExportFormTitle=Orders to export
+OrdersZipExportInputHint=Enter one identifier per line (order number #1234, ID or GraphQL gid). Duplicates are ignored.
+OrdersZipExportSubmit=Export selection (ZIP)
+OrdersZipExportNoIdentifiers=Please enter at least one order identifier.
+OrdersZipExportConfirmNeeded=The %s requested orders exceed the threshold of %s. Tick the confirmation below to limit the risk of Shopify rate limiting.
+OrdersZipExportConfirmCheckbox=Yes, export the %s selected orders
+OrdersZipExportNoZipExt=The PHP "zip" extension (ZipArchive) is not available on this server. Cannot build the archive.
+OrdersZipExportTmpError=Could not create the temporary file for the archive.
+OrdersZipExportZipError=Could not create the temporary ZIP archive.
+OrdersZipExportAllFailed=No order could be fetched (all missing or in error).
+OrdersZipExportReport=Export report
+ShopifyShippingAddress=Shipping address
+ShopifyBillingAddress=Billing address
+ShopifyPickupPoint=Pickup point
+
+# Heartbeat CRON — Story 46.2 v2.3.0
+Doli2ShopHeartbeat=Doli2Shop Metrics Heartbeat
+Doli2ShopHeartbeatDesc=Sends the module/Dolibarr/PHP versions and the shop domain to the Doli2Shop server daily for installation monitoring (as long as a license is configured).
+Doli2ShopTokenRefresh=Shopify token refresh
+Doli2ShopTokenRefreshDesc=Preventively refreshes, once a day, the Shopify OAuth tokens of inactive stores to prevent their refresh_token from reaching the 90-day deadline (safety net, the primary mechanism being the automatic refresh before each API call).
+
+# Module update from License page — Story 46.1 v2.3.0
+InstalledVersion=Installed version:
+UpdateAvailable=Update available:
+DownloadUpdate=Download update
+UpdateLicenseRequired=An active license is required to download the update.
+ModuleUpToDate=Your module is up to date.
+UpdateDownloadUnavailable=Download unavailable right now. Please try again later.
+
+# Story 40.1 / 40.2 — Tracking FulfillmentEvents (v2.3.0)
+FulfillmentHistoryTitle=Shopify Shipment Tracking
+FulfillmentLastEvent=Last event
+TrackingCarrier=Carrier
+TrackingNumber=Tracking number
+EstimatedDelivery=Estimated delivery
+FulfillmentEventDate=Date
+FulfillmentEventStatus=Status
+FulfillmentEventMessage=Message
+FulfillmentEventLocation=Location
+FulfillmentStatusLabelPrinted=Label printed
+FulfillmentStatusLabelPurchased=Label purchased
+FulfillmentStatusReadyForPickup=Ready for pickup
+FulfillmentStatusPickedUp=Picked up
+FulfillmentStatusInTransit=In transit
+FulfillmentStatusOutForDelivery=Out for delivery
+FulfillmentStatusAttemptedDelivery=Attempted delivery
+FulfillmentStatusDelivered=Delivered
+FulfillmentStatusFailure=Failure
+
+# Story 38.2 — webhook_events page object filters and statuses
+WebhookFilterObjectType = Object type
+WebhookFilterShopDomain = Shop
+WebhookFilterPageSize = Per page
+WebhookObjectTypeOrder = Order
+WebhookObjectTypeBill = Invoice
+WebhookObjectTypeShipment = Shipment
+WebhookObjectTypeProduct = Product
+WebhookObjStatusDraft = Draft
+WebhookObjStatusValidated = Validated
+WebhookObjStatusShipping = Shipping
+WebhookObjStatusClosed = Closed
+WebhookObjStatusCanceled = Canceled
+WebhookObjStatusPaid = Paid
+WebhookObjStatusUnpaid = Unpaid
+WebhookObjectStatusDeleted = Deleted
+
+# Story 38.3 — Module action log
+ActionLogTab = Action log
+ActionLogTitle = Module action log
+ActionLogDesc = Important module actions outside webhooks (automatic closures, idempotency skips, CRON errors). Complements the webhook events log.
+ActionLogFilterType = Action type
+ActionLogColType = Action type
+ActionLogColMessage = Message
+ActionLogEmpty = No action recorded.
+ActionType_order_auto_closed = Automatic order closure
+ActionType_expedition_skipped_duplicate = Shipment skipped (duplicate)
+ActionLogRetentionInfo = Entries older than %s days can be purged.
+ActionLogPurgeButton = Purge old entries
+ActionLogExportButton = Download the journal (CSV)
+ActionLogExportInfo = For a support diagnosis: download this journal and attach it to your message. It contains exactly what is shown above, up to the last 20,000 rows.
+ModuleLogFileDownload = Download the module log
+ModuleLogFileSupportTitle = Something to report to us?
+ModuleLogFileSupportHelp = Attach the module log to your message: it contains what the module actually did, and saves us several rounds of questions. Current size: %s.
+ModuleLogFileInfo = The module writes its traces to its own file, dolibarr_doli2shop.log, next to Dolibarr's general log and managed by it (native rotation, archiving and purge). Current size: %s. If something goes wrong, download it and attach it to your support request.
+ModuleLogFileEmpty = The module log is empty or disabled: there is no file to download at the moment.
+ModuleLogFileUnreadable = The module log could not be opened for download (file access issue). Try again; if the problem persists, contact support.
+ActionLogPurgeConfirm = Purge all entries older than %s days?
+ActionLogPurgeDone = Purge done: %s entry(ies) deleted.
+ActionLogTableMissing = The action log table does not exist yet. Reactivate the module or apply the v2.3.0 migration.
+
+# Story 36.1 — Webhook performance statistics
+WebhookPerfStatsTitle = Performance by event type (last 7 days)
+WebhookPerfCount = Events
+WebhookPerfP50 = P50
+WebhookPerfP95 = P95
+WebhookPerfP99 = P99
+WebhookPerfAvg = Average
+WebhookPerfNoData = No performance data available.
+
+# Story 36.2 — Batch replay of failed webhooks
+WebhookSelectAll = Select all
+WebhookReplayBatch = Replay selection
+WebhookReplayConfirm = Reset selected events to pending for reprocessing?
+WebhookReplayDone = %s event(s) reset to pending for reprocessing.
+WebhookReplayNone = No event reset.
+WebhookDeadLetter = Dead letter
+WebhookForceRetry = Force retry
+
+# Story 36.3 — Configurable retry policy + stuck event recovery
+WebhookMaxTriesLabel = Max attempts before dead letter
+WebhookMaxTriesDesc = Maximum number of processing attempts before a webhook is marked "dead letter" and excluded from automatic reprocessing (default 5).
+WebhookStuckTimeoutLabel = Stuck event unlock timeout (minutes)
+WebhookStuckTimeoutDesc = Delay after which an event left in processing state (due to a crash/timeout) is automatically reset to pending (default 5 minutes).
+WebhookStuckRecoveredBanner = %s event(s) were automatically recovered from a stuck state in the last 24h.
+WebhookStuckRecoveredLink = View affected events
+
+# Story 35.1/35.3 — Partner Custom App warning + guide webhooks section
+PartnerAppWarning=Token from a Partner Custom App required
+PartnerAppWarningDesc=The Access Token must come from a Partner Custom App (created via the Shopify Partner Dashboard), not an Admin Created App (Settings > Apps > Develop apps). On Basic and Starter plans, an Admin Created App cannot read customer data: order synchronization then fails with an ACCESS_DENIED error.
+PartnerAppLearnMore=Learn more
+
+# Story 35.2 — missing keys in en_US
+RequiredFields=Fields marked with an asterisk (*) are mandatory
+DefaultWarehouseIdHelp=Default warehouse for stock management. Mandatory: without a configured warehouse, stock will not be decremented during order synchronization.
+RequiredFieldsMissing=Please fill in all required fields (marked with an asterisk) before saving.
+
+# Epic 37 — Post-installation verification wizard
+VerificationActionConfigureConnection=Configure connection
+VerificationActionGoToConfig=Go to configuration
+VerificationActionRecreateCron=Recreate CRON
+VerificationActionGoToWebhooks=Manage webhooks
+VerificationActionRunMigration=Apply migrations
+CheckShopifyConnection=Shopify connection
+CheckShopifyConnectionMissing=No access token or store domain configured.
+CheckShopifyConnectionOk=Shopify store connected.
+CheckDefaultWarehouse=Default warehouse
+CheckDefaultWarehouseMissing=No default warehouse: stock will not be decremented.
+CheckDefaultWarehouseOk=Default warehouse configured.
+CheckProductCategory=Product category
+CheckProductCategoryMissing=No product category configured for synchronization.
+CheckProductCategoryOk=Product category configured.
+CheckCronActive=Scheduled job active.
+CheckCronInactive=Scheduled job present but disabled.
+CheckCronMissing=Scheduled job missing.
+CheckWebhooks=Shopify webhooks
+CheckWebhooksNone=No webhook registered.
+CheckWebhooksPartial=Some webhooks are inactive.
+CheckWebhooksOk=Webhooks active.
+CheckMigrations=Configuration migrations
+CheckMigrationsPending=Migrations are pending.
+CheckMigrationsOk=Configuration up to date.
+CheckMigrationsUnknown=Migration status unknown.
+VerificationBadgeTooltip=Issues detected — click to verify the installation
+VerificationDashboardCheckNow=Check now
+D2SInvalidCsrf=Invalid security token. Please try again.
+
+StoreProductCategory=Products
+StoreOrderCategory=Orders
+StoreInvoiceCategory=Invoices
+StoreProposalCategory=Quotes
+StoreTabConnection=Connection
+StoreTabCategories=Categories & tags
+StoreTabShipping=Shipping
+StoreTabWebhooks=Webhooks
+StoreTabLicense=License
+StoreDocumentTags=Document tags
+StoreDocumentTagsHelp=Tags created automatically when the store is created. Imported orders, invoices and quotes are linked to them.
+StoreWebhookOutdatedApi=Outdated API version (target: %s). Will be re-registered automatically.
+StoreNoWebhooks=No webhook registered for this store.
+WebhookTopic=Topic
+WebhookApiVersion=API version
+StoreLicenseLastCheck=Last check
+StoreDefaultNeverBlocked=never blocked
+
+# Store licence per shop — Story 47-6
+StoreLicenseStatus=License status
+StoreLicenseStatusValid=Licence valid
+StoreLicenseStatusInvalid=Licence invalid
+StoreLicenseStatusUnknown=Licence status unknown
+StoreLicenseStatusCommunity=Community edition (free)
+
+# Multi-store management — Story 47-7
+StoresTab=Stores
+StoresManagement=Shopify Stores Management
+StoresList=Stores list
+StoreConnectNewOAuth=Connect a store (via Shopify)
+StoreReconnectOAuth=Reconnect via Shopify (OAuth)
+StoreDomainFromOAuth=set by the Shopify connection
+StoreLinkedProductCategory=Linked product category
+StoreProductCategoryHelp=Only products in this category (and its sub-categories) are synced for this store.
+EditStore=Edit
+DeleteStore=Delete
+StoreLabel=Label
+StoreDomain=Shopify domain (myshopify.com)
+StoreActive=Store active
+StoreDefault=Default
+RegisterStoreWebhooks=Register webhooks
+CannotDeleteDefaultStore=The default store cannot be deleted
+ConfirmDeleteStore=Confirm deletion of this store?
+StoreUpdated=Store updated successfully
+StoreDeleted=Store deleted successfully
+StoreActivated=Store activated
+StoreDeactivated=Store deactivated
+StoreUpdateError=Error updating store
+StoreDeleteError=Error deleting store
+StoreWebhooksRegistered=Webhooks registered for store
+StoreWebhooksRegisterError=Error registering webhooks for store
+StoreNotFound=Store not found
+NoStoreConfigured=No store configured. Click "Add a store" to get started.
+LeaveEmptyToKeep=Leave empty to keep existing value
+ShopifyLocationId=Shopify location ID
+
+# Story 49-1 — Store context bar
+StoreContextActive=Active store:
+ManageStores=Manage stores
+ConfigureStore=Configure →
+
+# Story 49-2 — General tab (common settings)
+GeneralTab=General
+GeneralTabNoSettings=This tab no longer has any settings.
+
+# Story 49-5 — Enriched per-store tabs
+StoreShopifyInfo=Shopify Store Information
+StoreShopifyInfoUnavailable=Shopify information unavailable (connection or token invalid).
+StoreShopifyInfoRefresh=Refresh Shopify Info
+StoreShopifyName=Store name (Shopify)
+StoreShopifyPlan=Shopify plan
+StoreShopifyCurrency=Currency
+StoreShopifyScopes=Active OAuth scopes
+StoreConnectedAt=OAuth connection date
+StoreOAuthNotConnected=Not connected (OAuth not completed)
+StoreCategoriesRenamed=%d category(ies) renamed following label change
+StoreShippingMappingTitle=Carrier mapping
+StoreShippingMappingSaved=Carrier mapping saved for this store
+ActionLogStoreFilter=Store filter
+AllStores=All stores
+
+# Story 49-4 — Per-store settings indicators
+AutoClassifyBilled=Classify order as Billed
+AutoClassifyBilledHelp=Automatically classifies the order as Billed after invoice and payment creation.
+
+# Story 49-8 — License per store + webhooks API version
+StoreLicenseVerifyNow=Verify now
+StoreLicenseVerifySuccess=License status updated: %s
+StoreLicenseVerifyError=Unable to verify license: %s
+
+# Story 49-12 — DoliStore serial number per store
+StoreSerialActivateTitle=Activate a DoliStore License
+StoreSerialActivateButton=Activate this license
+StoreSerialCurrentHint=Current serial number
+StoreSerialActivateSuccess=DoliStore license activated successfully
+StoreSerialActivateError=Error activating the license
+StoreSerialFormatInvalid=Invalid serial number format (expected: SI-YYYY-XXXX-XXXX)
+StoreSerialLinkOnDoliStore=Find your serial number in your DoliStore confirmation email
+StoreSerialNoDomain=Cannot activate the license: this store has no Shopify domain configured
+StoreLicenseStatusDefaultExempt=Exempt (default store)
+
+StoreWebhookApiVersionHint=The delivery version of Shopify webhooks is set by the app version configured in the Shopify Partner Dashboard, not by the module's endpoint version (%s). Re-registering webhooks cannot change it. To align it, update your app's API version on
+
+# Story 49-6 — Health & Diagnostic unified tab
+HealthTab=Health & Diagnostic
+HealthSectionStores=Per-store summary
+HealthStoreCredentialsMissing=Missing credentials
+HealthStoreLicenseStatus=License status
+HealthStoreWebhooks=Webhooks
+
+# Story 49-7 — Guide → official documentation
+GuideNewTitle=Configuration Guide
+GuideNewIntro=The official Doli2Shop documentation is up to date and covers the new per-store interface. Refer to it for complete step-by-step configuration.
+GuideDocButton=Official Documentation ↗
+GuideNewStepsTitle=Quick Start
+GuideNewStep1=Connect a store via Shopify (OAuth) — Stores tab
+GuideNewStep2=Select the store to configure — "Configure →" button
+GuideNewStep3=Configure per-store tabs: Settings · Orders · Products · Shipping · Webhooks · License
+GuideNewStep4=Check synchronization health — Health & Diagnostics tab
+GuideNewQuickLinks=Quick Links
+GuideNewLinkStores=Stores
+GuideNewLinkHealth=Health & Diagnostics
+
+HealthNotAvailablePerStore=Health dashboard is only available for the default store
+SyncManualForStore=Manual synchronization for store:
+
+# Multi-store — Story 49-13
+AboutMultiStoreTitle=Multi-store (single entity)
+AboutMultiStoreItem1=Multiple Shopify stores on a single Dolibarr fiscal entity
+AboutMultiStoreItem2=Independent configuration, OAuth connection and license per store
+AboutMultiStoreItem3=Single unified accounting — all orders in the same company
+AboutMultiStoreLink=Configure stores
+
+# Story 49-10 — Global context bar + inheritance badges
+StoreContextBarDefault=Default
+StoreContextBarSecondary=Secondary
+ResetTabOverrides=Reset this tab's customizations
+ResetTabOverridesDone=Tab customizations have been reset successfully.
+ResetTabOverridesConfirm=Are you sure? Values will revert to global settings.
+PerStoreOverrideTitle=Custom value for this store
+GlobalInheritedTitle=Inherited from global settings
+
+# Diagnostic santé — connexion Shopify par boutique (Story UX health)
+DiagnosticStoreConnectionFor=Shopify Connection — %s
+StoreNotConnectedYet=Store not connected (missing credentials)
+DefaultStore=Default store
+ShopifyConfigIncomplete=Incomplete Shopify configuration
+DefaultStoreDisabled=Default store is disabled
+
+# Diagnostic multi-store checks (health.php + diagnostic.php)
+ModuleEnabled=Module enabled
+ModuleOptionSyncCollections=Sync collections
+ModuleOptionStockType=Stock type
+ModuleOptionVirtualStock=Virtual stock
+ModuleOptionRealStock=Real stock
+ModuleOptionProductsPerCron=Products per CRON
+ModuleOptionMaxOrdersSync=Max orders per sync
+ModuleStoreCredentialsOk=Credentials present
+ModuleStoreCredentialsLabel=Store: %s
+DiagStoreLicenseLabel=License — %s
+DiagStoreLicenseCheckNow=Use the "Check now" button in the store details page to refresh this status.
+DiagStoreLicenseHint=To refresh license statuses, click "Check now" in each store details page (Administration → Stores).
+SyncTotalProducts=Synced products (total)
+SyncTotalOrders=Synced orders (total)
+SyncTotalCollections=Mapped collections (all stores)
+SyncCollectionsGlobalNote=The collections table is not split by store; this counter covers all stores.
+SyncProductsForStore=Products — %s
+SyncLastProductsForStore=Last products sync — %s
+SyncOrdersForStore=Orders — %s
+SyncLastOrdersForStore=Last orders sync — %s
+# Story 50-3 — per-store Shopify API tests deferred to AJAX
+DiagnosticApiTestsDeferred=Tests deferred — loading per store below
+DiagnosticJsDisabledMessage=JavaScript is disabled: connection tests cannot load automatically.
+DiagnosticRunSyncTest=Run tests now (synchronous)
+DiagnosticTestAjaxError=Error loading the test for this store
+DiagnosticTestLoading=Testing...
+DiagnosticChannelsAvailable=%s sales channel(s) found: %s
+DiagnosticChannelsNone=No sales channel found — check the "read_channels" scope
+DiagnosticChannelsErrorPrefix=Sales channels error: %s
+
+# Story 52-2 — Initial bulk stock recalage Dolibarr → Shopify
+StockRecalageTitle=Initial stock recalage to Shopify
+StockRecalageIntro=Pushes the Dolibarr stock of all mapped products to Shopify in one go — useful after a long period without synchronization (incorrect, sometimes negative, Shopify stock values).
+StockRecalageWarning=Warning: this action overwrites Shopify stock with Dolibarr values. Make sure Dolibarr is your stock reference before running the recalage.
+StockRecalageCountLabel=%s mapped product(s) concerned
+StockRecalageButton=Recalage stock to Shopify
+StockRecalageConfirm=This will overwrite the Shopify stock of %s product(s) with Dolibarr values. Continue?
+StockRecalageInProgress=Recalage in progress...
+StockRecalageDisabledWarning=Dolibarr → Shopify stock synchronization is disabled in the configuration; the recalage cannot be started.
+StockRecalageLastRunLabel=Last recalage:
+StockRecalageLastRunSummary=%s — %s product(s) pushed, %s error(s)
+StockRecalageLastRunNever=No recalage has been performed yet.
+StockRecalageProgressTitle=Stock recalage in progress...
+StockRecalageComplete=Recalage complete
+StockRecalagePushed=Pushed
+StockRecalageSkipped=Skipped
+StockRecalageErrors=Errors
+StockRecalageNoErrors=No errors — recalage completed successfully.
+StockRecalageErrorDetail=Error details
+
+# Hotfix 2.4.4 (2/2): batch repair of existing imports into real Dolibarr declinations
+VariantRepairTitle=Variant repair (existing imports)
+VariantRepairIntro=Retroactively attaches products already imported as separate records to their parent, via a real Dolibarr declination — useful to repair a catalog imported before version 2.4.4 (variants invisible in the Dolibarr UI).
+VariantRepairDisabledWarning=The Dolibarr Variants module is not enabled; the repair cannot be started.
+VariantRepairBlockedFlow=The tool is unavailable: Dolibarr is the source of truth for products (Shopify to Dolibarr synchronization is not allowed for this store). It would recreate variants that you deliberately deleted in Dolibarr.
+VariantRepairCountLabel=%s product(s) to repair
+VariantRepairLastRunLabel=Last repair:
+VariantRepairLastRunSummary=%s — %s product(s) repaired, %s error(s)
+VariantRepairLastRunNever=No repair has been performed yet.
+VariantRepairConfirm=This will attach %s product(s) to their parent via a real Dolibarr declination. Continue?
+VariantRepairFixLabelsCheckbox=Also fix variant labels (if identical to the parent title)
+VariantRepairButton=Repair variants
+VariantRepairInProgress=Repair in progress...
+VariantRepairProgressTitle=Variant repair in progress...
+VariantRepairComplete=Repair complete
+VariantRepairRepaired=Repaired
+VariantRepairSkipped=Skipped
+VariantRepairErrors=Errors
+VariantRepairLabelsFixed=Labels fixed
+VariantRepairNoErrors=No errors — repair completed successfully.
+VariantRepairErrorDetail=Error details
+VariantRepairUnfixable=Unfixable (permanent)
+VariantRepairFinishNote=%s product(s) permanently unfixable (no distinctive option, deleted parent, or invalid mapping) — will no longer be proposed. Candidates skipped due to store licence or transient network errors will be retried automatically on the next pass.
+# Story 63-17 (code review, HIGH-A): distinguish the two pools (attach/labels) on screen
+VariantRepairLabelOnlyCountLabel=Including %s already-linked variant(s) whose label still needs fixing — check the box below
+VariantRepairConfirmLabelsOnly=This action will fix the label of %s already-linked variant(s) (no attachment to perform). Continue?
+VariantRepairConfirmBoth=This action will attach %s product(s) to their parent AND fix the label of %s already-linked variant(s). Continue?
+VariantRepairNothingToDoCheckLabels=Nothing to attach with the current options. %s already-linked variant(s) have a label that still needs fixing — check "Also fix variant labels" above, then run again.
+ActionType_stock_recalage=Initial stock recalage
+ActionType_stock_push=Targeted stock push (API)
+ActionType_orders_catchup=Order catchup (API)
+ActionType_products_sync=Targeted product resync (API)
+
+# Story 55-1 (Lot 1) — enums Shopify + mapping statuts commandes (2026-07-19)
+AUTHORIZED=Authorized
+CANCELLED=Cancelled
+EXPIRED=Expired
+FULFILLED=Fulfilled
+FULFILLMENT_NOT_REQUIRED=Fulfillment not required
+PAID=Paid
+PARTIALLY_FULFILLED=Partially fulfilled
+PARTIALLY_PAID=Partially paid
+PARTIALLY_REFUNDED=Partially refunded
+PENDING=Pending
+REFUNDED=Refunded
+UNFULFILLED=Unfulfilled
+VOIDED=Voided
+TotalMappings=Total mappings
+ValidMappings=Valid mappings
+
+# Story 55-1 (Lot 2) — diagnostic/maintenance + licence + tickets + divers (2026-07-19)
+Administration=Administration
+Configuration=Configuration
+ConfigureLicenseFirst=Please configure your Doli2Shop license first to create a support ticket.
+Count=Count
+CreateFirstTicket=Create your first support ticket.
+CriticalMissing=Missing (critical)
+CriticalRightsMissing=Critical rights missing
+Deactivate=Deactivate
+DescribeProblemBriefly=Briefly describe your issue
+DescribeProblemDetail=Describe your issue in detail
+DiagnosticResults=Diagnostic results
+DiagnosticTools=Diagnostic tools
+DiagnosticToolsDescription=These tools analyze your configuration and sync data to detect potential issues.
+Doli2Shop=Doli2Shop
+DoliStoreLicenseExpired=Your DoliStore license has expired.
+EmptyShopifyIDs=Empty Shopify IDs
+EmptyShopifyIDsDescription=%s product(s) have an empty Shopify ID and will not be synced.
+EmptyShopifyIDsIssue=Missing Shopify IDs detected
+ErrorDuringDiagnostic=Error during diagnostic
+ErrorTokenCSRF=Security error: invalid CSRF token. Please try again.
+InvalidToken=Invalid token
+InvalidValue=Invalid value
+IssuesFound=Issues found
+MaintenanceHistory=Maintenance history
+MaintenanceHistoryDescription=View the history of maintenance actions performed.
+MaintenanceTools=Maintenance tools
+Missing=Missing
+NoIssuesFound=No issues found
+NoLicenseConfigured=No license configured
+NoMaintenanceHistoryYet=No maintenance history yet
+OrphanedMappings=Orphaned mappings
+OrphanedMappingsDescription=%s orphaned mapping(s) reference a product that no longer exists.
+OrphanedMappingsIssue=Orphaned mappings detected
+PleaseRenew=Please renew it.
+PotentialDuplicatesDescription=%s potential duplicate(s) detected in the sync table.
+PotentialDuplicatesIssue=Potential duplicates detected
+Reply=Reply
+ReplyAddedSuccess=Reply added successfully
+ReplyFailed=Failed to send reply
+ShopifyIntegration=Shopify Integration
+TicketCreationFailed=Ticket creation failed
+Tries=Tries
+WebhookID=Webhook ID
+Webhooks=Webhooks
+WriteYourReply=Write your reply...
+
+# Story 55-1 (Lot 3a) — complement des 12 cles partielles (2026-07-19)
+DeliveryDays=Delivery days
+DolibarrMethod=Dolibarr shipping method
+PaymentMethodsMappingDesc=This section allows you to map Shopify payment methods to Dolibarr payment methods
+ShopifyConfigurationRequired=Shopify configuration must be completed before accessing this section
+
+# Story 55-1 (Lot 3b) — cles indirectes trans($var) : statuts ticket ucfirst() (2026-07-19)
+TicketStatusIn_progress=In Progress
+TicketStatusWaiting_customer=Waiting for customer
+
+# Story 55-1 (Lot 3b) — cles indirectes trans($var) : descriptions scopes Shopify API (2026-07-19)
+read_products=Read products
+write_products=Write products
+read_inventory=Read inventory
+write_inventory=Write inventory
+read_locations=Read locations
+read_customers=Read customers
+write_customers=Write customers
+read_orders=Read orders
+write_orders=Write orders
+read_assigned_fulfillment_orders=Read assigned fulfillment orders
+write_assigned_fulfillment_orders=Write assigned fulfillment orders
+read_files=Read files
+write_files=Write files
+write_themes=Write themes
+read_channels=Read sales channels
+write_publications=Write publications
+read_shipping=Read shipping settings
+write_shipping=Write shipping settings
+read_all_orders=Read all orders (including archived)
+read_third_party_fulfillment_orders=Read third-party fulfillment orders
+write_third_party_fulfillment_orders=Write third-party fulfillment orders
+read_merchant_managed_fulfillment_orders=Read merchant-managed fulfillment orders
+write_merchant_managed_fulfillment_orders=Write merchant-managed fulfillment orders
+
+# Story 55-1 (Lot 3b) — cles indirectes trans($var) : libelles champs requis setup.php (2026-07-19)
+shopify_store_hostname=Shopify Store Hostname
+shopify_access_token=Shopify Access Token
+shopify_api_key=Shopify API Key
+shopify_api_secret_key=Shopify API Secret Key
+dolibarr_procate=Dolibarr Product Category
+shopify_location_id=Shopify location ID
+order_origin=Order Origin
+payment_terms=Payment Terms
+default_shipping_method_id=Default Shipping Method
+shipping_product_id=Shipping Service Product
+order_bank_account=Order Bank Account
+default_warehouse_id=Default Warehouse ID
+
+# Story 55-1 (Lot 4) — externalisation chaines en dur setup.php/maintenance.php (2026-07-19)
+HistoricalImportResumePoint=Current resume point:
+HistoricalImportWillContinue=The import will automatically continue from this date on the next CRON run
+HistoricalImportWillStart=The import will start from this date
+HistoricalImportedWord=imported
+HistoricalSkippedWord=skipped
+HistoricalRemainingWord=not processed
+HistoricalTotalWord=total
+HistoricalFailedWord=failed
+HistoricalUnpaidWord=unpaid, setting disabled
+HistoricalOrdersProcessedDetail=%s orders processed: %s new + %s already present
+HistoricalOrdersImportedTitle=%s orders imported (%s%%)
+HistoricalOrdersSkippedTitle=%s orders skipped (already present) (%s%%)
+HistoricalOrdersRemainingTitle=%s orders not processed (%s%%)
+MaintenanceDuplicateProductStoreLine=Dolibarr Product ID: %s (store %s, %s mappings)
+MaintenanceDuplicateStoreLegacy=no store (legacy)
+MaintenanceMoreDuplicates=... and %s more
+
+# --- 52-4: asynchronous stock push queue ---
+Doli2ShopStockPushQueueProcess=Process stock push queue
+Doli2ShopStockPushQueueProcessDesc=Drains the Dolibarr to Shopify stock push queue and pushes the current value to mapped stores (asynchronous, outside invoice/shipment validation)
+
+# --- 2.4.5: discount repair tool for pre-existing imports ---
+DiscountRepairTab=Discount Repair
+DiscountRepairTitle=Repair Imported Discounts
+DiscountRepairIntro=Repairs Shopify orders imported before the v2.2.9 fix whose percentage discount line is undervalued by a (1 + VAT) factor. No Shopify network call — detection is based on data already stored locally.
+DiscountRepairWarning=Only draft orders are corrected automatically. Validated/invoiced orders are only listed with the delta to regularize via a credit note (Dolibarr audit trail preserved).
+DiscountRepairCountLabel=%s candidate order(s)
+DiscountRepairScanButton=Preview (dry-run)
+DiscountRepairScanInProgress=Scanning...
+DiscountRepairApplyButton=Apply corrections
+DiscountRepairApplyInProgress=Applying...
+DiscountRepairConfirm=This will attempt to correct up to %s candidate order(s) (drafts only). Locked orders will only be flagged. Continue?
+DiscountRepairProgressTitle=Processing...
+DiscountRepairPreviewTitle=Candidate orders preview
+DiscountRepairColOrder=Order
+DiscountRepairColStatus=Status
+DiscountRepairColClassification=Classification
+DiscountRepairColCurrentHT=Current amount (excl. VAT)
+DiscountRepairColExpectedHT=Expected amount (excl. VAT)
+DiscountRepairColDeltaHT=Delta (excl. VAT)
+DiscountRepairComplete=Processing complete
+DiscountRepairCorrected=Corrected
+DiscountRepairManualRequired=Locked (credit note required)
+DiscountRepairManualReview=Needs manual review
+DiscountRepairNotAffected=Already correct
+DiscountRepairErrors=Errors
+DiscountRepairNoErrors=No errors — processing completed successfully.
+DiscountRepairNoCandidates=No candidate orders — nothing to process.
+ActionType_discount_repair=Discount repair
+
+# --- 2.4.5 : échec OAuth explicite + contrôle de schéma ---
+OAuthStoreFailedCause=Technical cause: %s
+OAuthStoreSchemaIncomplete=Separately detected issue — incomplete database schema: missing columns on the stores table (%s). Disable then re-enable the Doli2Shop module to apply the migration.
+OAuthStoreSchemaTableMissing=The stores table (%s) is missing from the database: the module installation is incomplete. Disable then re-enable the Doli2Shop module to create the missing tables.
+OAuthStoreSchemaUnknown=The database schema status could not be verified (the check query failed). See the Dolibarr log for details.
+OAuthStoreReconnectNotFound=The store to reconnect (id %s) cannot be found in this entity — it was probably deleted in the meantime. Start again from "Connect a store".
+
+# --- hotfix 2.5.0 : garde-fou domaine Shopify dupliqué (reconnexion boutique secondaire) ---
+OAuthStoreDomainConflict=The Shopify domain %s is already linked to the store "%s" (id %s). Reconnect that store from its own record instead, or disconnect it first if you want to move this domain elsewhere.
+OAuthStoreDomainRetargeted=The Shopify domain %s already belongs to the store "%s" (id %s): that store was updated instead of the one initially targeted.
+OAuthPostConnectionSkippedStoreRefetchFailed=Reconnection succeeded for the store "%s" (id %s), but automatic location/webhook configuration could not be attempted (the store could not be reloaded right after reconnecting). Check them manually if needed.
+OAuthStoreDomainConflictInactiveOwner=The Shopify domain %s belongs to the disabled store "%s" (id %s). Re-enable it, then use its own "Reconnect" button to reconnect it.
+
+# --- story doublon-is-default-boutiques-non-empeche (review 3 couches 2026-09-26) ---
+OAuthDefaultStoreDemotedByRace=The store %s (id %s) was created as a SECONDARY store: another concurrent connection became the default store in the meantime. Reconnect it explicitly as the default store if that was not intended.
+OAuthDefaultStoreRaceUnconfirmed=The state of the newly created store (id %s) could not be confirmed after a concurrent connection conflict (reread failed). It was treated as a SECONDARY store as a precaution — check its status in the store list.
+
+# --- 58-1 : observabilité de la file de push stock ---
+StockPushQueueTitle=Stock push queue observability
+StockPushQueueIntro=Tracks the state of the asynchronous queue (Story 52-4) that pushes Dolibarr stock to Shopify: counters by status, a stale-queue alert, and a way to requeue products stuck in dead-letter.
+StockPushQueueCountPending=Pending
+StockPushQueueCountProcessing=Processing
+StockPushQueueCountDeadLetter=Dead-letter
+StockPushQueueStaleWarning=%s item(s) pending for more than %s minute(s)
+StockPushQueueStaleWarningCauses=Likely causes: Dolibarr CRON not running, Shopify unreachable, or the connection token needs reconnecting.
+StockPushQueueViewActionLog=View the detailed attempt history
+StockPushQueueNoDeadLetter=No product in dead-letter — the queue is healthy.
+StockPushQueueColumnProduct=Product
+StockPushQueueColumnTries=Attempts
+StockPushQueueColumnLastAttempt=Last attempt
+StockPushQueueColumnLastError=Last known error
+StockPushQueueProductDeleted=deleted product
+StockPushQueueLastErrorKnownNotCurrent=Last known error at the time of failure — may no longer reflect the current state
+StockPushQueueRequeueConfirm=Requeue the selected products? The next CRON run will retry pushing their stock to Shopify.
+StockPushQueueRequeueButton=Requeue selection
+StockPushQueueRequeueDone=%s product(s) requeued for a new stock push cycle.
+StockPushQueueRequeueNone=None of the selected products could be requeued (they may have already been picked up in the meantime).
+
+# --- 58-2 : verrou et traçabilité de la recorrection des remises ---
+DiscountRepairAlreadyRunning=A discount repair is already running for this entity (another tab or concurrent run) — please try again shortly.
+
+# Story 58-5 (AC4): treatment of out-of-sale products already pushed to Shopify
+OffSaleProductsTitle=Out-of-sale products already pushed
+OffSaleProductsTab=Out-of-sale products
+OffSaleProductsIntro=Identifies Dolibarr products that went out of sale (not "For Sale") but are already present on Shopify, and offers a choice of treatment: leave as draft, archive, or delete.
+OffSaleProductsCandidateCount=%s candidate product(s)
+OffSaleActionLeaveDraft=Leave as draft (no action)
+OffSaleActionArchive=Archive on Shopify
+OffSaleActionDelete=Permanently delete on Shopify
+OffSaleDeleteWarning=Irreversible action: the product handle, its images, its SEO and links from past orders will be permanently lost.
+OffSaleDeleteConfirm=DELETE
+OffSaleDeleteConfirmRequired=Missing delete confirmation — check the box and type the confirmation word.
+OffSaleLicenseBlocked=This store is not allowed to perform this action (invalid license or unlicensed secondary store).
+StockPushQueueDeadLetterTruncated=%s failure(s) shown out of %s in total: the %s oldest ones are not listed here. Requeue the ones shown to bring up the next batch.
+StoreProposalCategoryUnsupported=Not available: your Dolibarr version does not support categories on quotes yet.
+SetupSavedWithErrors=Configuration saved, but some values could not be stored (see the errors above).
+
+# --- 58-4 : i18n des pages de diagnostic et parité ---
+DiagSystemDolibarrVersion=Dolibarr Version
+DiagSystemPhpVersion=PHP Version
+DiagSystemPhpVersionHelp=PHP 7.4+ required
+DiagSystemExtensionLabel=Extension %s
+DiagValuePresent=Present
+DiagValueMissing=Missing
+DiagSystemDbType=Database type
+DiagSystemDbVersion=Database version
+DiagSystemDbExtension=Database extension
+DiagSystemDbExtensionPresentValue=Present (mysqli/PDO)
+DiagSystemDbExtensionHelp=mysqli or PDO required
+DiagSystemTimezone=Server timezone
+DiagSystemMemoryLimit=PHP memory limit
+DiagSystemExecTimeout=Execution timeout
+DiagSystemModuleDirPerms=Module directory permissions
+DiagValueWriteOk=Write OK
+DiagValueNoWrite=No write access
+DiagSystemPhotoPathLabel=Dolibarr product photo path
+DiagSystemPhotoPathOldValue=Old format detected (PRODUCT_USE_OLD_PATH_FOR_PHOTO=1)
+DiagSystemPhotoPathOldHelp=Your product photos are stored in Dolibarr's old directory format. This prevents the Documents API from finding the images and blocks image sync to Shopify. SOLUTION: 1) Run via SSH at the Dolibarr root: php scripts/product/migrate_picture_path.php  2) Set the PRODUCT_USE_OLD_PATH_FOR_PHOTO constant to 0 in Home → Setup → Other Setup → Variables. Full documentation: docs/troubleshooting/IMAGES_PATH_FIX.md
+DiagSystemPhotoPathModernValue=Modern format (OK)
+DiagModuleStoreUrlLabel=Store URL
+DiagValueNotConfiguredF=Not configured
+DiagModuleApiKeyLabel=API Key
+DiagValueConfiguredF=Configured
+DiagModuleAccessTokenLabel=Access token
+DiagValueConfiguredM=Configured
+DiagValueMissingM=Missing
+DiagModuleApiSecretKeyLabel=API secret key
+DiagModuleLocationIdLabel=Location ID
+DiagValueNotConfiguredM=Not configured
+DiagModuleSyncDirectionLabel=Collection sync direction
+DiagModuleConflictResolutionLabel=Conflict resolution
+DiagModuleHistoricalImportStartLabel=Historical import start date
+DiagModuleHistoricalImportResumeLabel=└─ Current resume point
+DiagSyncDirectionDolToShop=Dolibarr → Shopify
+DiagSyncDirectionShopToDol=Shopify → Dolibarr
+DiagSyncDirectionBidirectional=Bidirectional
+DiagSyncConflictDolibarrPriority=Dolibarr priority
+DiagSyncConflictShopifyPriority=Shopify priority
+DiagSyncConflictMostRecent=Most recent
+DiagValueUndefined=Undefined
+DiagTableLabel=Table: %s
+DiagTableSchemaLabel=Table %s (schema)
+DiagTableSchemaCompleteValue=Complete
+DiagTableSchemaIncompleteValue=Missing columns
+DiagTableSchemaAbsentValue=Table missing
+DiagTableSchemaUnknownValue=Undetermined
+DiagCronDuplicatesDetectedLabel=DUPLICATES DETECTED for %s
+DiagCronDuplicatesCountValue=%s CRONs found instead of 1
+DiagCronSolutionsLabel=Available solutions
+DiagCronSolutionsValue=1) SQL: run the 2.0.25→2.0.26 update | 2) Interface: use the button below
+DiagCronCleanupLabel=Automatic cleanup
+DiagCronCleanupConfirm=Are you sure you want to delete the duplicate CRONs?
+DiagCronCleanupLinkText=Clean up duplicates now
+DiagCronActivateLabel=Solution
+DiagCronActivateConfirm=Activate this CRON?
+DiagCronActivateLinkText=Activate now
+DiagCronLastRunLabel=├─ Last run
+DiagCronResultLabel=├─ Result
+DiagCronResultRunning=Running or not yet executed
+DiagCronOutputLabel=└─ Output
+DiagCronSummaryLabel=CRON Summary
+DiagCronSummaryDuplicatesValue=Problem detected: duplicates found
+DiagApiTestLabel=API test
+DiagApiModuleDisabledValue=Module disabled
+DiagApiStoreLabel=Store: %s
+DiagApiStoreNotConnectedValue=Not connected (missing credentials)
+DiagApiConnectionForStoreLabel=Connection — %s
+DiagValueSuccess=Success
+DiagValueFailure=Failed
+DiagApiErrorForStoreLabel=Error — %s
+DiagErrorWithMessage=Error: %s
+DiagApiConfigMissingValue=Missing configuration
+DiagApiConfigIncompleteValue=Incomplete configuration
+DiagApiConnectionLabel=API connection
+DiagApiStoreNameLabel=Store name
+DiagApiErrorLabel=API error
+DiagApiConnectionImpossibleValue=Connection impossible - Check the configuration
+DiagSyncLastCollectionsLabel=Last collections sync
+DiagSyncProductsCountLabel=Products synced
+DiagSyncLastProductsLabel=Last products sync
+DiagSyncOrdersCountLabel=Orders synced
+DiagSyncLastOrdersLabel=Last orders sync
+DiagSyncCollectionsMappedLabel=Collections mapped
+DiagSyncCategoriesLabel=Syncable categories
+DiagSyncCategoryParentExcludedNote=Parent category (ID: %s) excluded
+DiagOrdersTotalsMismatchLabel=Orders with a Shopify/Dolibarr totals mismatch
+DiagOrdersTotalsMismatchBreakdown=Of which %s rounding mismatch(es) (tolerable) and %s PROPORTIONAL mismatch(es) (possible sign of a systematic calculation error, investigate as a priority).
+DiagOrdersTotalsMismatchOrdersList=Orders concerned (most recent first): %s.
+DiagOrdersTotalsMismatchMoreOmitted=(+%s more not shown)
+DiagVariantMismatchLabel=Variants/declinations with no SKU match
+DiagVariantMismatchBreakdown=Of which %s Dolibarr declination(s) with no matching Shopify variant and %s Shopify variant(s) with no matching Dolibarr declination — stock for these items is NOT synchronized.
+DiagVariantMismatchProductsList=Products concerned (most recent first): %s.
+DiagVariantMismatchMoreOmitted=(+%s more not shown)
+DiagLogsFileLabel=Log file
+DiagLogsSizeLabel=Log size
+DiagLogsRecommendationLabel=Recommendation
+DiagLogsArchiveRecommendationValue=Archive the log file (> 100 MB)
+DiagLogsNotFoundValue=Not found in standard locations
+DiagApiPublicationsLabel=Publications/Sales channels
+DiagApiNoPublicationsFoundValue=No publication found
+DiagApiPublicationsScopeHelp=Check that your Shopify app has the "read_channels" scope and that sales channels are configured
+DiagApiTestDiagnosticLabel=Diagnostic test
+DiagApiNoChannelFoundValue=No channel found - Check the API configuration
+DiagApiPublicationsAvailableLabel=Available publications
+DiagApiChannelsFoundCountValue=%s channel(s) found
+DiagApiChannelsDetectedLabel=Detected channels
+DiagApiChannelsMoreSuffix=... (and %s more)
+DiagApiPublicationsJsonLabel=Publications JSON export
+DiagApiTestPublicationsLabel=Publications test
+DiagSupportErrorLabel=Support error
+DiagSupportErrorHelp=Check that the SupportManager class is correctly configured
+DiagSupportNoPurchaseEmailHelp=Set your Dolistore purchase email in Setup → Shopify → Support tab
+DiagSupportNoLicenseValidationHelp=No license validation possible without a purchase email or serial number
+DiagSupportNoLicenseFoundForDomain=No license found for %s
+DiagSupportEmailDetectionLegacyNote=Detected by email — legacy method
+DiagSupportApiBillingUnavailableNote=Billing API unavailable — license mode cannot be determined
+DiagSupportSerialAutoFoundNote=Serial number automatically found via purchase email
+DiagSupportUnknownErrorNote=Unknown error - Check your Dolistore purchase email
+DiagSupportSerialLegacyModeNote=Legacy mode - Set a purchase email in Setup → Support for automatic validation
+# --- 58-4 (review) : titres de sections et en-têtes de colonnes des pages de diagnostic ---
+DiagSectionSystemTitle=System checks
+DiagSectionModuleTitle=Module status
+DiagSectionCronTitle=Scheduled jobs
+DiagSectionApiTitle=Shopify API connectivity
+DiagSectionSyncTitle=Recent synchronisations
+DiagSectionLogsTitle=Log files
+DiagColumnCheck=Check
+DiagColumnValue=Value
+DiagColumnStatus=Status
+DiagWebhookRowsTitle=Webhook rows in database
+DiagWebhookRowsNone=No row recorded
+DiagWebhookRowsQueryFailed=Could not be read
+DiagWebhookRowsDuplicatedTopics=Topics carried by several rows
+DiagWebhookRowsDuplicatedNote=Several rows coexist for the same topic (inherited from before multi-store). Harmless since 2.4.7, but worth cleaning up.
+DiagValueNone=None
+
+DiagWebhookRowsTableMissing=Table missing
+DiagWebhookRowsTableMissingNote=The webhooks table does not exist yet: disable and re-enable the module to run the migrations.
+DiagAmbiguousShopDomainTitle=Store declared on several entities
+DiagAmbiguousShopDomainValue=Store %s is configured on entities %s: ALL of its webhooks are refused.
+DiagAmbiguousShopDomainNote=The module cannot guess which company the orders belong to, so it refuses rather than writing to the wrong one. Remove this store's configuration from the entity that should no longer hold it. Beware: Shopify eventually deletes a subscription whose calls keep failing.
+DiagWebhookRowsTruncated=Further rows not listed
+# Story 2.4.7-4 — Package file integrity (build/manifest.md5 manifest)
+DiagIntegrityTitle=Package file integrity
+DiagIntegrityUnverifiable=Not verifiable (no manifest)
+DiagIntegrityUnverifiableNote=This package was installed before version 2.4.7, or installed manually: no checksum manifest is available to compare files against the delivered package.
+DiagIntegrityFilesChecked=Files checked
+DiagIntegrityFilesConform=Conforming files
+DiagIntegrityConform=All files match the delivered package
+DiagIntegrityMissingFiles=Missing files
+DiagIntegrityMissingNote=These files listed in the manifest are missing from disk: the deployment of this version is probably incomplete. Disable then re-enable the module, or redeploy the full package.
+DiagIntegrityModifiedFiles=Modified files
+DiagIntegrityModifiedNote=These files differ from the delivered package. Common cause: an FTP transfer in ASCII mode, which converts line endings — switch the transfer back to binary mode. Another possible cause: a manual edit of the file.
+DiagIntegrityUnreadableFiles=Unreadable files
+DiagIntegrityUnreadableNote=These files exist but could not be read (insufficient permissions for the web server).
+DiagIntegrityRejectedPaths=Paths rejected from the manifest
+DiagIntegrityRejectedPathsNote=The manifest contains invalid paths (outside the module folder): they were ignored without being checked.
+DiagIntegrityInvalidLines=Unreadable manifest lines
+DiagIntegrityInvalidLinesNote=Some manifest lines do not match the expected format and were ignored.
+DiagIntegrityTruncated=Additional files not listed
+DiagIntegrityPartial=Incomplete verification
+DiagIntegrityPartialNote=Part of the shipped manifest could not be read: the matching files were therefore not verified. No file is reported as differing, however.
+DiagLocationTitle=Module location
+DiagLocationExecutedPath=Actually executed folder
+DiagLocationNoSecondaryCopy=No secondary copy detected
+DiagLocationSecondaryCopyDetected=Secondary copy detected
+DiagLocationSecondaryCopyNote=Two distinct locations were detected for this module. On a network mount or a Docker volume mounted in two places, realpath() can report two different paths for the SAME underlying storage. Deployed updates may land in the inactive folder. Check which of the two folders is actually served before deleting anything — we cannot guarantee that no data is stored there.
+DiagLocationUnresolvedNote=The executed folder's location could not be resolved (permissions, unusual filesystem). Detecting a possible secondary copy is therefore inoperative until this path can be verified — no secondary copy alert is raised in this case.
+DiagLocationUnverifiableCandidate=Unverifiable candidate location
+DiagLocationUnverifiableCandidateNote=This location exists but could not be verified (permission denied, or an open_basedir restriction on shared hosting). It may be a secondary copy of the module without the diagnostic being able to confirm it — check it manually.
+DiagLocationTruncated=Additional locations not shown
+
+# --- 2.5.3 : imported photo duplicates cleanup (Story import-images-duplique) ---
+ImageDuplicatesCleanupTab=Duplicate photos
+ImageDuplicatesCleanupTitle=Imported photo duplicates cleanup
+ImageDuplicatesCleanupIntro=Before the 2026-09-07 fix, every Shopify sync (the "products/update" webhook in particular) re-copied all of the product's photos under a randomly generated name (uniqid()): none of them could recognize the file dropped by the previous sync. This tool identifies copies with strictly identical content and lets you delete them after a preview. After a cleanup, the photos of the affected products are sent to Shopify once more, without creating any extra media. A recompressed or re-exported copy is not strictly identical: it is not proposed.
+ImageDuplicatesCleanupWarning=Only files matching EXACTLY the pattern deposited by the module (product reference + random identifier) AND having at least one copy with strictly identical content are proposed. A different photo is never proposed, and photos you uploaded yourself are never affected. For each group of identical copies, one copy is kept (the one used by the module, otherwise the product's first photo, otherwise the most recent); the others are proposed for deletion. Nothing is ticked by default: tick the copies you want to delete.
+ImageDuplicatesCleanupNoCandidates=No duplicates detected — nothing to clean up.
+ImageDuplicatesCleanupColProduct=Product
+ImageDuplicatesCleanupColFile=File
+ImageDuplicatesCleanupColSize=Size
+ImageDuplicatesCleanupColDate=Date
+ImageDuplicatesCleanupColAction=Action
+ImageDuplicatesCleanupKept=Kept
+ImageDuplicatesCleanupApplyButton=Delete selected duplicates
+ImageDuplicatesCleanupApplyConfirm=This will permanently delete %s selected file(s) (and their thumbnails). Continue?
+ImageDuplicatesCleanupNothingSelected=No copy is ticked: tick at least one file to delete.
+ImageDuplicatesCleanupLockBusy=A cleanup is already running for one of these products: nothing was deleted for it. Please try again in a moment.
+ImageDuplicatesCleanupApplied=%s file(s) successfully deleted.
+ImageDuplicatesCleanupErrors=Errors encountered:
+
+# Story reprise-des-commandes-importees-en-prix-hors-taxes: audit (never a correction) of orders
+# imported tax-excluded before the e825f456 fix
+UnderpriceAuditTab=Underprice Audit
+UnderpriceAuditTitle=Audit Underpriced Orders (Tax-Excluded)
+UnderpriceAuditIntro=Lists Shopify orders imported before the e825f456 fix on a tax-excluded store, whose recorded amount is undervalued (division by 1+VAT applied to an already tax-excluded price). No Shopify network call — detection is based on the historical note already stored locally.
+UnderpriceAuditWarning=This tool is NOT an automatic corrector: it NEVER writes to an order, an invoice, or a payment. It only lists the orders concerned and the amount at stake — the accounting treatment (credit note) remains a decision and an action of the client, outside this tool.
+UnderpriceAuditCountLabel=%s candidate order(s)
+UnderpriceAuditScanButton=Preview (dry-run)
+UnderpriceAuditScanInProgress=Scanning...
+UnderpriceAuditApplyButton=Record the audit
+UnderpriceAuditApplyInProgress=Recording...
+UnderpriceAuditConfirm=This will record the audit verdict for up to %s candidate order(s). NO order, invoice or payment will be modified — only the verdict (audit trail) is persisted. Continue?
+UnderpriceAuditProgressTitle=Processing...
+UnderpriceAuditPreviewTitle=Candidate orders preview
+UnderpriceAuditColOrder=Order
+UnderpriceAuditColStatus=Status
+UnderpriceAuditColVerdict=Verdict
+UnderpriceAuditColRecordedTTC=Recorded amount (incl. VAT)
+UnderpriceAuditColRealTTC=Real amount (incl. VAT, Shopify)
+UnderpriceAuditColDeltaTTC=Delta (incl. VAT)
+UnderpriceAuditColAction=Action to take
+UnderpriceAuditComplete=Audit complete
+UnderpriceAuditAlreadyCorrect=Already correct
+UnderpriceAuditManualRequired=Action required (outside this tool)
+UnderpriceAuditManualReview=Needs manual review
+UnderpriceAuditErrors=Errors
+UnderpriceAuditNoErrors=No errors — audit completed successfully.
+UnderpriceAuditNoCandidates=No candidate orders — nothing to audit.
+UnderpriceAuditAlreadyRunning=An underprice audit is already running for this entity (another tab or concurrent run) — please try again shortly.
+UnderpriceAuditTotalDelta=Total gap: %s
+UnderpriceAuditMixedCurrencies=Total gap cannot be summed: multiple currencies in this batch (%s) — see the per-order detail
+UnderpriceAuditReasonNoHistoricalNote=No historical Shopify note — no oracle available, manual verification required
+UnderpriceAuditReasonNoteUnparseable=Unreadable Shopify note — manual review required
+UnderpriceAuditReasonMismatchUnexplained=Unexplained gap (not the known signature) — manual review required
+UnderpriceAuditReasonMatchesNote=Amount matches — no action
+UnderpriceAuditReasonUnderpricedDraft=Draft, not invoiced — can be corrected directly in the order (no automatic action)
+UnderpriceAuditReasonUnderpricedCanceled=Cancelled order — never invoiced, no regularization needed
+UnderpriceAuditReasonUnderpricedCommitted=Invoiced/paid order — flagged, treatment via credit note OUTSIDE THIS TOOL
+
+# Story 66-6 — Shopify customer <-> third party link (third party card, read only)
+ShopifyCustomerLink=Shopify customer
+ShopifyCustomerLinkStore=store
+ShopifyCustomerEmailMandatoryCause=The Dolibarr option SOCIETE_EMAIL_MANDATORY (Setup > Third parties) requires an e-mail for every third party, but this Shopify customer has none (order placed with a phone number only): disable this option, or enter the customer's e-mail in Shopify.
+ShopifyOrderNoCustomerIdentity=Order %s has no customer identity (no e-mail, no Shopify customer id, no name, phone or address) — check the "Protected customer data" access of the Shopify app, then replay the event
+SyncReportCollectionsAutomaticSkipped=%s collection(s) driven by conditions in Shopify: the module does not add products to them — switch the collection to manual if you want the module to fill it
+SyncReportCollectionsAutomaticRefused=%s collection(s) refused by Shopify (message pointing to an automatic collection): no product could be attached — add a condition or switch the collection to manual in Shopify
+SyncReportCollectionsDetailUnreadable=%s collection(s) skipped as a precaution: Shopify refuses to return their conditions, so the module cannot tell whether they are driven by conditions and adds no products to them
+Doli2ShopBackfillConflictsWarning=%s settings mapping(s) in conflict while attaching to the default store: the same key already existed, attached to the store, with a different value. The attached mapping is kept, the other one is left untouched (details in the module log).
+ProductOptionsLimitRefusal=Product %s refused before sending: %s options after merging attributes with the same label, Shopify accepts at most %s. Options: %s. Remove or group an attribute in Dolibarr.
+ProductVariantsDroppedRefusal=Product %s refused before sending: %s active variant(s) cannot be sent (%s). Shopify would delete the variants missing from the request; complete or fix these variants in Dolibarr.
+ProductTitleUnreadableRefusal=Product %s: content update refused, the title of Shopify product %s could not be read (the "Synchronize Descriptions" option is disabled, so the module must not rename it). Automatic retry after the waiting period. No Shopify data was modified.
+KitStockInvalidCycle=Kit %s: stock not sent to Shopify, the composition contains a cycle (a product is, directly or not, its own component). Fix the composition in Dolibarr.
+KitStockInvalidDepth=Kit %s: stock not sent to Shopify, the composition is deeper than %s levels. Simplify the composition in Dolibarr.
+KitStockInvalidNodes=Kit %s: stock not sent to Shopify, the composition has more than %s products to examine. Simplify the composition in Dolibarr.
+KitStockInvalidUnreadable=Kit %s: stock not sent to Shopify, product %s of its composition is unreadable (read error or product not found). New attempt at the next cycle.
+SyncOptionsProductsNotConfigured=The product direction will not be saved until you choose one. With no setting, the sync engine works in "both directions".
+SyncOptionsUnrecognizedValue=Unrecognized value stored for the product direction: %s. It is left unchanged until you choose a direction.
+SyncOptionsNothingChanged=No change: nothing was saved.
+SyncOptionsWriteFailed=Failed to save constant %s: no change was saved.
+CronNoneChanged=No product CRON was modified.
+CronNotFound=CRON not found: %s. Check the list of scheduled jobs.
+CronUpdateFailed=Failed to update the CRON: %s. The saved setting is kept.
+OrdersImportDisabledNotice=Shopify order reception is disabled ("Sync Directions" setting): no order is imported by this task.
+OrdersImportDisabledWarning=No Shopify order is imported: webhook, catch-up and historical import are stopped by the "Orders Synchronization" setting of this screen. Invoices and payments of already imported orders are not finalized either until it is enabled again.
+CronPausedButExpectedActive=The %s CRON is paused although the direction expects it active: re-enable it in Scheduled jobs if intended.
+CronActiveButExpectedInactive=The %s CRON is active although the direction expects it inactive: disable it in Scheduled jobs if intended.
+ProductPriceBasisUnreadableRefusal=Product %s refused before sending: the price setting of the Shopify shop (prices including or excluding taxes) could not be read, so the module cannot know whether to send the tax-inclusive or the tax-exclusive price. The product will be retried automatically on a later pass. No Shopify data was modified.
+ProductPriceNotFiniteRefusal=Product %s refused before sending: the calculated tax-exclusive price is not a valid number. No Shopify data was modified.
+ProductEmptyVariantsCountUnreadableRefusal=Product %s: the number of combinations (or linked rows) could not be read in Dolibarr: update refused as a precaution, sending it could delete variants of the Shopify product. No Shopify data was modified. Automatic retry after the waiting period.
+ProductLinkedChildSyncRefusal=Product %s: variant of product %s in Dolibarr, individual synchronization refused: sending it as a simple product would replace the variants and images of the parent's Shopify product. No Shopify data was modified. Synchronize the parent product %s: its variants are sent with it.
+ProductLinkedChildOrphanCombinationRefusal=Product %s: variant of a parent product (#%s) that no longer exists in Dolibarr (orphan combination), synchronization refused: sending it as a simple product would replace the variants and images of the Shopify product. No Shopify data was modified. Delete the orphan combination (or the product) in Dolibarr, or restore the parent product.
