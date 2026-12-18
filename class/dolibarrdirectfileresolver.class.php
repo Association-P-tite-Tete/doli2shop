@@ -11,7 +11,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.11
  * @since       2.5.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -66,6 +66,14 @@ class DolibarrDirectFileResolver
     private $entity;
 
     /**
+     * 2.6.11 (balayage des médias obsolètes, AC12) : la dernière requête d'index `llx_ecm_files` a-t-elle ÉCHOUÉ ? Une requête en échec rend `[]`
+     * (comme un produit sans photo) ; seul ce drapeau les distingue. Remis à faux au début de chaque appel de fetchOrderedImagesFromDb().
+     *
+     * @var bool
+     */
+    private $lastIndexQueryFailed = false;
+
+    /**
      * Constructeur minimal — PAS de ShopifyApi ni de chargement de configuration.
      * Le resolver est autonome : il n'a besoin que d'un handle DB et d'une entité.
      *
@@ -105,9 +113,9 @@ class DolibarrDirectFileResolver
                 // classe de symptôme que celle corrigée ici, avec un seuil plus étroit.
                 //
                 // ⛔ On ne FUSIONNE PAS pour autant. Ajouter d'office les fichiers du disque
-                // reviendrait à publier des images que le client n'a peut-être pas voulues (un
+                // reviendrait à publier des images que l'exploitant n'a peut-être pas voulues (un
                 // ancien visuel resté sur le serveur, par exemple) — un effet de bord bien pire
-                // qu'une image manquante, et sur le catalogue de TOUS les clients. Cet
+                // qu'une image manquante, et sur le catalogue de TOUTES les installations. Cet
                 // arbitrage appartient au mainteneur, pas à ce correctif.
                 //
                 // On rend donc l'écart VISIBLE, ce qui est précisément ce qui manquait au
@@ -137,7 +145,196 @@ class DolibarrDirectFileResolver
             );
         }
 
-        return $this->scanProductPhotoDirFallback($product);
+        // Format IDENTIQUE à celui du chemin indexé : la date de modification (`mtime`, utile au seul contrôle de complétude) n'en fait pas partie.
+        // 2.6.11 (review R4) : ce repli d'ENVOI est STRICTEMENT celui de la 2.6.10 (mêmes fichiers, même ordre : rien n'est exclu par son nom, les photos illisibles restent listées) ;
+        // seule la propriété `mtime` est retirée pour garder le format. Ce que le module publie chez Shopify ne change pas dans ce correctif.
+        return array_map(function ($diskImage) {
+            unset($diskImage['mtime']);
+            return $diskImage;
+        }, $this->scanProductPhotoDirFallback($product, true, $unusedUnreadable, true));
+    }
+
+    /**
+     * Liste les images d'un produit ET dit si cette liste est COMPLÈTE (2.6.11, balayage des médias obsolètes, AC12).
+     *
+     * `listProductImages()` rend `[]` quand la requête d'index échoue (simple WARNING) puis retombe sur le disque, et un index partiellement
+     * obsolète rend moins d'images que le disque (écart seulement journalisé) : l'appelant ne peut pas distinguer « le produit n'a plus cette
+     * photo » de « la liste est incomplète ». Un média Shopify ne doit être retiré que sur une ABSENCE CONFIRMÉE : cette méthode porte la preuve.
+     *
+     * Décision du 12/12/2026 : la liste est l'UNION de l'index et du disque. Une photo présente dans le dossier du produit mais absente de l'index (dépôt par FTP,
+     * copie) COMPTE COMME VOULUE : elle est ajoutée à `images` (clé `diskOnly` = true) et la liste reste COMPLÈTE ; il n'y a plus de refus « disque plus riche que l'index ».
+     * `listProductImages()` n'envoie que l'index tant qu'il porte au moins une photo exploitable (repli disque sinon, STRICTEMENT comme en 2.6.10). Review R4 : AUCUN nom n'exclut une photo du dossier (cachés, `._*`,
+     * `*_mini.*`, `*_small.*` comptent comme voulus, donc protégés : en cas de doute on garde) ; seuls `thumbs/` (sous-dossier) et les non-images sont hors liste, comme en 2.6.10. Une photo du dossier que PHP ne peut pas
+     * lire n'est pas listée mais rendue dans `unreadable` ([{name, size, mtime}]) ; un index dont AUCUNE ligne n'a de fichier
+     * lisible est `index-sans-fichier` (incomplet) même si le disque porte un fichier ; une racine ne portant que des entrées système (`lost+found`, `@eaDir`, `#recycle`, `.snapshot`…) est « vide ».
+     *
+     * `complete` est FAUX quand : la référence est vide ; la requête d'index échoue ; l'index porte des lignes mais aucun fichier lisible ET le disque est vide (index obsolète
+     * ou stockage absent) ; ni l'index ni le disque ne donnent de photo ET le disque ne prouve pas sa santé : dossier de photos présent mais illisible ou lien cassé, racine des
+     * photos absente, illisible, non traversable ou VIDE (point de montage sans volume : aucun autre produit n'y a de dossier), racine de secours illisible. Une liste VIDE est
+     * `complete` quand le dossier de photos existe, est lisible et ne contient aucune image, OU quand il est absent sous une racine saine et non vide (Dolibarr ne crée le
+     * dossier qu'au premier dépôt : produit réellement sans photo). Limite : un volume partiellement monté (racine non vide, dossier du produit manquant) ne se détecte pas.
+     * Aucun cache : chaque appel relit l'index et le disque.
+     *
+     * @param object $product Produit Dolibarr (au minimum : id, ref ; entity optionnel)
+     * @return array{images: array<array{name:string, relativename:string, size:int, level1name:string, position:int, mtime?:int, diskOnly?:bool}>, complete: bool, reason: string, unreadable?: array}
+     *         `reason` : '' si complète, sinon un code court (ref-vide, index-illisible, index-sans-fichier, dossier-illisible, disque-illisible)
+     * @since 2.6.11
+     */
+    public function listProductImagesChecked($product): array
+    {
+        $rawRef = trim((string) ($product->ref ?? ''));
+        if ($rawRef === '' || dol_sanitizeFileName($rawRef) === '') {
+            return ['images' => [], 'complete' => false, 'reason' => 'ref-vide'];
+        }
+
+        $orderedImages = $this->fetchOrderedImagesFromDb($product);
+        if ($this->lastIndexQueryFailed) {
+            return ['images' => [], 'complete' => false, 'reason' => 'index-illisible'];
+        }
+
+        $indexed = !empty($orderedImages) ? $this->buildImagesFromOrderedMap($orderedImages, $product) : [];
+        $unreadableOnDisk = [];
+        $onDisk = $this->scanProductPhotoDirFallback($product, false, $unreadableOnDisk);
+
+        if (!empty($indexed)) {
+            // Décision du 12/12/2026 : le disque COMPTE. Les photos du dossier absentes de l'index s'ajoutent à la liste (union), sans jamais la rendre incomplète.
+            $indexedNames = [];
+            foreach ($indexed as $indexedImage) {
+                $indexedNames[basename((string) $indexedImage['name'])] = true;
+            }
+            $merged = $indexed;
+            // Les photos du disque seul viennent APRÈS toute ligne indexée (position strictement supérieure à la plus grande position de l'index).
+            $position = 0;
+            foreach ($indexed as $indexedImage) {
+                $position = max($position, (int) $indexedImage['position'] + 1);
+            }
+            $position = max($position, count($indexed));
+            foreach ($onDisk as $diskImage) {
+                if (!isset($indexedNames[basename((string) $diskImage['name'])])) {
+                    $diskImage['position'] = $position++;
+                    $diskImage['diskOnly'] = true;
+                    $merged[] = $diskImage;
+                }
+            }
+            $unreadableOnDisk = $this->withoutIndexedNames($unreadableOnDisk, $indexedNames);
+            return ['images' => $merged, 'complete' => true, 'reason' => '', 'unreadable' => $unreadableOnDisk];
+        }
+
+        if (!empty($orderedImages)) {
+            // L'index porte des lignes mais AUCUNE n'a de fichier lisible (review R3) : montage dégradé, droits, NFS périmé, ou index réellement obsolète, indiscernables. Les médias
+            // de ces lignes ne peuvent pas être prouvés « retirés » : même si le disque porte d'autres photos, la liste n'est PAS confirmée complète (fail-closed).
+            return ['images' => [], 'complete' => false, 'reason' => 'index-sans-fichier'];
+        }
+
+        if (!empty($onDisk) || !empty($unreadableOnDisk)) {
+            // Index muet, le disque est la seule source : la liste est celle du disque (lisible) ; des photos illisibles sont signalées à part. Toutes sont voulues (`diskOnly`).
+            foreach ($onDisk as $diskKey => $diskImage) {
+                $onDisk[$diskKey]['diskOnly'] = true;
+            }
+            return ['images' => $onDisk, 'complete' => true, 'reason' => '', 'unreadable' => $unreadableOnDisk];
+        }
+
+        // Liste vide : la preuve d'absence vient de la santé du disque (dossier du produit, racines).
+        $diskProblem = $this->diagnoseUnprovenEmptyListing($product);
+        if ($diskProblem !== '') {
+            return ['images' => [], 'complete' => false, 'reason' => $diskProblem];
+        }
+        return ['images' => [], 'complete' => true, 'reason' => ''];
+    }
+
+    /**
+     * Retire des photos illisibles celles que l'index connaît déjà (comparaison par nom de fichier, comme l'union).
+     *
+     * @param array $unreadable   Photos illisibles [{name, size, mtime}]
+     * @param array $indexedNames Noms de fichier de l'index (clés)
+     * @return array
+     */
+    private function withoutIndexedNames(array $unreadable, array $indexedNames): array
+    {
+        $kept = [];
+        foreach ($unreadable as $unreadableImage) {
+            if (!isset($indexedNames[basename((string) $unreadableImage['name'])])) {
+                $kept[] = $unreadableImage;
+            }
+        }
+        return $kept;
+    }
+
+    /**
+     * Preuve qu'une liste VIDE (index muet, aucun fichier exploitable) est bien « aucune photo » et non un disque qui ne répond pas (review R2, 2.6.11).
+     *
+     * Rend '' quand c'est prouvé, sinon un code : `dossier-illisible` (un dossier candidat existe sans être lisible et traversable, ou est un lien cassé) ou `disque-illisible`
+     * (racine non résolue, absente, illisible, non traversable ou vide ; racine de secours existante mais illisible ou lien cassé). La racine est celle de `multidir_output`
+     * (jamais déduite du premier candidat, qui change avec PRODUCT_USE_OLD_PATH_FOR_PHOTO). Une racine VIDE passe pour un point de montage sans volume : un stockage réel porte
+     * au moins le dossier d'un autre produit. Un dossier de produit ABSENT sous une racine saine et non vide est « sans photo ».
+     *
+     * @param object $product Produit Dolibarr
+     * @return string '' si l'absence de photo est prouvée, sinon le code de cause
+     */
+    private function diagnoseUnprovenEmptyListing($product): string
+    {
+        $resolved = $this->resolveProductPhotoDirCandidates($product);
+        foreach ($resolved['dirs'] as $dirCandidate) {
+            $candidatePath = rtrim($dirCandidate, '/');
+            if (is_link($candidatePath) && !is_dir($candidatePath)) {
+                return 'dossier-illisible';   // lien cassé : volume déconnecté
+            }
+            if (is_dir($candidatePath) && (!is_readable($candidatePath) || !is_executable($candidatePath))) {
+                return 'dossier-illisible';
+            }
+        }
+        $baseRoot = $resolved['baseRoot'];
+        if ($resolved['reason'] !== null || $baseRoot === null || !$this->isHealthyDirectory($baseRoot) || $this->isDirectoryEmpty($baseRoot)) {
+            return 'disque-illisible';
+        }
+        foreach ($resolved['fallbackRoots'] as $fallbackRoot) {
+            // Racine de secours : usuellement absente (rien à contrôler) ; si elle existe ou est un lien cassé, elle doit être saine.
+            if ((file_exists($fallbackRoot) || is_link($fallbackRoot)) && !$this->isHealthyDirectory($fallbackRoot)) {
+                return 'disque-illisible';
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Dossier existant, lisible ET traversable (un lien symbolique cassé n'est pas un dossier).
+     *
+     * @param string $path Chemin
+     * @return bool
+     */
+    private function isHealthyDirectory(string $path): bool
+    {
+        return is_dir($path) && is_readable($path) && is_executable($path);
+    }
+
+    /**
+     * Racine des photos SANS dossier de produit : aucune entrée qui soit un dossier, hors `.`, `..`, entrées cachées (`.snapshot`, `.Trash-*`, `.DS_Store`) et entrées système connues
+     * (`lost+found`, `@eaDir`, `#recycle`, `$RECYCLE.BIN`, `System Volume Information`, `Thumbs.db`, `desktop.ini`). Un volume neuf remonté vide porte ces entrées sans aucun produit : il ne doit pas
+     * passer pour sain (review R3). S'arrête au premier dossier de produit. Illisible = traité comme vide (non prouvé).
+     *
+     * @param string $path Racine
+     * @return bool
+     */
+    private function isDirectoryEmpty(string $path): bool
+    {
+        $handle = @opendir($path);
+        if ($handle === false) {
+            return true;
+        }
+        $systemEntries = ['lost+found', '@eaDir', '#recycle', '$RECYCLE.BIN', 'System Volume Information', 'Thumbs.db', 'desktop.ini'];
+        try {
+            while (($entry = readdir($handle)) !== false) {
+                if ($entry === '.' || $entry === '..' || $entry[0] === '.' || in_array($entry, $systemEntries, true)) {
+                    continue;
+                }
+                if (is_dir($path . '/' . $entry)) {
+                    return false;
+                }
+            }
+        } finally {
+            closedir($handle);
+        }
+        return true;
     }
 
     /**
@@ -146,7 +343,7 @@ class DolibarrDirectFileResolver
      *
      * Relevé par la revue 3 couches (MEDIUM) : un index partiellement obsolète laisse le
      * produit avec moins d'images qu'il n'en existe sur le disque, et le faisait jusqu'ici en
-     * silence. Ce silence est exactement ce qui a coûté une semaine de diagnostic au client à
+     * silence. Ce silence est exactement ce qui a coûté une semaine de diagnostic à l'exploitant à
      * l'origine de cette story.
      *
      * @param object $product      Produit Dolibarr
@@ -162,7 +359,7 @@ class DolibarrDirectFileResolver
         // serait donc FAUX ici : l'index n'est PAS muet, il a juste moins de lignes que le
         // disque. Avant ce fix, ce message se déclenchait par erreur sur CHAQUE produit avec
         // photo d'une installation par ailleurs parfaitement saine, à chaque synchronisation.
-        $onDisk = $this->scanProductPhotoDirFallback($product, false);
+        $onDisk = $this->scanProductPhotoDirFallback($product, false, $unusedUnreadable, true);
         $diskCount = count($onDisk);
 
         if ($diskCount <= $indexedCount) {
@@ -187,8 +384,7 @@ class DolibarrDirectFileResolver
      * add_photo()` n'indexe JAMAIS dans `ecm_files`, donc le disque y est la SEULE source ;
      * côté produit `ecm_files` reste la source de vérité PRIORITAIRE (elle porte l'ordre
      * d'affichage), ce repli ne sert que le cas où elle est muette (migration, restauration de
-     * sauvegarde, dépôt de fichier hors interface Dolibarr — dossier support d'un client,
-     * 01/09/2026).
+     * sauvegarde, dépôt de fichier hors interface Dolibarr — dossier support du 01/09/2026).
      *
      * Réutilise `resolveProductPhotoDirCandidates()` — AUCUNE seconde résolution de chemin :
      * mêmes répertoires candidats, dans le même ordre, que `getImageBinary()`/
@@ -206,7 +402,7 @@ class DolibarrDirectFileResolver
      *
      * AC3 — visibilité : journalise en LOG_WARNING (référence produit + nombre de fichiers)
      * uniquement quand le disque révèle AU MOINS UN fichier alors que l'index n'en connaît
-     * AUCUN — c'est précisément le cas silencieux qui a coûté au client de ne pas comprendre
+     * AUCUN — c'est précisément le cas silencieux qui a coûté à l'exploitant de ne pas comprendre
      * seul son incident. Si le disque est également vide, aucune photo n'existe nulle part :
      * état légitime, reste silencieux comme avant cette story.
      *
@@ -228,11 +424,15 @@ class DolibarrDirectFileResolver
      * @param bool   $logAsFallback true si cet appel est un vrai repli (journalise le WARNING
      *                              « SANS AUCUNE ligne llx_ecm_files »), false si c'est un simple
      *                              comptage de comparaison (reste silencieux sur ce WARNING précis)
-     * @return array<array{name:string, relativename:string, size:int, level1name:string, position:int}>
+     * @param array|null $unreadable (sortie, 2.6.11) fichiers-photos du dossier retenu que PHP ne peut pas lire (droits) : [{name, size, mtime}] ; ils ne sont jamais
+     *                              listés dans le résultat (sauf `$listUnreadable`) mais l'appelant doit savoir qu'ils existent
+     * @param bool $listUnreadable  true (repli d'ENVOI, identique à la 2.6.10) : les photos illisibles restent dans la liste, comme avant ; `$unreadable` est alors vide
+     * @return array<array{name:string, relativename:string, size:int, level1name:string, position:int, mtime:int}>
      * @since 2.5.3
      */
-    private function scanProductPhotoDirFallback($product, bool $logAsFallback = true): array
+    private function scanProductPhotoDirFallback($product, bool $logAsFallback = true, &$unreadable = null, bool $listUnreadable = false): array
     {
+        $unreadable = array();
         // ⚠️ Revue 3 couches (MEDIUM) : la référence doit être SANITISÉE ici, exactement comme
         // le fait `resolveProductPhotoDirCandidates()` (`dol_sanitizeFileName()`) pour construire
         // le répertoire réellement scanné. Sans cela, une référence contenant un accent ou un
@@ -260,11 +460,13 @@ class DolibarrDirectFileResolver
             }
 
             $filesFound = [];
+            $unreadableFound = [];
             foreach ($entries as $entry) {
                 if ($entry === '.' || $entry === '..') {
                     continue;
                 }
-
+                // 2.6.11 (review R4) : AUCUNE exclusion par nom (fichier caché, `._*`, `*_mini.*`, `*_small.*`) : un tel fichier est une photo que le repli d'envoi de la 2.6.10 publie ;
+                // l'écarter ferait d'un média déjà publié un média « sans photo » supprimable. Les vignettes Dolibarr vivent dans `thumbs/` (sous-dossier, écarté par is_file()).
                 $fullPath = $dirCandidate . $entry;
                 // is_file() exclut déjà 'thumbs/' (sous-répertoire) — même garde que
                 // listCategoryImages(), pas besoin d'exclusion nommée dédiée ici.
@@ -283,9 +485,21 @@ class DolibarrDirectFileResolver
                     continue;
                 }
 
-                $filesFound[] = ['filename' => $entry, 'size' => (int) $size];
+                $modifiedAt = @filemtime($fullPath);
+                if (!$listUnreadable && !is_readable($fullPath)) {
+                    // Droits (dépôt FTP d'un autre propriétaire) : jamais listé (getImageBinary() ne pourrait pas le lire), mais signalé à l'appelant.
+                    $unreadableFound[] = ['name' => $dolibarrProductRef . '/' . $entry, 'size' => (int) $size, 'mtime' => $modifiedAt === false ? 0 : (int) $modifiedAt];
+                    continue;
+                }
+
+                $filesFound[] = ['filename' => $entry, 'size' => (int) $size, 'mtime' => $modifiedAt === false ? 0 : (int) $modifiedAt];
             }
 
+            if (empty($filesFound) && !empty($unreadableFound)) {
+                // Que des photos illisibles dans ce dossier : il n'est pas « vide » (le candidat suivant ne doit pas masquer qu'elles existent).
+                $unreadable = $unreadableFound;
+                return [];
+            }
             if (empty($filesFound)) {
                 // Ce candidat existe mais est vide : essayer le candidat suivant plutôt que de
                 // conclure trop tôt (même logique de priorité que describeProductPhotosDir()).
@@ -297,7 +511,7 @@ class DolibarrDirectFileResolver
                 return strcmp($a['filename'], $b['filename']);
             });
 
-            // AC3 : le cas qui a coûté au client de ne pas comprendre seul son incident —
+            // AC3 : le cas qui a coûté à l'exploitant de ne pas comprendre seul son incident —
             // rendu visible, avec référence produit et nombre de fichiers.
             // AC5 : uniquement quand cet appel est un vrai repli — un appel de COMPTAGE
             // (warnIfDiskHasMoreFilesThanIndex()) ne doit jamais affirmer que l'index est muet.
@@ -321,8 +535,10 @@ class DolibarrDirectFileResolver
                     'size'         => $fileData['size'],
                     'level1name'   => $dolibarrProductRef,
                     'position'     => $position++,
+                    'mtime'        => $fileData['mtime'],
                 ];
             }
+            $unreadable = $unreadableFound;
 
             return $images;
         }
@@ -441,6 +657,49 @@ class DolibarrDirectFileResolver
     }
 
     /**
+     * Conditions SQL `ef.filepath` du répertoire d'un produit, et leurs paramètres liés, pour
+     * `fetchOrderedImagesFromDb()` — SEUL endroit du module où une référence produit est
+     * transformée en motif de `filepath`.
+     *
+     * Deux notions distinctes, jamais mélangées (cause de la story
+     * images-ordre-envoye-alphabetique-au-lieu-des-positions, défaut présent de la 2.5.0 à la
+     * 2.6.9) :
+     *  - ÉGALITÉ (`ef.filepath = ?`) : référence BRUTE. Une égalité n'interprète aucun
+     *    échappement ; `SqlUtils::executeQuery()` double déjà l'antislash via `$db->escape()`.
+     *  - LIKE (`ef.filepath LIKE ? ESCAPE '!'`, sous-dossiers `{ref}/%`) : référence ÉCHAPPÉE par `!` (`!`, `%`, `_`),
+     *    valable avec ou sans NO_BACKSLASH_ESCAPES, pour que `_` ne soit pas un joker (garde anti-dossier frère `DEVIDOIRX6` / `DEVIDOIR_6_…`).
+     * Le séparateur `/` reste exigé après la référence dans les deux formes (garde DEVIDOIR_6).
+     * La forme préfixée `{entité}/produit/…` n'est ajoutée que pour une entité > 1 (le cœur
+     * n'écrit jamais `1/produit/…`).
+     *
+     * @param string $rawRef          Référence produit BRUTE (jamais pré-échappée)
+     * @param int    $entityForFilter Entité du produit
+     * @return array{conditions:string, params:string[]} Fragment SQL entre parenthèses + paramètres, dans l'ordre des `?`
+     */
+    public static function buildProductDirFilepathFilter(string $rawRef, int $entityForFilter): array
+    {
+        // Échappement par `!` (déclaré par `ESCAPE '!'`) et non par antislash : l'antislash n'est pas un caractère
+        // d'échappement par défaut sous le mode SQL NO_BACKSLASH_ESCAPES (MySQL : `\_` y vaut « antislash + un caractère »).
+        $likeSafeRef = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $rawRef);
+
+        $prefixes = ['produit/'];
+        if ($entityForFilter > 1) {
+            $prefixes[] = $entityForFilter . '/produit/';
+        }
+
+        $conditions = [];
+        $params = [];
+        foreach ($prefixes as $prefix) {
+            $conditions[] = 'ef.filepath = ?';
+            $params[] = $prefix . $rawRef;
+            $conditions[] = "ef.filepath LIKE ? ESCAPE '!'";
+            $params[] = $prefix . $likeSafeRef . '/%';
+        }
+
+        return ['conditions' => '(' . implode(' OR ', $conditions) . ')', 'params' => $params];
+    }
+
+    /**
      * Requête `llx_ecm_files` pour le produit donné : construit la map ordonnée
      * [relativename => [position, filepath, filesize, rowid, filename, level1name]].
      *
@@ -511,7 +770,7 @@ class DolibarrDirectFileResolver
         // alors `ef.filepath` sous la forme `{entity}/produit/{ref}`, jamais `produit/{ref}`. Le
         // filtre ci-dessus ne matchait donc plus JAMAIS aucune ligne pour un produit d'une entité
         // secondaire (0 ligne, toujours), alors que l'index en contenait bel et bien (4570 lignes
-        // constatées chez un client, entity=2). On étend le filtre avec la
+        // constatées sur une installation multi-entités, entity=2). On étend le filtre avec la
         // forme préfixée UNIQUEMENT quand l'entité filtrée est > 1 (le cœur n'écrit jamais
         // `1/produit/...`, cf. conf.class.php:740 — inutile de tester ce cas) — SANS jamais
         // cesser d'accepter la forme mono-entité `produit/{ref}` (toujours incluse ci-dessous) :
@@ -519,22 +778,19 @@ class DolibarrDirectFileResolver
         // mono-entité, doivent continuer à être retrouvés par la seule forme non préfixée. Le
         // séparateur '/' (ou l'égalité stricte) après le ref reste exigé dans les DEUX formes —
         // aucune régression possible sur la protection anti-répertoire-frère (DEVIDOIR_6).
-        $filepathConditions = '(ef.filepath = ? OR ef.filepath LIKE ?)';
-
-        // Échappement des wildcards LIKE (%, _) sur le ref — \ en premier pour ne pas
-        // re-échapper. SqlUtils::executeQuery gère l'échappement SQL classique via
-        // $db->escape() (liaison via placeholder ?) ; on ne pré-échappe PAS avec
-        // $db->escape() ici pour éviter le double-échappement.
-        $likeSafeRef = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $dolibarrProductRef);
-        $exactDirPattern = 'produit/' . $likeSafeRef;
-        $subDirPattern = 'produit/' . $likeSafeRef . '/%';
-        $bindParams = [$exactDirPattern, $subDirPattern];
-
-        if ($entityForFilter > 1) {
-            $filepathConditions = '(ef.filepath = ? OR ef.filepath LIKE ? OR ef.filepath = ? OR ef.filepath LIKE ?)';
-            $bindParams[] = $entityForFilter . '/produit/' . $likeSafeRef;
-            $bindParams[] = $entityForFilter . '/produit/' . $likeSafeRef . '/%';
+        // Story images-ordre-envoye-alphabetique-au-lieu-des-positions (2.7.0) : les DEUX formes
+        // (égalité sur le ref BRUT, LIKE sur le ref ÉCHAPPÉ) viennent d'UN SEUL helper — voir
+        // buildProductDirFilepathFilter() pour la cause du défaut (échappement LIKE réutilisé
+        // dans une égalité : toute référence contenant `_` ou `%` ignorait l'index).
+        // Le cœur indexe `filepath` avec le dossier RÉEL du produit, soit `dol_sanitizeFileName($object->ref)`
+        // (get_exdir() des cœurs 18, 23 et 24) : `a/b`, `a\b` ou `a?b` sont indexés `produit/a_b`.
+        $directoryRef = dol_sanitizeFileName($dolibarrProductRef);
+        if ($directoryRef === '') {
+            return [];
         }
+        $filepathFilter = self::buildProductDirFilepathFilter($directoryRef, $entityForFilter);
+        $filepathConditions = $filepathFilter['conditions'];
+        $bindParams = $filepathFilter['params'];
 
         $sql = "SELECT ef.rowid, ef.filename, ef.filepath, ef.position"
             . " FROM " . MAIN_DB_PREFIX . "ecm_files ef"
@@ -550,6 +806,7 @@ class DolibarrDirectFileResolver
 
         $orderedImages = [];
 
+        $this->lastIndexQueryFailed = false;
         $result = SqlUtils::executeQuery(
             $this->db,
             $sql,
@@ -559,6 +816,7 @@ class DolibarrDirectFileResolver
         );
 
         if (!$result) {
+            $this->lastIndexQueryFailed = true;
             $this->log(
                 "fetchOrderedImagesFromDb - failed to retrieve images for " . $dolibarrProductRef,
                 LOG_WARNING
@@ -725,7 +983,9 @@ class DolibarrDirectFileResolver
      * correctement « répertoire non résolu » (AC2) plutôt que de rapporter un faux répertoire.
      *
      * @param object $product Produit Dolibarr (id, ref, entity)
-     * @return array{dirs: string[], reason: ?string} `dirs` = répertoires candidats (slash final),
+     * @return array{dirs: string[], reason: ?string, baseRoot: ?string, fallbackRoots: string[]} `baseRoot` = racine `multidir_output` résolue (sans slash final, null si non
+     *         résolue), `fallbackRoots` = parents des chemins de secours `DOL_DATA_ROOT` (2.6.11, review R2 : preuve de santé du disque) ;
+     *         `dirs` = répertoires candidats (slash final),
      *         dans l'ordre à essayer (fallbacks `DOL_DATA_ROOT` en dernier) ; `reason` non-null
      *         UNIQUEMENT si le répertoire de base `multidir_output` n'a pas pu être résolu (vide,
      *         non-string, ou préfixé `error-`) — `dirs` peut rester non vide dans ce cas (les
@@ -737,6 +997,8 @@ class DolibarrDirectFileResolver
         $dolibarrProductRef = dol_sanitizeFileName((string) ($product->ref ?? ''));
         $dirCandidates = [];
         $reason = null;
+        $baseRoot = null;
+        $fallbackRoots = [];
 
         // Passer 'product' EXPLICITEMENT (2e arg, FIX-HIGH-3) : un produit stdClass minimal
         // (tests, ou tout appelant léger) n'a pas forcément de propriété ->element ; le vrai
@@ -787,6 +1049,7 @@ class DolibarrDirectFileResolver
 
         if (!empty($baseDir) && is_string($baseDir) && strpos($baseDir, 'error-') !== 0) {
             $baseDir = rtrim($baseDir, '/');
+            $baseRoot = $baseDir;
 
             // 2 chemins candidats — pattern canonique pdf_standard.modules.php:244-250.
             // FIX-CRITICAL-2 : le chemin legacy réel N'A PAS de segment `/{ref}/` après
@@ -835,9 +1098,15 @@ class DolibarrDirectFileResolver
             }
             $dirCandidates[] = DOL_DATA_ROOT . '/produit/' . $dolibarrProductRef . '/';
             $dirCandidates[] = DOL_DATA_ROOT . '/product/' . $dolibarrProductRef . '/';
+            foreach (array_slice($dirCandidates, $entityForDir > 1 ? -4 : -2) as $fallbackCandidate) {
+                $fallbackRoot = rtrim(dirname(rtrim($fallbackCandidate, '/')), '/');
+                if ($fallbackRoot !== $baseRoot && !in_array($fallbackRoot, $fallbackRoots, true)) {
+                    $fallbackRoots[] = $fallbackRoot;
+                }
+            }
         }
 
-        return ['dirs' => $dirCandidates, 'reason' => $reason];
+        return ['dirs' => $dirCandidates, 'reason' => $reason, 'baseRoot' => $baseRoot, 'fallbackRoots' => $fallbackRoots];
     }
 
     /**
@@ -902,8 +1171,9 @@ class DolibarrDirectFileResolver
         }
 
         usort($images, function ($a, $b) {
+            // `<=>` et non `-` : PHP_INT_MAX (position NULL) moins une position négative déborde en float.
             if ($a['position'] !== $b['position']) {
-                return $a['position'] - $b['position'];
+                return $a['position'] <=> $b['position'];
             }
             return strcmp($a['relativename'], $b['relativename']);
         });
@@ -976,6 +1246,37 @@ class DolibarrDirectFileResolver
             LOG_WARNING
         );
 
+        return null;
+    }
+
+    /**
+     * Empreinte SHA-256 EN FLUX d'une image produit du disque, sans charger le fichier en mémoire.
+     *
+     * Mêmes chemins candidats, dans le même ordre, que {@see getImageBinary()} ; l'empreinte est STRICTEMENT
+     * `hash('sha256', <octets bruts du fichier>)`, celle que `deduplicateImages()` mémorise (`media_fp`) à partir
+     * du contenu rendu par getImageBinary().
+     *
+     * @param object $product  Produit Dolibarr (id, ref, entity)
+     * @param string $filename Nom du fichier (sans chemin)
+     * @return array{sha256:string, size:int}|null Null si absent, illisible ou VIDE (longueur 0)
+     * @since 2.6.11
+     */
+    public function hashImageBinary($product, string $filename): ?array
+    {
+        if (empty($filename)) {
+            return null;
+        }
+        foreach ($this->resolveCandidateFilePaths($product, $filename) as $filepath) {
+            if (!is_file($filepath) || !is_readable($filepath)) {
+                continue;
+            }
+            $sha256 = @hash_file('sha256', $filepath);
+            $size = @filesize($filepath);
+            if ($sha256 === false || $size === false || $size <= 0) {
+                continue;
+            }
+            return array('sha256' => $sha256, 'size' => (int) $size);
+        }
         return null;
     }
 

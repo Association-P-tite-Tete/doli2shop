@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.2.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -369,6 +369,9 @@ $resultOptions = array(
     // Story prix-de-ligne-toujours-traites-comme-ttc-boutiques-hors-taxes (AC3) : `taxesIncluded`
     // absent/invalide dans la réponse GraphQL — refus fail-closed distinct, ni doublon ni refus financier.
     'skipped_taxes_unknown' => $langs->trans("WebhookResultSkippedTaxesUnknown"),
+    // 2.6.14 (commandes-tag-shopify-exclusion-import, AC19) : commande portant un tag d'exclusion de la boutique, non importée
+    // volontairement (statut 1) : entrée dédiée, sinon introuvable au filtre et affichée « Traité ».
+    'skipped_excluded' => $langs->trans("WebhookResultSkippedTagExcluded"),
     // Story licence-gate-des-ecritures-sortantes (AC5) : l'evenement a ete refuse parce que la
     // licence est expiree et le delai de grace depasse. Sans cette entree, il etait introuvable
     // au filtre — et affiche « Traite », ce qui est l'inverse de ce qui s'est passe.
@@ -606,6 +609,9 @@ if ($resqlEvents) {
             // libellé DÉDIÉS — `taxesIncluded` absent/invalide, refus fail-closed comptable, distinct
             // de 'skipped_unpaid' et 'skipped_fin_unknown'.
             print '<span class="d2s-badge-skipped" style="background:#7a1f1f;color:#fff;">'.$langs->trans("WebhookResultSkippedTaxesUnknown").'</span>';
+        } elseif ($actionResult === 'skipped_excluded') {
+            // 2.6.14 (commandes-tag-shopify-exclusion-import, AC19) : badge DÉDIÉ, jamais « Traité » (statut 1) ni vide.
+            print '<span class="d2s-badge-skipped">'.$langs->trans("WebhookResultSkippedTagExcluded").'</span>';
         } elseif ($actionResult === 'dead_letter') {
             // Story 36.2 : event ayant épuisé ses tentatives
             print '<span class="d2s-badge-error" style="background:#7a1f1f;">'.$langs->trans("WebhookDeadLetter").'</span>';

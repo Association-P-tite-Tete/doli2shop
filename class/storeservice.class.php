@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.3.1
  * @link        https://doli2shop.ptitetete.org
  */
@@ -1011,6 +1011,7 @@ class StoreService
             array('table' => 'doli2shop_refunds', 'mode' => 'keep', 'reason' => 'historique comptable et idempotence des remboursements (clé unique sans fk_store)'),
             array('table' => 'doli2shop_customers', 'mode' => 'keep', 'reason' => 'lien client Shopify/tiers'),
             array('table' => 'doli2shop_action_log', 'mode' => 'keep', 'reason' => 'journal (fk_store NULL = global)'),
+            array('table' => 'doli2shop_expedition_repairs', 'mode' => 'keep', 'reason' => 'registre de traçabilité de la réparation des expéditions de kits (2.6.12) : aucune purge avec la boutique'),
         );
     }
 

@@ -24,7 +24,7 @@
  * @author     P'tite Tête
  * @copyright  2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license    GPL v3+
- * @version     2.6.9
+ * @version     2.6.14
  * @since      2.5.5
  * @link       https://doli2shop.ptitetete.org
  */

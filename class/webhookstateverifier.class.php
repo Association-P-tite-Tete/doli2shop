@@ -30,7 +30,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.6.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -419,7 +419,7 @@ class WebhookStateVerifier
             $response = $this->getApi()->executeGraphQL(array(
                 'query' => 'query($query: String!, $first: Int!, $after: String) {
                     orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT, reverse: false) {
-                        edges { node { id updatedAt refunds { legacyResourceId } } }
+                        edges { node { id updatedAt tags refunds { legacyResourceId } } }
                         pageInfo { hasNextPage endCursor }
                     }
                 }',
@@ -456,7 +456,18 @@ class WebhookStateVerifier
                 }
                 $refundIds[] = $refundId;
             }
-            $orders[] = array('id' => $numeric, 'updated_at' => $orderNode->updatedAt, 'refund_ids' => $refundIds);
+            // 2.6.14 (commandes-tag-shopify-exclusion-import, D12) : tags de la commande (tableau de chaînes) pour écarter une
+            // commande exclue par tag ; `tags` absent ou illisible = null (« non exclue »), JAMAIS une erreur de liste.
+            $orderTags = null;
+            if (isset($orderNode->tags) && is_array($orderNode->tags)) {
+                $orderTags = array();
+                foreach ($orderNode->tags as $orderTag) {
+                    if (is_string($orderTag)) {
+                        $orderTags[] = $orderTag;
+                    }
+                }
+            }
+            $orders[] = array('id' => $numeric, 'updated_at' => $orderNode->updatedAt, 'refund_ids' => $refundIds, 'tags' => $orderTags);
         }
 
         $pageInfo = $response->data->orders->pageInfo;

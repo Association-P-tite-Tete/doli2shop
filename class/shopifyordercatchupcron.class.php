@@ -14,7 +14,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.2.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -53,6 +53,15 @@ class ShopifyOrderCatchupCron
     use LoggerTrait;
     use CronHelperTrait;
 
+    /** Limite d'exécution (secondes) posée par ce travail */
+    const EXECUTION_LIMIT = 300;
+    /** Marge (secondes) gardée avant la limite pour la fin du travail (résumé, libération des verrous) */
+    const EXECUTION_SAFETY = 30;
+    /** Budget maximal (secondes) de la réparation des kits lancée depuis ce travail */
+    const KIT_REPAIR_MAX_BUDGET = 120;
+    /** Budget minimal (secondes) sans lequel la réparation n'est pas lancée depuis ce travail */
+    const KIT_REPAIR_MIN_BUDGET = 20;
+
     /** @var DoliDB */
     private $db;
 
@@ -73,6 +82,69 @@ class ShopifyOrderCatchupCron
     public function __construct($db)
     {
         $this->db = $db;
+    }
+
+    /**
+     * Le travail planifié « Rattrapage expéditions manquantes » est-il ACTIF pour cette entité ?
+     *
+     * @param  int $entity Entité
+     * @return bool
+     */
+    protected function isFulfillmentCatchupJobActive($entity)
+    {
+        // Actif = `status` 1 ET dans sa période : un travail dont la date de fin est dépassée (ou dont la date de début est à venir) ne tourne pas
+        $now = "'" . $this->db->idate(dol_now()) . "'";
+        $resql = $this->db->query("SELECT status FROM " . MAIN_DB_PREFIX . "cronjob WHERE objectname = 'ShopifyFulfillmentCatchupCron' AND entity = " . ((int) $entity)
+            . " AND status = 1 AND (datestart IS NULL OR datestart <= " . $now . ") AND (dateend IS NULL OR dateend >= " . $now . ")");
+        $active = false;
+        if ($resql) {
+            $active = $this->db->fetch_object($resql) ? true : false;
+            $this->db->free($resql);
+        }
+        return $active;
+    }
+
+    /**
+     * @return object Exécuteur de la réparation (surchargeable par les tests)
+     */
+    protected function createKitRepairRunner()
+    {
+        require_once dirname(__FILE__) . '/shopifyfulfillmentcatchupcron.class.php';
+        return new ShopifyFulfillmentCatchupCron($this->db);
+    }
+
+    /**
+     * Fait tourner la réparation des expéditions de kits faussées (2.6.12) quand « Rattrapage expéditions manquantes » est désactivé : même
+     * verrou, mêmes portes, même budget (voir {@see ShopifyFulfillmentCatchupCron::runKitRepairStandalone()}). Jamais bloquant pour ce travail.
+     *
+     * @param  int $entity Entité
+     * @return string Résumé ('' : rien à faire)
+     */
+    protected function runKitRepairFallback($entity, $startTime = null)
+    {
+        global $user;
+        try {
+            if ($this->isFulfillmentCatchupJobActive($entity)) {
+                return ''; // le travail normal fait tourner la réparation
+            }
+            // Budget PARTAGÉ avec l'import qui précède : la limite d'exécution du travail est de 300 s ; la réparation n'est lancée que s'il
+            // reste de la marge (au moins KIT_REPAIR_MIN_BUDGET s), avec un budget qui ne dépasse jamais ce qui reste, et la limite PHP est
+            // reposée en conséquence (sans quoi un import long suivi de la réparation provoquerait une erreur fatale et perdrait le résumé)
+            $budget = (int) self::KIT_REPAIR_MAX_BUDGET;
+            if ($startTime !== null) {
+                $remaining = (int) floor(self::EXECUTION_LIMIT - (microtime(true) - (float) $startTime) - self::EXECUTION_SAFETY);
+                if ($remaining < self::KIT_REPAIR_MIN_BUDGET) {
+                    $this->log("ShopifyOrderCatchupCron::runKitRepairFallback - only " . max(0, $remaining) . " s left in this run, kit repair postponed to the next pass", LOG_INFO);
+                    return 'kit repair postponed: not enough time left in this run';
+                }
+                $budget = min($budget, $remaining);
+            }
+            @set_time_limit($budget + (int) self::EXECUTION_SAFETY);
+            return (string) $this->createKitRepairRunner()->runKitRepairStandalone($entity, $user, $budget);
+        } catch (\Throwable $e) {
+            $this->log("ShopifyOrderCatchupCron::runKitRepairFallback - kit shipments repair failed: " . $e->getMessage() . " — continuing", LOG_ERR);
+            return '';
+        }
     }
 
     /**
@@ -278,6 +350,13 @@ class ShopifyOrderCatchupCron
                 }
             }
 
+            // 2.6.12 : réparation des expéditions de kits faussées, quand le travail « Rattrapage expéditions manquantes » (qui la porte) est
+            // désactivé par le client : le module ne réactive jamais d'office une tâche, il la fait tourner depuis celle-ci
+            $kitRepairSummary = $this->runKitRepairFallback($entity, $startTime);
+            if ($kitRepairSummary !== '') {
+                $this->output .= "\n[KIT REPAIR] " . $kitRepairSummary;
+            }
+
             $elapsedSec = round(microtime(true) - $startTime, 2);
 
             $this->output = "Order catchup: "
@@ -411,6 +490,25 @@ class ShopifyOrderCatchupCron
                 . " resolved=" . (int) ($retry['resolved'] ?? 0) . " still_failing=" . (int) ($retry['still_failing'] ?? 0),
                 LOG_INFO
             );
+        }
+
+        // 2.6.14 (commandes-tag-shopify-exclusion-import, AC7) : commandes écartées par tag d'exclusion, dites en sortie du cron
+        // (compteur hors du tableau retourné, dont les clés sont figées ; jamais un échec).
+        $excludedByTag = isset($manager->lastExcludedByTagCount) ? (int) $manager->lastExcludedByTagCount : 0;
+        if ($excludedByTag > 0) {
+            $excludedNames = (isset($manager->lastExcludedByTagOrders) && is_array($manager->lastExcludedByTagOrders)) ? $manager->lastExcludedByTagOrders : array();
+            // Numéros de commande venus de Shopify : déjà neutralisés (doli2shopNeutralizeForLog(), 50 caractères) par le gestionnaire.
+            // Portage 2.6.14 : la 2.7.0 enveloppe ici la ligne dans doli2shopRedactSecretsInLogLine() (masque central des journaux, absent de la 2.6.x).
+            $this->output .= "\n[INFO] " . $storeLabel . ' : ' . $excludedByTag . ' excluded by tag'
+                . (!empty($excludedNames) ? ' (' . implode(', ', $excludedNames) . ($excludedByTag > count($excludedNames) ? ', ...' : '') . ')' : '');
+        }
+
+        // 2.6.14 (correctifs de review 3e passe, Blind M1) : borne dure de lecture atteinte (beaucoup de commandes exclues par tag) =
+        // les commandes au-delà attendent une passe suivante : dit en sortie du cron, pas seulement au journal. Jamais un échec.
+        $hardReadLimit = isset($manager->lastHardReadLimitReached) ? (int) $manager->lastHardReadLimitReached : 0;
+        if ($hardReadLimit > 0) {
+            $this->output .= "\n[WARNING] " . $storeLabel . ' : catch-up read limit reached (' . $hardReadLimit
+                . ' orders read, ' . $excludedByTag . ' excluded by tag): later orders of the window wait for a next pass';
         }
 
         $this->log(

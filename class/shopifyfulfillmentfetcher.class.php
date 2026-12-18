@@ -17,7 +17,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.6.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -50,7 +50,11 @@ class ShopifyFulfillmentFetcher
      * @param  object $shopifyApi     Instance ShopifyApi (jeton de la boutique voulue)
      * @param  mixed  $shopifyOrderId Identifiant numérique ou `gid://shopify/Order/<n>`
      * @param  bool   $includeEvents  Lire aussi la timeline de chaque expédition (`events`)
-     * @return array{state:string, fulfillments:array, message:string, response:mixed}
+     * Comptes BRUTS (2.6.12) : `rawFulfillmentCount` = nombre de fulfillments rendus par Shopify AVANT retrait des annulés, et, par
+     * fulfillment, `rawLineItemCount` = nombre de lignes lues. La requête est tronquée (`fulfillments(first: 10)`,
+     * `fulfillmentLineItems(first: 50)`, sans pagination) : seuls les comptes bruts disent si la lecture est COMPLÈTE (9 actifs + 1 annulé = 10).
+     *
+     * @return array{state:string, fulfillments:array, message:string, response:mixed, rawFulfillmentCount:int}
      */
     public function fetch($shopifyApi, $shopifyOrderId, $includeEvents)
     {
@@ -102,7 +106,30 @@ class ShopifyFulfillmentFetcher
 
         $this->log("fetch - Found " . count($fulfillments) . " active fulfillments for order " . $orderGid, LOG_DEBUG);
 
-        return $this->result(self::STATE_OK, $fulfillments, '', $raw);
+        $result = $this->result(self::STATE_OK, $fulfillments, '', $raw);
+        $result['rawFulfillmentCount'] = is_array($node['fulfillments']) ? count($node['fulfillments']) : 0;
+        return $result;
+    }
+
+    /**
+     * Lecture témoin, LECTURE SEULE, d'une boutique (`shop { id }`) : l'API de la boutique répond-elle avec un identifiant de boutique ? Aucune
+     * exception, aucune écriture ; sert à distinguer l'échec de lecture d'UNE commande d'une panne de la boutique.
+     *
+     * @param  object $shopifyApi API de la boutique (executeGraphQL())
+     * @return bool
+     */
+    public static function probeShop($shopifyApi)
+    {
+        if (!is_object($shopifyApi)) {
+            return false;
+        }
+        try {
+            $response = $shopifyApi->executeGraphQL(array('query' => '{ shop { id } }'));
+        } catch (\Throwable $e) {
+            return false;
+        }
+        $decoded = is_object($response) ? json_decode(json_encode($response), true) : $response;
+        return is_array($decoded) && !isset($decoded['errors']) && !empty($decoded['data']['shop']['id']);
     }
 
     /**
@@ -150,11 +177,11 @@ class ShopifyFulfillmentFetcher
      * @param  array  $fulfillments Expéditions actives
      * @param  string $message      Message (vide si ok)
      * @param  mixed  $response     Réponse brute (pour le coût côté appelant)
-     * @return array{state:string, fulfillments:array, message:string, response:mixed}
+     * @return array{state:string, fulfillments:array, message:string, response:mixed, rawFulfillmentCount:int}
      */
     private function result($state, array $fulfillments, $message, $response)
     {
-        return array('state' => $state, 'fulfillments' => $fulfillments, 'message' => (string) $message, 'response' => $response);
+        return array('state' => $state, 'fulfillments' => $fulfillments, 'message' => (string) $message, 'response' => $response, 'rawFulfillmentCount' => 0);
     }
 
     /**
@@ -312,7 +339,9 @@ class ShopifyFulfillmentFetcher
                 'tracking_number'          => $trackingFields['tracking_number'],
                 'tracking_url'             => $trackingFields['tracking_url'],
                 'tracking_company'         => $trackingFields['tracking_company'],
-                'line_items'               => $lineItems
+                'line_items'               => $lineItems,
+                // 2.6.12 : nombre BRUT de lignes lues (avant toute transformation) : la requête est tronquée à 50
+                'rawLineItemCount'         => is_array($edges) ? count($edges) : 0
             );
         }
 

@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.11
  * @since       2.5.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -1539,13 +1539,46 @@ class Doli2Shop extends DolibarrApi
                 $storeId > 0 ? $storeId : null
             );
 
-            return array(
+            $response = array(
                 'success' => $success,
                 'action' => 'products_sync',
                 'product_id' => $productId,
                 'result' => $result,
                 'errors' => $errors,
             );
+            // 2.6.11 (review R2, Edge R2-E1 / gap G1, R3 Blind M1 / Edge R3-E3, puis R4 Blind L1 / L2) : un passage dont les images n'ont pas été envoyées n'est pas un envoi réussi. Trois familles distinctes :
+            // REPORTÉES (reprise automatique au prochain cycle), BLOQUÉES (action requise : rien ne reprend seul) et ÉCRITURE RETENTÉE (plafond d'échecs transitoires d'écriture d'état : aucun renvoi chez
+            // Shopify, écriture retentée à chaque cycle). Cette route n'est PAS un renvoi forcé : aucun texte ne parle d'une demande de renvoi forcé. Clés AJOUTÉES seulement dans ces cas
+            // (contrat inchangé sinon : `success` et `result` ne bougent pas).
+            $imagesDeferred = isset($importProducts->lastManualImagesDeferred) ? (int) $importProducts->lastManualImagesDeferred : 0;
+            $imagesBlocked = isset($importProducts->lastManualImagesBlocked) ? (int) $importProducts->lastManualImagesBlocked : 0;
+            $imagesStateRetried = isset($importProducts->lastManualImagesStateRetried) ? (int) $importProducts->lastManualImagesStateRetried : 0;
+            if ($result >= 0) {
+                $warnings = array();
+                if ($imagesDeferred > 0) {
+                    $response['images_deferred'] = $imagesDeferred;
+                    $warnings[] = "Envoi des images reporté : aucune image n'est partie pour " . $imagesDeferred . " produit(s) lors de ce passage ; elles seront reprises automatiquement au prochain cycle de synchronisation.";
+                }
+                if ($imagesBlocked > 0) {
+                    $response['images_blocked'] = $imagesBlocked;
+                    // R5 (Blind M6 / Accept LOW-4) : une cause que « relancer » ne règle pas (clé `variant_media_restore` au-delà de la borne) n'est pas présentée comme corrigeable par une relance.
+                    $imagesBlockedManual = isset($importProducts->lastManualImagesBlockedManual) ? (int) $importProducts->lastManualImagesBlockedManual : 0;
+                    if ($imagesBlockedManual >= $imagesBlocked) {
+                        $response['images_blocked_manual'] = $imagesBlockedManual;
+                        $warnings[] = "Envoi des images BLOQUÉ : aucune image n'est partie pour " . $imagesBlocked . " produit(s) et la synchronisation ne les reprendra pas d'elle-même ; relancer la synchronisation ne règle pas cette cause (clé `variant_media_restore` de l'état des médias au-delà de la borne de taille) : consulter le journal du module et la rétablir à la main.";
+                    } else {
+                        $warnings[] = "Envoi des images BLOQUÉ : aucune image n'est partie pour " . $imagesBlocked . " produit(s) et la synchronisation ne les reprendra pas d'elle-même (lecture des médias Shopify durablement tronquée, ou état des médias impossible à écrire pour une cause permanente) : consulter le journal du module, corriger la cause, puis relancer la synchronisation.";
+                    }
+                }
+                if ($imagesStateRetried > 0) {
+                    $response['images_state_retried'] = $imagesStateRetried;
+                    $warnings[] = "Envoi des images en attente : l'état des médias de " . $imagesStateRetried . " produit(s) n'a pas pu être écrit plusieurs fois de suite ; l'écriture est retentée à chaque cycle, sans renvoi chez Shopify, et la synchronisation reprend d'elle-même dès qu'elle réussit.";
+                }
+                if (!empty($warnings)) {
+                    $response['warnings'] = $warnings;
+                }
+            }
+            return $response;
         });
     }
 

@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.3.2
  * @link        https://doli2shop.ptitetete.org
  */
@@ -57,6 +57,7 @@ require_once dirname(__DIR__) . '/vendor/autoload.php';
 require_once '../class/configurationMigrator.class.php';
 require_once '../class/supportmanager.class.php';
 require_once '../class/storeservice.class.php';
+require_once '../class/importproducts.class.php';   // constantes des seuils de l'alerte d'adoption reportée (décision D3)
 require_once '../class/shopifyrightsChecker.class.php';
 // Story 57-4 : diagnostic photos par accès direct base+disque, plus par API REST self.
 require_once '../class/dolibarrdirectfileresolver.class.php';
@@ -348,6 +349,7 @@ class ShopifyDiagnosticHealth
         $this->checkModule();
         $this->checkSupport();
         $this->checkCronJobs();
+        $this->checkKitExpeditionRepair();
         $this->checkShopifyApi();
         $this->checkDolibarrApi();
         $this->checkRecentSyncs();
@@ -922,6 +924,26 @@ class ShopifyDiagnosticHealth
                     $this->langs->trans('OAuthStoreSchemaUnknown')
                 );
                 break;
+        }
+    }
+
+    /**
+     * 2.6.12 : réparation automatique des expéditions de kits faussées avant la 2.6.11 (en attente / terminée / N à examiner / N en échec /
+     * arrêtée / travail planifié inactif / boutique non traitée). LECTURE SEULE : requêtes SELECT littérales, aucune méthode d'accès base de la
+     * réparation n'est appelée (seules les fonctions pures de KitExpeditionRepair le sont).
+     *
+     * @return void
+     */
+    private function checkKitExpeditionRepair()
+    {
+        try {
+            require_once dirname(__FILE__) . '/../class/kitexpeditionrepair.class.php';
+            // Collecte en LECTURE SEULE partagée avec le diagnostic et testée sur une vraie base (KitExpeditionRepair::collectHealthChecks)
+            foreach (KitExpeditionRepair::collectHealthChecks($this->db, (int) $this->conf->entity, $this->langs) as $check) {
+                $this->addCheck('cron', $check['label'], $check['text'], $check['status']);
+            }
+        } catch (\Throwable $e) {
+            $this->addCheck('cron', $this->langs->transnoentities('DiagKitRepairLabel'), $e->getMessage(), 'warning');
         }
     }
 
@@ -1745,6 +1767,14 @@ class ShopifyDiagnosticHealth
                         $daysAgo  = (time() - strtotime($objProd->last_sync)) / 86400;
                         $this->addCheck('sync', $this->langs->transnoentities('SyncLastProductsForStore', $storeLabel), $lastSync, $daysAgo < 7 ? 'success' : 'warning');
                     }
+                }
+
+                // Décision D3 (report 2.6.9 dans 2.7.0) : produits dont l'adoption par contenu des images reste reportée (chronique ou budget) ; alerte VISIBLE
+                // ici, avec les références (20 au plus) et l'issue « Forcer le renvoi complet ». Source unique : la lib (requêtes, seuils des constantes).
+                $deferredCheck = doli2shopDeferredAdoptionCheck($this->db, $this->langs, MAIN_DB_PREFIX, $entityId, $fkStoreCond, $storeLabel,
+                    \ImportProducts::IMAGE_ADOPTION_MAX_DEFERRALS, \ImportProducts::IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN);
+                if ($deferredCheck !== null) {
+                    $this->addCheck('sync', $deferredCheck['label'], $deferredCheck['value'], $deferredCheck['status'], $deferredCheck['note']);
                 }
 
                 // Commandes par boutique

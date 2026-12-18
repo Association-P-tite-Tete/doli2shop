@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.6.7 (portée de 2.7.0 : même classe, même contrat, pour que la fusion 2.6.7 vers 2.7.0 soit triviale)
  * @link        https://doli2shop.ptitetete.org
  */

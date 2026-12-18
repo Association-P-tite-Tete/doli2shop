@@ -13,7 +13,7 @@
  * fichier chargé via _load_tables(). Chez un client dont MAIN_DB_PREFIX != 'llx_', chaque
  * migration rejouée par MigrationManager échouait ("Table '<base>.llx_...' doesn't
  * exist") alors que _load_tables() l'avait déjà appliquée correctement en amont — d'où
- * le RETRY perpétuel observé (dossier client, 29/09/2026). Voir
+ * le RETRY perpétuel observé (dossier d'un client, 29/09/2026). Voir
  * substituteTablePrefix() ci-dessous.
  *
  * @package     ShopifyIntegration
@@ -22,7 +22,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.1.2
  * @link        https://doli2shop.ptitetete.org
  */
@@ -53,6 +53,9 @@ class MigrationManager
 
     /** @var string Table de tracking des migrations (sans préfixe) */
     private $historyTable = 'doli2shop_migrations';
+
+    /** @var bool Le dernier `executeMigration()` n'a rien exécuté : le verrou de la migration était pris par un autre processus (pas un échec) */
+    public $lastRunSkippedByLock = false;
 
     /**
      * Constructeur
@@ -214,87 +217,134 @@ class MigrationManager
      *
      * @param string $version Version de la migration (ex: "2.0.5_2.0.6")
      * @param string $sqlFile Chemin complet vers le fichier SQL
+     * @param int $lockWaitSeconds Attente (secondes) du verrou de la migration ; 0 : n'attend pas
      * @return bool True si succès (ou déjà appliquée)
      */
-    public function executeMigration($version, $sqlFile)
+    public function executeMigration($version, $sqlFile, $lockWaitSeconds = 30)
     {
         // Vérifier si déjà appliquée
         if ($this->isMigrationApplied($version)) {
             return true; // Déjà appliquée = succès
         }
 
-        // Vérifier que le fichier existe
-        if (!file_exists($sqlFile)) {
-            $this->log("ERREUR: Fichier migration introuvable: $sqlFile", LOG_ERR);
-            return false;
+        // Verrou nommé PAR ENTITÉ ET PAR MIGRATION, partagé par l'activation du module et les travaux planifiés qui exécutent une migration
+        // (réparation des kits 2.6.12) : deux exécutions simultanées de la même migration rejoueraient le DELETE + INSERT de l'historique
+        // (fenêtre sans ligne) et les UPDATE de données. Verrou occupé après l'attente : rien n'est exécuté (`lastRunSkippedByLock`), le
+        // prochain essai reprendra ; une fois obtenu, l'historique est relu (l'autre exécution a pu aboutir entre-temps).
+        $this->lastRunSkippedByLock = false;
+        $lockName = 'doli2shop_migration_' . (int) $this->entity . '_' . $version;
+        $lockResult = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($lockName) . "', " . max(0, (int) $lockWaitSeconds) . ") AS got");
+        $lockRow = $lockResult ? $this->db->fetch_object($lockResult) : null;
+        if ($lockResult && method_exists($this->db, 'free')) {
+            $this->db->free($lockResult);
         }
-
-        $filename = basename($sqlFile);
-        $this->log("Exécution migration $version depuis $filename...", LOG_INFO);
-
-        $startTime = microtime(true);
-        $success = true;
-        $errorMessage = null;
-
-        // Transaction pour atomicité
-        $this->db->begin();
-
+        $locked = false;
+        if ($lockRow !== null && $lockRow !== false && isset($lockRow->got)) {
+            if ((int) $lockRow->got !== 1) {
+                $this->lastRunSkippedByLock = true;
+                $this->log("Migration $version déjà en cours d'exécution par un autre processus (verrou $lockName) - SKIP", LOG_WARNING);
+                return false;
+            }
+            $locked = true;
+        }
         try {
-            // Lire le contenu du fichier SQL
-            $sqlContent = file_get_contents($sqlFile);
+            if ($locked && $this->isMigrationApplied($version)) {
+                return true; // appliquée par l'autre exécution pendant l'attente
+            }
 
-            // AC1 (story migrationmanager-prefixe-de-tables-non-substitue) : substitution du
-            // préfixe AVANT tout parsing/filtrage — jamais après, jamais requête par requête.
-            // parseSQLContent() (juste en dessous) construit $historyTable = MAIN_DB_PREFIX .
-            // $this->historyTable et compare ce nom PRÉFIXÉ au contenu qu'on lui donne (filtre
-            // DETTE 50-6, cf. son docblock). Si la substitution n'a pas encore eu lieu à ce
-            // moment, le contenu comparé porte encore le littéral `llx_doli2shop_migrations` :
-            // le filtre ne matche plus rien, le marqueur embarqué (entity=1 en dur) n'est plus
-            // neutralisé et serait réellement exécuté après substitution dans la boucle
-            // ci-dessous — réintroduisant le bug multi-entité que DETTE 50-6 corrige,
-            // spécifiquement pour les clients à préfixe personnalisé.
-            $sqlContent = self::substituteTablePrefix($sqlContent);
+            // Vérifier que le fichier existe
+            if (!file_exists($sqlFile)) {
+                $this->log("ERREUR: Fichier migration introuvable: $sqlFile", LOG_ERR);
+                return false;
+            }
 
-            // Nettoyer et séparer les requêtes
-            $queries = $this->parseSQLContent($sqlContent);
+            $filename = basename($sqlFile);
+            $this->log("Exécution migration $version depuis $filename...", LOG_INFO);
 
-            $queryCount = 0;
-            foreach ($queries as $query) {
-                $query = trim($query);
-                if (empty($query)) continue;
+            $startTime = microtime(true);
+            $success = true;
+            $errorMessage = null;
 
-                $queryCount++;
-                $result = $this->db->query($query);
+            // Transaction pour atomicité
+            $this->db->begin();
 
-                if (!$result) {
+            try {
+                // Lire le contenu du fichier SQL
+                $sqlContent = file_get_contents($sqlFile);
+
+                // AC1 (story migrationmanager-prefixe-de-tables-non-substitue) : substitution du
+                // préfixe AVANT tout parsing/filtrage — jamais après, jamais requête par requête.
+                // parseSQLContent() (juste en dessous) construit $historyTable = MAIN_DB_PREFIX .
+                // $this->historyTable et compare ce nom PRÉFIXÉ au contenu qu'on lui donne (filtre
+                // DETTE 50-6, cf. son docblock). Si la substitution n'a pas encore eu lieu à ce
+                // moment, le contenu comparé porte encore le littéral `llx_doli2shop_migrations` :
+                // le filtre ne matche plus rien, le marqueur embarqué (entity=1 en dur) n'est plus
+                // neutralisé et serait réellement exécuté après substitution dans la boucle
+                // ci-dessous — réintroduisant le bug multi-entité que DETTE 50-6 corrige,
+                // spécifiquement pour les clients à préfixe personnalisé.
+                $sqlContent = self::substituteTablePrefix($sqlContent);
+
+                // Nettoyer et séparer les requêtes
+                $queries = $this->parseSQLContent($sqlContent);
+
+                // Hotfix 2.6.11 : l'historique est clé PAR ENTITÉ ; une migration DML qui ne doit s'appliquer qu'une fois PAR
+                // entité (catchup_2.6.10_2.6.11.sql) lit l'entité en cours dans cette variable de session, posée AVANT les
+                // requêtes du fichier (même connexion). Jamais lue par les migrations antérieures.
+                // Fail-closed : si le SET échoue, la variable resterait NULL (ou périmée) et le fichier retomberait sur « toutes
+                // les entités » : la migration n'est alors PAS exécutée (échec enregistré, retentée à l'activation suivante).
+                if (!$this->db->query("SET @doli2shop_migration_entity = " . (int) $this->entity)) {
+                    $queries = array();
                     $success = false;
-                    $errorMessage = "Requête #$queryCount échouée: " . $this->db->lasterror();
-                    $this->log($errorMessage, LOG_ERR);
-                    break;
+                    $errorMessage = "Variable de session @doli2shop_migration_entity non posée : migration non exécutée (" . $this->db->lasterror() . ")";
+                    $this->log("WARNING migration $version : $errorMessage", LOG_WARNING);
                 }
-            }
 
-            if ($success) {
-                $this->db->commit();
-                $this->log("Migration $version appliquée avec succès ($queryCount requêtes)", LOG_INFO);
-            } else {
+                $queryCount = 0;
+                foreach ($queries as $query) {
+                    $query = trim($query);
+                    if (empty($query)) continue;
+
+                    $queryCount++;
+                    $result = $this->db->query($query);
+
+                    if (!$result) {
+                        $success = false;
+                        $errorMessage = "Requête #$queryCount échouée: " . $this->db->lasterror();
+                        $this->log($errorMessage, LOG_ERR);
+                        break;
+                    }
+                }
+
+                if ($success) {
+                    $this->db->commit();
+                    $this->log("Migration $version appliquée avec succès ($queryCount requêtes)", LOG_INFO);
+                } else {
+                    $this->db->rollback();
+                    $this->log("Migration $version échouée - ROLLBACK", LOG_ERR);
+                }
+
+            } catch (Exception $e) {
                 $this->db->rollback();
-                $this->log("Migration $version échouée - ROLLBACK", LOG_ERR);
+                $success = false;
+                $errorMessage = "Exception: " . $e->getMessage();
+                $this->log("EXCEPTION migration $version: $errorMessage", LOG_ERR);
             }
 
-        } catch (Exception $e) {
-            $this->db->rollback();
-            $success = false;
-            $errorMessage = "Exception: " . $e->getMessage();
-            $this->log("EXCEPTION migration $version: $errorMessage", LOG_ERR);
+            // La variable d'entité ne doit pas survivre à la migration (succès, échec ou exception) : un rejeu manuel dans la
+            // même connexion, ou un futur fichier qui la lirait, hériterait d'une entité qui n'est pas la sienne.
+            $this->db->query("SET @doli2shop_migration_entity = NULL");
+
+            $executionTimeMs = (int)((microtime(true) - $startTime) * 1000);
+
+            // Enregistrer dans l'historique
+            $this->recordMigration($version, $filename, $executionTimeMs, $success, $errorMessage);
+
+            return $success;
+        } finally {
+            if ($locked) {
+                $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($lockName) . "')");
+            }
         }
-
-        $executionTimeMs = (int)((microtime(true) - $startTime) * 1000);
-
-        // Enregistrer dans l'historique
-        $this->recordMigration($version, $filename, $executionTimeMs, $success, $errorMessage);
-
-        return $success;
     }
 
     /**

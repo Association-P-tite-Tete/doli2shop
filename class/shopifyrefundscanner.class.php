@@ -27,7 +27,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.6.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -98,6 +98,9 @@ class ShopifyRefundScanner
     /** @var StoreSettings */
     private $storeSettings;
 
+    /** @var array{tags: string[], readable: bool}|null Tags d'exclusion des commandes de la boutique, lus une fois par passage (2.6.14) */
+    private $excludedTags = null;
+
     /** @var int Fenêtre du premier passage (heures) */
     private $lookbackHours;
 
@@ -122,6 +125,44 @@ class ShopifyRefundScanner
         $this->orderManager = $orderManager;
         $this->lookbackHours = max(1, (int) $lookbackHours);
         $this->storeSettings = $storeSettings !== null ? $storeSettings : new StoreSettings($db);
+    }
+
+    /**
+     * Tags d'exclusion des commandes de la boutique (2.6.14, D12), lus une fois par passage : par le gestionnaire de commandes
+     * quand il les expose (même lecteur que la porte d'import), sinon par le lecteur unique de la bibliothèque.
+     * Correctifs de review : `readable` = false (réglages illisibles, Edge M1) n'est jamais « liste vide » ; une boutique
+     * (storeId > 0) dont l'objet ne dit pas `is_default` vaut `readable` = false (2e passe, Blind L3 / Edge L4) : ni la liste
+     * globale d'une autre boutique, ni une liste vide.
+     *
+     * @return array{tags: string[], readable: bool}
+     * @since  2.6.14
+     */
+    private function getExcludedTags()
+    {
+        if ($this->excludedTags === null) {
+            if (is_object($this->orderManager) && method_exists($this->orderManager, 'readOrderExcludedTags')) {
+                $this->excludedTags = $this->orderManager->readOrderExcludedTags();
+            } elseif (is_object($this->orderManager) && method_exists($this->orderManager, 'getOrderExcludedTags')) {
+                $this->excludedTags = array('tags' => $this->orderManager->getOrderExcludedTags(), 'readable' => true);
+            } else {
+                $storeId = $this->getStoreId();
+                if ($storeId > 0 && (!is_object($this->store) || !property_exists($this->store, 'is_default'))) {
+                    // Correctifs de review 2e passe (Blind L3, Edge L4) : boutique dont on ne sait pas si elle est la boutique par
+                    // défaut = rien n'est décidé (`readable` = false : l'entrée reste, aucune ligne `manuel`), jamais la liste
+                    // GLOBALE appliquée à une secondaire (D6) ni une liste vide (fail-open). Même incertitude que storeFilter().
+                    $this->excludedTags = array('tags' => array(), 'readable' => false);
+                    // 3e passe (Blind L2, Gap LOW-3) : incertitude STRUCTURELLE (pas une panne passagère) : les entrées différées
+                    // échues restent tant qu'elle dure ; dit au journal une fois par passage (tags lus une fois par passage).
+                    // Borne d'âge de ces entrées : story 2.7.1 commandes-tag-exclusion-review-low-restants.
+                    $this->log("ShopifyRefundScanner::getExcludedTags - store=" . $storeId . " without is_default: exclusion tags not decided,"
+                        . " aged deferred refund entries are kept", LOG_WARNING);
+                } else {
+                    $isDefaultStore = $storeId <= 0 || !empty($this->store->is_default);
+                    $this->excludedTags = doli2shopReadOrderExcludedTags($this->storeSettings, $storeId, $isDefaultStore);
+                }
+            }
+        }
+        return $this->excludedTags;
     }
 
     /**
@@ -209,7 +250,8 @@ class ShopifyRefundScanner
         global $conf;
 
         $this->stats = array('resumed' => 0, 'scanned' => 0, 'known' => 0, 'detail_reads' => 0, 'processed' => 0,
-            'transient' => 0, 'abandoned' => 0, 'deferred_retried' => 0, 'cursor_before' => '', 'cursor_after' => '', 'stopped' => '');
+            'transient' => 0, 'abandoned' => 0, 'deferred_retried' => 0, 'excluded' => 0, 'cursor_before' => '', 'cursor_after' => '', 'stopped' => '');
+        $this->excludedTags = null; // 2.6.14 : relu à chaque passage
         $label = isset($this->store->shop_domain) ? $this->store->shop_domain : 'entity-fallback';
 
         if (!is_object($user)) {
@@ -230,6 +272,7 @@ class ShopifyRefundScanner
                 . " resumed=" . $this->stats['resumed'] . " deferred_retried=" . $this->stats['deferred_retried'] . " scanned=" . $this->stats['scanned'] . " known=" . $this->stats['known']
                 . " detail_reads=" . $this->stats['detail_reads'] . " processed=" . $this->stats['processed']
                 . " transient=" . $this->stats['transient'] . " abandoned=" . $this->stats['abandoned']
+                . ($this->stats['excluded'] > 0 ? " excluded_by_tag=" . $this->stats['excluded'] : '')
                 . ($this->stats['stopped'] !== '' ? " stopped=" . $this->stats['stopped'] : ''), LOG_INFO);
         } catch (\Throwable $e) {
             $this->log("ShopifyRefundScanner::run - " . get_class($e) . " (store=" . doli2shopNeutralizeForLog($label, 80) . "): " . doli2shopNeutralizeForLog($e->getMessage(), 200) . " — the pass is abandoned, the cron goes on", LOG_WARNING);
@@ -375,6 +418,31 @@ class ShopifyRefundScanner
      */
     private function recordNotImported($shopifyOrderId, $user)
     {
+        // 2.6.14 (commandes-tag-shopify-exclusion-import, D12 c) : commande écartée par un tag d'exclusion de la boutique = non
+        // importée PAR CHOIX : l'entrée disparaît sans ligne `manuel` (aucune tâche à traiter). Tags relus chez Shopify ; une
+        // lecture en échec ne décide rien (chemin habituel ci-dessous).
+        $excluded = $this->getExcludedTags();
+        if (!$excluded['readable']) {
+            // Correctif de review Edge M1 : réglages illisibles = on ne sait pas si la commande est exclue : l'entrée reste (aucune
+            // ligne `manuel` écrite pour une commande peut-être écartée par choix), relue au passage suivant.
+            return false;
+        }
+        $excludedTags = $excluded['tags'];
+        if (!empty($excludedTags)) {
+            $state = $this->verifier->fetchOrderState($shopifyOrderId);
+            if ($state['result'] === WebhookStateVerifier::RESULT_NOT_FOUND) {
+                return true; // Correctif de review Blind L2 : la commande n'existe plus chez Shopify (aucune seconde lecture)
+            }
+            if ($state['result'] !== WebhookStateVerifier::RESULT_OK || !is_array($state['data'])) {
+                return false; // lecture en échec : rien n'est décidé, l'entrée reste (fail-closed, D3)
+            }
+            if (doli2shopOrderTagsMatchExclusion($state['data']['tags'] ?? null, $excludedTags) !== null) {
+                $this->stats['excluded']++;
+                $this->log("ShopifyRefundScanner::recordNotImported - Shopify order " . doli2shopNeutralizeForLog($shopifyOrderId, 30)
+                    . " excluded by tag: not imported by design, no manual refund task recorded", LOG_INFO);
+                return true;
+            }
+        }
         $read = $this->verifier->fetchOrderRefunds($shopifyOrderId, array());
         if ($read['result'] === WebhookStateVerifier::RESULT_NOT_FOUND) {
             return true; // la commande n'existe plus chez Shopify
@@ -450,6 +518,20 @@ class ShopifyRefundScanner
                     continue;
                 }
                 $listedId = (string) $listedOrder['id'];
+                // 2.6.14 (D12 b) : commande inconnue ET exclue par tag (tags de la liste légère) : ni reprise différée ni ligne de
+                // registre, curseur avancé comme pour une commande traitée. `tags` absent de la liste = non exclue (inchangé).
+                $excludedTags = $this->getExcludedTags()['tags'];
+                if (!empty($excludedTags) && isset($listedOrder['tags']) && is_array($listedOrder['tags'])
+                    && doli2shopOrderTagsMatchExclusion($listedOrder['tags'], $excludedTags) !== null
+                    && !$this->findDolibarrOrderId($listedId)) {
+                    if (isset($deferred[$listedId])) {
+                        unset($deferred[$listedId]);
+                        $deferredChanged = true;
+                    }
+                    $this->stats['excluded']++;
+                    $lastProcessedAt = $this->maxTimestamp($lastProcessedAt, $listedOrder['updated_at']);
+                    continue;
+                }
                 // Ne consomment PAS le budget de relectures : une commande déjà à reprendre (la reprise relit tous ses remboursements
                 // inconnus) et une commande non liée (aucune lecture : elle entre dans les reprises)
                 if (isset($deferred[$listedId])) {

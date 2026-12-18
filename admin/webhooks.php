@@ -9,7 +9,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
  */
@@ -95,7 +95,7 @@ $shopifyApi = $currentAdminStoreIsSecondary ? ShopifyApi::forStore($db, $current
 
 // Hotfix 2.4.6 (2/2, AC3) : jusqu'ici, un jeton refusé faisait sauter TOUT le bloc en silence
 // (l'utilisateur cliquait « Enregistrer » et rien ne se passait, aucun message, aucune erreur —
-// symptôme exact remonté par un client le 2026-08-03). La cause profonde (verifToken()
+// symptôme exact remonté par un client 2026-08-03). La cause profonde (verifToken()
 // comparait au mauvais jeton) est corrigée dans lib/compatibility.lib.php ; ce garde-fou
 // affiche désormais un message explicite si l'échec survient malgré tout (session expirée,
 // double-soumission, etc.), au lieu de laisser une page muette.

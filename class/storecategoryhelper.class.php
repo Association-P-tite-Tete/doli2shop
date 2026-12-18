@@ -17,7 +17,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.3.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -194,7 +194,7 @@ class StoreCategoryHelper
         // -------- Catégorie DEVIS (TYPE_PROPOSAL) — Story 48-2 --------
         // TYPE_PROPOSAL n'existe que depuis octobre 2025 (core Dolibarr, commit fc1364db56) :
         // absente sur Dolibarr 18 à 22, alors que le module se déclare compatible dès Dolibarr 18
-        // (need_dolibarr_version). Résolution défensive obligatoire (hotfix 2.4.5, un client,
+        // (need_dolibarr_version). Résolution défensive obligatoire (hotfix 2.4.5, un client
         // 2026-07-28 : Error fatale « Undefined class constant » sur ce chemin non rattrapée).
         $existingProposalCat = isset($store->fk_categorie_proposal) ? (int) $store->fk_categorie_proposal : 0;
         if ($existingProposalCat > 0) {

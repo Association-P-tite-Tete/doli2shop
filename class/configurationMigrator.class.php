@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.0.27
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -171,6 +171,12 @@ class ConfigurationMigrator
 
         // ====== 9undecies. AUTO-CLASSEMENT FACTURÉ v2.3.x (Story 49-4) ======
         'auto_classify_billed' => ['name' => 'DOLI2SHOP_AUTO_CLASSIFY_BILLED', 'type' => 'yesno'],
+
+        // ====== 9duodecies. TAGS SHOPIFY DES COMMANDES v2.6.14 (story commandes-tag-shopify-exclusion-import) ======
+        // Tags d'exclusion : liste normalisée séparée par des virgules, '' = aucune exclusion ; JAMAIS héritée par une
+        // boutique secondaire (doli2shopGetOrderExcludedTags()). Recopie des tags en note privée : vaut 1 sans ligne.
+        'order_excluded_tags' => ['name' => 'DOLI2SHOP_ORDER_EXCLUDED_TAGS', 'type' => 'chaine'],
+        'order_tags_to_private_note' => ['name' => 'DOLI2SHOP_ORDER_TAGS_TO_PRIVATE_NOTE', 'type' => 'yesno'],
 
         // ====== 10. SYNCHRONISATION - Collections ======
         'sync_product_collections' => ['name' => 'DOLI2SHOP_SYNC_PRODUCT_COLLECTIONS', 'type' => 'yesno'],

@@ -13,7 +13,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.13
  * @since       2.2.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -38,6 +38,12 @@ require_once dirname(__FILE__) . '/storeservice.class.php';
 require_once dirname(__FILE__) . '/storesettings.class.php';
 require_once dirname(__FILE__) . '/syncflowpolicy.class.php';
 require_once dirname(__FILE__) . '/expeditionadoption.class.php'; // 2.6.5 : expédition « revendiquée » (Phase 1)
+require_once dirname(__FILE__) . '/actionlogger.class.php'; // 2.6.11 : journal d'actions (brouillon refusé)
+require_once dirname(__FILE__) . '/expeditionrepairledger.class.php'; // 2.6.13 : marqueur de raison « brouillon non validé » (exclusion SQL de la Phase 2)
+require_once dirname(__FILE__) . '/coretransactionguard.class.php'; // 2.6.13 : transaction restée ouverte par un valid() refusé (cœurs 18/23)
+require_once dirname(__FILE__) . '/coresideeffectsuspension.class.php'; // 2.6.13 : Workflow et Notification suspendus pour une commande déjà close
+require_once dirname(__FILE__) . '/expeditiondraftguard.class.php'; // 2.6.11 : cohérence des lignes avant toute validation (Phase 2)
+require_once dirname(__FILE__) . '/kitexpeditionrepair.class.php'; // 2.6.12 : réparation automatique des expéditions de kits faussées
 dol_include_once('/doli2shop/class/shopifyordermanager.class.php');
 dol_include_once('/doli2shop/class/shopifyfulfillmentmanager.class.php');
 dol_include_once('/commande/class/commande.class.php');
@@ -75,6 +81,9 @@ class ShopifyFulfillmentCatchupCron
 
     /** @var array Error messages */
     public $errors = array();
+
+    /** @var bool|null La table du registre de la réparation des kits existe (mémorisé pour la durée de l'objet) */
+    private $kitRepairTableExists = null;
 
     /** @var int Expéditions ADOPTÉES (reprises d'une expédition créée à la main) par le dernier processOrderFulfillments() (2.6.5) */
     protected $lastAdoptedCount = 0;
@@ -143,6 +152,201 @@ class ShopifyFulfillmentCatchupCron
     protected function isShippingInboundAllowedForStore(int $storeId): bool
     {
         return $this->createSyncFlowPolicy()->isAllowed(SyncFlowPolicy::FLOW_SHIPPING, 'shopify_to_dolibarr', $storeId);
+    }
+
+    /**
+     * Réparation des expéditions de kits faussées (2.6.12) : fabrique protégée (surchargeable par les tests).
+     *
+     * @param  int    $entity Entité
+     * @param  object $user   Utilisateur de traitement
+     * @return KitExpeditionRepair
+     */
+    protected function createKitExpeditionRepair($entity, $user)
+    {
+        return new KitExpeditionRepair($this->db, $entity, $user);
+    }
+
+    /**
+     * Exécute la réparation pour UNE boutique (ou, sans boutique, pour l'entité). Jamais bloquant pour le reste du CRON : toute exception est
+     * journalisée en ERR.
+     *
+     * @param  KitExpeditionRepair|null $repair         Réparation (null : inactive)
+     * @param  object                   $orderManager   Gestionnaire de commandes de la boutique
+     * @param  object                   $shopifyApi     API de la boutique
+     * @param  int                      $storeId        Boutique (0 : sans boutique)
+     * @param  bool                     $includeNoStore Commandes `fk_store` 0 incluses (boutique par défaut)
+     * @param  string[]                 $groupKeys      Groupes balayés
+     * @return void
+     */
+    protected function runKitRepairForStore($repair, $orderManager, $shopifyApi, $storeId, $includeNoStore, array $groupKeys)
+    {
+        if ($repair === null) {
+            return;
+        }
+        try {
+            $repair->runForStore($orderManager, $shopifyApi, (int) $storeId, (bool) $includeNoStore, $groupKeys);
+        } catch (\Throwable $e) {
+            $this->log("ShopifyFulfillmentCatchupCron::runKitRepairForStore - kit shipments repair failed for store #" . (int) $storeId . " : " . $e->getMessage()
+                . " (" . basename($e->getFile()) . ":" . $e->getLine() . ") — continuing", LOG_ERR);
+        }
+    }
+
+    /**
+     * Réparation des expéditions de kits faussées lancée HORS de ce travail planifié (2.6.12) : par le travail « Rattrapage des commandes », quand
+     * « Rattrapage expéditions manquantes » est désactivé (ancienne procédure de la 2.6.11) : le module ne réactive jamais d'office une tâche du
+     * client, il fait tourner la réparation depuis une tâche qui tourne de toute façon. MÊME verrou (`fulfillment_catchup`, jamais deux passages
+     * en même temps), MÊMES portes par boutique (identifiants, licence, flux entrant, configuration) et MÊME budget (5 commandes, temps) que
+     * dans {@see executeCron()}. Ne lance AUCUNE autre phase du rattrapage des expéditions.
+     *
+     * @param  int    $entity Entité
+     * @param  object $user   Utilisateur de traitement
+     * @param  int|null $timeBudget Budget de temps (secondes) de la réparation ; null : le budget par défaut de la réparation
+     * @return string Résumé (journal du travail appelant)
+     */
+    public function runKitRepairStandalone($entity, $user, $timeBudget = null)
+    {
+        $entity = ((int) $entity) > 0 ? (int) $entity : 1;
+        $this->entity = $entity;
+        if (!$this->acquireCronLock('fulfillment_catchup')) {
+            return 'kit repair skipped: the fulfillment catchup is running';
+        }
+        try {
+            $repair = $this->createKitExpeditionRepair($entity, $user);
+            $repair->ensureArmed();
+            if (!$repair->isActive()) {
+                return 'kit repair: nothing to do';
+            }
+            if ($timeBudget !== null) {
+                $repair->setTimeBudget((int) $timeBudget);
+            }
+            $repair->beginPass();
+            $storeService = $this->createStoreService($entity);
+            $stores = $storeService->getAll(true);
+            $anyAllowed = $this->isShippingInboundAllowedForStore(0);
+            foreach ($stores as $store) {
+                if (!$anyAllowed && (int) ($store->rowid ?? 0) > 0 && $this->isShippingInboundAllowedForStore((int) $store->rowid)) {
+                    $anyAllowed = true;
+                }
+            }
+            if (!$anyAllowed) {
+                $repair->noteInboundDisabled();
+                return 'kit repair skipped: auto-create expedition disabled';
+            }
+            if (empty($stores)) {
+                $context = $this->kitRepairStoreContext(null, $entity);
+                if ($context !== null) {
+                    $this->runKitRepairForStore($repair, $context['manager'], $context['api'], 0, true, array('all'));
+                }
+            } else {
+                foreach ($stores as $store) {
+                    try {
+                        $context = $this->kitRepairStoreContext($store, $entity);
+                        if ($context === null) {
+                            continue; // même portes que le travail « Rattrapage expéditions manquantes » ; le statut de licence n'est JAMAIS écrit ici
+                        }
+                        $isDefaultStore = !empty($store->is_default);
+                        $this->runKitRepairForStore($repair, $context['manager'], $context['api'], (int) $store->rowid, $isDefaultStore,
+                            $isDefaultStore ? array((string) (int) $store->rowid, '0') : array((string) (int) $store->rowid));
+                    } catch (\Throwable $e) {
+                        $this->log("ShopifyFulfillmentCatchupCron::runKitRepairStandalone - store failed: " . $e->getMessage() . " — continuing", LOG_WARNING);
+                    }
+                }
+            }
+            $state = $repair->finishPass();
+            return 'kit repair: state=' . $state . ', analyzed ' . $repair->counters['analyzed'] . ', repaired ' . $repair->counters['repaired']
+                . ', to examine ' . $repair->counters['review'] . ', failed ' . $repair->counters['failed'];
+        } finally {
+            $this->releaseCronLock('fulfillment_catchup');
+        }
+    }
+
+    /**
+     * Gestionnaire de commandes et API de la boutique pour la réparation lancée hors de ce travail, APRÈS les portes du travail normal :
+     * identifiants, licence, flux « expéditions entrantes » de la boutique, configuration complète. null : porte fermée, la boutique n'est pas traitée.
+     *
+     * @param  object|null $store  Boutique (null : mode sans boutique, constantes de l'entité)
+     * @param  int         $entity Entité
+     * @return array{manager:object,api:object}|null
+     */
+    protected function kitRepairStoreContext($store, $entity)
+    {
+        if ($store === null) {
+            $shopifyApi = new ShopifyApi($this->db, $entity);
+            return $shopifyApi->isConfigurationComplete('orders', false) ? array('manager' => new ShopifyOrderManager($this->db, $entity), 'api' => $shopifyApi) : null;
+        }
+        if (empty($store->access_token) || empty($store->shop_domain)) {
+            return null;
+        }
+        $licenceCheck = doli2shopStoreSyncAllowed($store);
+        if (!$licenceCheck['allowed'] || !$this->isShippingInboundAllowedForStore((int) $store->rowid)) {
+            return null;
+        }
+        $shopifyApi = new ShopifyApi($this->db, $entity, $store);
+        if (!$shopifyApi->isConfigurationComplete('orders', false)) {
+            return null;
+        }
+        return array('manager' => new ShopifyOrderManager($this->db, $entity, $store), 'api' => $shopifyApi);
+    }
+
+    /**
+     * Clause SQL de la Phase 1 : une commande dont la réparation des kits a une expédition SUPPRIMÉE en attente de recréation (ligne `to_recreate`
+     * ou `recreated` du registre) est reprise par la réparation seule. Sans cette exclusion, la Phase 1 la recréerait par la voie NORMALE (facture
+     * automatique possible, interdite en réparation) avant la réparation. Vide tant que la table du registre n'existe pas.
+     *
+     * R1 : les lignes `waiting_stock` comptent aussi : si un humain supprime le brouillon en attente, la réparation le constate (`to_recreate`) avant
+     * que la voie normale ne recrée l'expédition.
+     *
+     * @param  int $entity Entité
+     * @return string
+     */
+    protected function kitRepairOpenRowsExclusionSql($entity)
+    {
+        if (!$this->kitRepairTableAvailable()) {
+            return '';
+        }
+        return " AND NOT EXISTS (SELECT 1 FROM " . MAIN_DB_PREFIX . "doli2shop_expedition_repairs kr WHERE kr.entity = " . (int) $entity
+            . " AND kr.fk_commande = d2s.fk_commande AND kr.state IN ('to_recreate', 'recreated', 'waiting_stock'))"; // R1 : un brouillon en attente de stock dont l'humain a supprimé l'expédition revient d'abord à la réparation
+    }
+
+    /**
+     * 2.6.13 : la table du registre de la réparation existe-t-elle ? (une seule vérification par objet)
+     *
+     * @return bool
+     */
+    private function kitRepairTableAvailable()
+    {
+        if ($this->kitRepairTableExists === null) {
+            $this->kitRepairTableExists = false;
+            $resql = $this->db->query("SHOW TABLES LIKE '" . $this->db->escape(MAIN_DB_PREFIX . 'doli2shop_expedition_repairs') . "'");
+            if ($resql) {
+                $this->kitRepairTableExists = $this->db->num_rows($resql) > 0;
+                $this->db->free($resql);
+            }
+        }
+        return $this->kitRepairTableExists;
+    }
+
+    /**
+     * 2.6.13 : clause SQL de la Phase 2 (alias `e` = expédition) : une expédition que la réparation des kits revendique encore (ligne du registre de
+     * l'entité dont `new_expedition_id` est cette expédition, dans un état OUVERT ou en échec : `to_recreate`, `recreated`, `waiting_stock`, `failed`)
+     * est laissée à la réparation. Validée ou close par la Phase 2, elle échapperait au registre (la ligne `failed` ou `waiting_stock` ne le saurait
+     * pas), rouvrirait puis refermerait une commande close avec `ORDER_CLOSE` (facture du module Workflow en double, courriel du module
+     * Notification) et réécrirait la date de clôture. R1 : les états terminaux (`verified`, `skipped`, `review`) n'excluent PLUS (un brouillon d'une ligne
+     * `review` de commande disparue chez Shopify restait brouillon à vie, stock jamais décrémenté), SAUF une ligne `review` ou `skipped` dont la
+     * raison commence par `draft not validated: ` (lignes du brouillon modifiées pendant l'attente, commande annulée ou repassée en brouillon) : ce
+     * brouillon-là ne doit PAS être validé. Vide tant que la table du registre n'existe pas.
+     *
+     * @param  int $entity Entité
+     * @return string
+     */
+    protected function kitRepairShipmentsExclusionSql($entity)
+    {
+        if (!$this->kitRepairTableAvailable()) {
+            return '';
+        }
+        return " AND NOT EXISTS (SELECT 1 FROM " . MAIN_DB_PREFIX . "doli2shop_expedition_repairs kx WHERE kx.entity = " . (int) $entity
+            . " AND kx.new_expedition_id = e.rowid AND (kx.state IN ('to_recreate', 'recreated', 'waiting_stock', 'failed')"
+            . " OR (kx.state IN ('review', 'skipped') AND kx.reason LIKE '" . $this->db->escape(ExpeditionRepairLedger::DRAFT_REVIEW_REASON_PREFIX) . "%'))) "; // R2 : le marqueur vient de la constante, jamais recopié
     }
 
     /**
@@ -237,6 +441,11 @@ class ShopifyFulfillmentCatchupCron
             }
             if (!$globalShippingInboundAllowed && !$anyStoreOverrideActive) {
                 $this->log("ShopifyFulfillmentCatchupCron::executeCron - DOLI2SHOP_AUTO_CREATE_EXPEDITION disabled globally and no store override active, skipping", LOG_DEBUG);
+                try {
+                    $this->createKitExpeditionRepair($entity, $user)->noteInboundDisabled(); // signalé à l'écran de santé (la réparation recrée par le chemin de création)
+                } catch (\Throwable $e) {
+                    $this->log("ShopifyFulfillmentCatchupCron::executeCron - kit repair note failed: " . $e->getMessage(), LOG_WARNING);
+                }
                 $this->output = 'Fulfillment catchup skipped: auto-create expedition disabled';
                 @set_time_limit($oldTimeLimit);
                 return 0;
@@ -256,20 +465,38 @@ class ShopifyFulfillmentCatchupCron
                 'orders_closed'  => 0
             );
 
+            // ── Réparation des expéditions de kits faussées (2.6.12) : une fois par entité, AVANT la Phase 1 (qui ne voit que les commandes sans
+            // expédition revendiquée : une expédition supprimée par la réparation est recréée par la réparation elle-même) ──
+            $kitRepair = null;
+            try {
+                $kitRepairCandidate = $this->createKitExpeditionRepair($entity, $user);
+                $kitRepairCandidate->ensureArmed(); // migration non exécutée (module non réactivé) : armée ici, une seule fois par entité
+                if ($kitRepairCandidate->isActive()) {
+                    $kitRepair = $kitRepairCandidate;
+                    $kitRepair->beginPass();
+                }
+            } catch (\Throwable $e) {
+                $this->log("ShopifyFulfillmentCatchupCron::executeCron - kit shipments repair unavailable: " . $e->getMessage(), LOG_ERR);
+            }
+
             // ── Phase 1 : Créer les expéditions manquantes — boucle PAR BOUTIQUE (Epic 47-4) ──
             // Seule la Phase 1 nécessite les credentials Shopify (fetch fulfillments via GraphQL).
             // Les Phases 2-4 agissent sur objets Dolibarr → restent au niveau entité.
             // ($storeService / $stores déjà récupérés plus haut pour le gate — Story 50-1)
             if (empty($stores)) {
                 // Rétrocompat : 0 boutique → run unique entité/constantes (commandes niveau entité, sans filtre fk_store)
+                $shopifyApi = new ShopifyApi($this->db, $entity);
+                // Rattrapage d'expeditions : aucune poussee de stock vers Shopify, l'emplacement n'est pas exige (2.6.3).
+                $fallbackConfigComplete = $shopifyApi->isConfigurationComplete('orders', false);
+                if ($kitRepair !== null && $fallbackConfigComplete) {
+                    $this->runKitRepairForStore($kitRepair, new ShopifyOrderManager($this->db, $entity), $shopifyApi, 0, true, array('all'));
+                }
                 $missingExpeditions = $this->findOrdersWithoutExpedition($entity, $lookbackHours);
                 $counters['checked'] = count($missingExpeditions);
                 $this->log("ShopifyFulfillmentCatchupCron::executeCron - Phase 1 (fallback entité): " . $counters['checked']
                     . " orders with fulfillment but no expedition (lookback=" . $lookbackHours . "h)", LOG_INFO);
                 $this->log("ShopifyFulfillmentCatchupCron::executeCron - No active stores — falling back to single entity run (retrocompat)", LOG_INFO);
-                $shopifyApi = new ShopifyApi($this->db, $entity);
-                // Rattrapage d'expeditions : aucune poussee de stock vers Shopify, l'emplacement n'est pas exige (2.6.3).
-                if ($shopifyApi->isConfigurationComplete('orders', false)) {
+                if ($fallbackConfigComplete) {
                     $orderManager = new ShopifyOrderManager($this->db, $entity);
                     foreach ($missingExpeditions as $orderInfo) {
                         $result = $this->processOrderFulfillments($orderInfo, $orderManager, $shopifyApi, $user);
@@ -338,11 +565,16 @@ class ShopifyFulfillmentCatchupCron
                             $this->log("ShopifyFulfillmentCatchupCron::executeCron - Config incomplete for store=" . $storeLabel . ", skipping", LOG_WARNING);
                             continue;
                         }
+                        $orderManager = new ShopifyOrderManager($this->db, $entity, $store);
+                        // 2.6.12 : réparation des expéditions de kits faussées de CETTE boutique (gestionnaire et API de la boutique de la commande),
+                        // après les portes licence et flux entrant, avant la Phase 1. La boutique par défaut traite aussi les commandes `fk_store` 0.
+                        $isDefaultStore = !empty($store->is_default);
+                        $this->runKitRepairForStore($kitRepair, $orderManager, $shopifyApi, (int) $store->rowid, $isDefaultStore,
+                            $isDefaultStore ? array((string) (int) $store->rowid, '0') : array((string) (int) $store->rowid));
                         // Epic 47-4 : commandes filtrées PAR BOUTIQUE (fk_store) — évite le N² et les
                         // appels GraphQL sur la mauvaise boutique (review MEDIUM-1)
                         $storeOrders = $this->findOrdersWithoutExpedition($entity, $lookbackHours, (int) $store->rowid);
                         $counters['checked'] += count($storeOrders);
-                        $orderManager = new ShopifyOrderManager($this->db, $entity, $store);
                         foreach ($storeOrders as $orderInfo) {
                             $result = $this->processOrderFulfillments($orderInfo, $orderManager, $shopifyApi, $user);
                             if ($result > 0) {
@@ -357,6 +589,17 @@ class ShopifyFulfillmentCatchupCron
                         $this->log("ShopifyFulfillmentCatchupCron::executeCron - Store " . $storeLabel . " Phase 1 failed: " . $e->getMessage() . " — continuing", LOG_WARNING);
                         $this->output .= "\n[WARN] Store " . $storeLabel . " error: " . $e->getMessage();
                     }
+                }
+            }
+
+            // ── Fin du passage de la réparation (pending -> running -> done | halted) ──
+            if ($kitRepair !== null) {
+                try {
+                    $kitState = $kitRepair->finishPass();
+                    $this->output .= "\n[KIT REPAIR] state=" . $kitState . ", analyzed " . $kitRepair->counters['analyzed'] . ", repaired " . $kitRepair->counters['repaired']
+                        . ", to examine " . $kitRepair->counters['review'] . ", failed " . $kitRepair->counters['failed'];
+                } catch (\Throwable $e) {
+                    $this->log("ShopifyFulfillmentCatchupCron::executeCron - kit shipments repair: end of pass failed: " . $e->getMessage(), LOG_ERR);
                 }
             }
 
@@ -453,6 +696,7 @@ class ShopifyFulfillmentCatchupCron
             . " AND c.fk_statut NOT IN (" . Commande::STATUS_CANCELED . ")"  // Draft orders will be auto-validated by createExpeditionFromFulfillment()
             . " AND d2s.tms >= '" . $this->db->escape($cutoff) . "'"
             . ($fkStore > 0 ? " AND d2s.fk_store = " . $fkStore : "")
+            . $this->kitRepairOpenRowsExclusionSql($entity)
             . " AND NOT EXISTS ("
             . "   SELECT 1 FROM " . MAIN_DB_PREFIX . "element_element ee"
             . "   INNER JOIN " . MAIN_DB_PREFIX . "expedition e ON e.rowid = ee.fk_target"
@@ -663,6 +907,20 @@ class ShopifyFulfillmentCatchupCron
     }
 
     /**
+     * Contrôle de cohérence des lignes d'un brouillon AVANT toute validation (2.6.11). Point d'appui des tests (surchargeable).
+     *
+     * @param int $expeditionId Brouillon
+     * @param int $orderId      Commande liée
+     * @param int $entity       Entité
+     * @return string '' si cohérent, sinon description de l'incohérence
+     */
+    protected function describeDraftInconsistency($expeditionId, $orderId, $entity)
+    {
+        $guard = new ExpeditionDraftGuard($this->db, $entity);
+        return $guard->describeDraftInconsistency($expeditionId, $orderId);
+    }
+
+    /**
      * Find and close expeditions that are validated (status=1) but not closed (status=2),
      * or draft (status=0) that were never validated.
      *
@@ -708,7 +966,7 @@ class ShopifyFulfillmentCatchupCron
         // FIX C: borne d'âge sur les brouillons seulement (statut=1 → pas de limite)
         // FIX D: brouillons protégés — traiter statut=0 uniquement si tracking_number posé
         // FIX E: INNER JOIN commande pour exclure les commandes annulées
-        $sql = "SELECT e.rowid as expedition_id, e.ref, e.fk_statut as exp_status, d2s.fk_commande, d2s.shopifyOrderId"
+        $sql = "SELECT e.rowid as expedition_id, e.ref, e.fk_statut as exp_status, d2s.fk_commande, d2s.shopifyOrderId, d2s.fk_store"
             . " FROM " . MAIN_DB_PREFIX . "expedition e"
             . " INNER JOIN " . MAIN_DB_PREFIX . "element_element ee"
             . "   ON ee.targettype = 'shipping' AND ee.fk_target = e.rowid"
@@ -725,9 +983,11 @@ class ShopifyFulfillmentCatchupCron
             // statut=0 (brouillon) → borne d'âge + guard tracking_number (FIX C + FIX D)
             . "   OR (e.fk_statut = 0"
             . "     AND e.tracking_number IS NOT NULL AND e.tracking_number <> ''"  // FIX D: brouillon manuel sans tracking = skip
+            . "     AND " . ExpeditionDraftGuard::notQuarantinedSqlCondition($this->db, 'e')  // 2.6.11 : brouillon mis en quarantaine (suppression échouée) = jamais validé
             . ($maxAgeDays > 0 ? "     AND e.date_creation >= NOW() - INTERVAL " . (int) $maxAgeDays . " DAY" : "")  // FIX C: anti-boucle infinie
             . "   )"
             . " )"
+            . $this->kitRepairShipmentsExclusionSql($entity) // 2.6.13 : expéditions revendiquées par la réparation des kits (AC8)
             . " ORDER BY e.tms ASC"
             . " LIMIT 20";
 
@@ -747,101 +1007,148 @@ class ShopifyFulfillmentCatchupCron
                 continue;
             }
 
-            // If draft (status 0), validate first
-            if ($expedition->statut == 0) {
-                // Fix review 50-5 : marqueur déjà connu ET déjà throttlé (< 24h depuis le
-                // dernier LOG_ERR émis par recordAndThrottleValidationFailure()) → dégrader
-                // les 2 WARNING récurrents de ce bloc en DEBUG. Le run ne révèle rien de
-                // nouveau ; la trace complète reste disponible en mode debug, seul le bruit
-                // WARNING (répété jusqu'à 48×/jour pour une expédition durablement bloquée)
-                // disparaît des logs d'exploitation.
-                $knownThrottledFailure = $this->isValidationFailureThrottled($expedition->note_private);
-                $recurringWarningLevel = $knownThrottledFailure ? LOG_DEBUG : LOG_WARNING;
-
-                // 2.6.3 : décision du droit par l'exécuteur unique (`shipment_validate`) ; la fermeture ENVELOPPE le bloc existant tel quel
-                // (1er appel, FIX B de re-fetch, retry notrigger=1) : une seule pose, une seule restauration. Les `continue` et
-                // recordAndThrottleValidationFailure() qui sortaient du bloc sont déplacés APRÈS l'exécuteur, pilotés par la valeur rendue.
-                $validResult = 0;
-                $validPath = 'direct';
-                $expeditionCheck = null;
-                $validRun = doli2shopRunCoreOperation($user, 'shipment_validate', function () use (&$expedition, &$expeditionCheck, &$validResult, &$validPath, $user, $obj, $recurringWarningLevel) {
-                    $validResult = $expedition->valid($user);
-                    if ($validResult < 0) {
-                        // FIX B: après un valid() en échec, re-fetch depuis la base pour connaître
-                        // l'état réel. valid() peut avoir partiellement abouti (statut en base >= 1)
-                        // sans retourner >= 0 (ex. conflit trigger tiers). Ne pas re-valider dans ce cas.
-                        $this->log("closeUnclosedExpeditions - valid() failed for expedition "
-                            . $obj->ref . " (#" . $obj->expedition_id . "): "
-                            . ($expedition->error ?: 'Unknown') . " — re-fetching from DB to check actual status", $recurringWarningLevel);
-                        $expeditionCheck = new Expedition($this->db);
-                        $expeditionCheck->fetch((int) $obj->expedition_id);
-                        if ($expeditionCheck->statut >= 1) {
-                            // La validation a en réalité abouti (statut en base >= 1) — continuer vers setClosed()
-                            $this->log("closeUnclosedExpeditions - Expedition "
-                                . $obj->ref . " (#" . $obj->expedition_id . ") is actually statut="
-                                . $expeditionCheck->statut . " in DB — valid() race condition, continuing to setClosed()", LOG_WARNING);
-                            $expedition = $expeditionCheck;
-                            $validResult = 1;  // Considérer comme validée
-                            $validPath = 'race';
-                        } else {
-                            // Statut 0 en base : retry avec notrigger=1 sur l'objet re-fetché
-                            $this->log("closeUnclosedExpeditions - Expedition "
-                                . $obj->ref . " (#" . $obj->expedition_id . ") still statut=0 in DB — retrying valid(notrigger=1)", $recurringWarningLevel);
-                            $validResult = $expeditionCheck->valid($user, 1);  // notrigger=1
-                            $validPath = 'retry';
-                        }
-                    }
-                    return $validResult;
-                }, 'ShopifyFulfillmentCatchupCron::closeUnclosedExpeditions', array($this, 'logCoreOperation'));
-
-                if (!$validRun['performed']) {
-                    // Droit manquant et pose non éligible : aucun valid(), AUCUN marqueur d'échec dans note_private ; un WARNING agrégé par passage (ci-dessous)
-                    $notValidatedForRight++;
-                    $notValidatedReason = $validRun['abstainReason'];
-                    continue;
-                }
-                if ($validPath === 'retry' && $validResult < 0) {
-                    // Story 50-5 : throttling du log d'échec définitif (marqueur léger dans
-                    // note_private, sans migration) — un brouillon in-validable est retenté
-                    // 1×/run pendant DOLI2SHOP_CATCHUP_MAX_AGE_DAYS ; sans throttle, chaque
-                    // run reproduit un LOG_ERR identique jusqu'à la borne d'âge.
-                    $this->recordAndThrottleValidationFailure(
-                        (int) $obj->expedition_id,
-                        (string) ($expeditionCheck->ref ?? $obj->ref),
-                        $expeditionCheck->note_private ?? null,
-                        'valid(notrigger=1) also failed: ' . ($expeditionCheck->error ?: 'Unknown'),
-                        $entity
-                    );
-                    continue;
-                }
-                if ($validPath === 'retry') {
-                    $this->log("closeUnclosedExpeditions - Validated draft expedition "
-                        . $obj->ref . " (#" . $obj->expedition_id . ") (0 → 1) with notrigger=1", LOG_WARNING);
-                    $expedition = $expeditionCheck;
-                } elseif ($validPath === 'direct') {
-                    $this->log("closeUnclosedExpeditions - Validated draft expedition "
-                        . $obj->ref . " (#" . $obj->expedition_id . ") (0 → 1)", LOG_INFO);
-                }
-                // Fix review 50-5 : validation réussie (directe, race condition ou retry notrigger=1) —
-                // retirer le marqueur d'échec s'il était présent.
-                $this->clearValidationFailureMarker($expedition);
+            // 2.6.13 : valider (puis clore) un brouillon d'une commande DÉJÀ close n'est pas un nouvel événement de clôture : `valid()` rabaisse la
+            // commande sans garde et `setClosed()` la referme avec `ORDER_CLOSE` (facture du module Workflow en double, courriel de clôture) ;
+            // les deux réglages sont suspendus le temps de cette seule expédition (restitués en `finally`).
+            $workflowSaved = null;
+            $notificationsSaved = null;
+            if ($this->isOrderClosed((int) $obj->fk_commande)) {
+                $workflowSaved = CoreSideEffectSuspension::suspendWorkflow();
+                $notificationsSaved = CoreSideEffectSuspension::suspendNotifications();
             }
+            try {
+                // If draft (status 0), validate first
+                if ($expedition->statut == 0) {
+                    // 2.6.11 : AVANT toute validation (donc tout mouvement de stock), les lignes du brouillon doivent être cohérentes avec la commande
+                    // (même garde que la relecture après create()). Un brouillon jugé incohérent est SAUTÉ : pas de valid(), aucune écriture sur
+                    // l'expédition (ni suivi, ni note, ni ligne), une seule entrée au journal d'actions. Un faux positif ne coûte qu'une validation
+                    // manuelle ; le contrôle des composants orphelins de kit ne vise que les brouillons créés par le module.
+                    $inconsistency = $this->describeDraftInconsistency((int) $obj->expedition_id, (int) $obj->fk_commande, $entity);
+                    if ($inconsistency !== '') {
+                        $this->log("closeUnclosedExpeditions - Draft expedition " . $obj->ref . " (#" . $obj->expedition_id . ") of order #" . $obj->fk_commande
+                            . " NOT validated automatically: its lines look inconsistent with the order (" . $inconsistency . "). Nothing was modified: check it, then validate or delete it manually", LOG_WARNING);
+                        ActionLogger::logOnce(
+                            $this->db,
+                            $entity,
+                            ActionLogger::TYPE_EXPEDITION_REFUSED,
+                            'shipping',
+                            (int) $obj->expedition_id,
+                            ActionLogger::RESULT_ERROR,
+                            'Brouillon d\'expédition ' . $obj->ref . ' non validé automatiquement (commande #' . ((int) $obj->fk_commande) . ') : lignes incohérentes avec la commande (' . $inconsistency . '). Rien n\'a été modifié : à vérifier, puis valider ou supprimer à la main.',
+                            ((int) ($obj->fk_store ?? 0)) > 0 ? (int) $obj->fk_store : null
+                        );
+                        continue;
+                    }
+                    // Fix review 50-5 : marqueur déjà connu ET déjà throttlé (< 24h depuis le
+                    // dernier LOG_ERR émis par recordAndThrottleValidationFailure()) → dégrader
+                    // les 2 WARNING récurrents de ce bloc en DEBUG. Le run ne révèle rien de
+                    // nouveau ; la trace complète reste disponible en mode debug, seul le bruit
+                    // WARNING (répété jusqu'à 48×/jour pour une expédition durablement bloquée)
+                    // disparaît des logs d'exploitation.
+                    $knownThrottledFailure = $this->isValidationFailureThrottled($expedition->note_private);
+                    $recurringWarningLevel = $knownThrottledFailure ? LOG_DEBUG : LOG_WARNING;
 
-            // 2.6.3 : Expedition::setClosed() clôt aussi la commande en interne sur les cœurs 18/23 (droit de clôture, `global $user`) :
-            // exécuteur `shipment_close` (décision et pose sur $GLOBALS['user'], jamais d'abstention : l'expédition est close dans tous les cas).
-            $closeRun = doli2shopRunCoreOperation($user, 'shipment_close', function () use ($expedition) {
-                return $expedition->setClosed();
-            }, 'ShopifyFulfillmentCatchupCron::closeUnclosedExpeditions', array($this, 'logCoreOperation'));
-            $closeResult = $closeRun['performed'] ? $closeRun['result'] : 0;
-            if ($closeResult < 0) {
-                $this->log("closeUnclosedExpeditions - Failed to close expedition "
-                    . $obj->ref . " (#" . $obj->expedition_id . "): "
-                    . ($expedition->error ?: 'Unknown'), LOG_WARNING);
-            } else {
-                $closedCount++;
-                $this->log("closeUnclosedExpeditions - Closed expedition "
-                    . $obj->ref . " (#" . $obj->expedition_id . ") for order #"
-                    . $obj->fk_commande . " (Shopify #" . $obj->shopifyOrderId . ")", LOG_INFO);
+                    // 2.6.3 : décision du droit par l'exécuteur unique (`shipment_validate`) ; la fermeture ENVELOPPE le bloc existant tel quel
+                    // (1er appel, FIX B de re-fetch, retry notrigger=1) : une seule pose, une seule restauration. Les `continue` et
+                    // recordAndThrottleValidationFailure() qui sortaient du bloc sont déplacés APRÈS l'exécuteur, pilotés par la valeur rendue.
+                    $validResult = 0;
+                    $validPath = 'direct';
+                    $expeditionCheck = null;
+                    $validRun = doli2shopRunCoreOperation($user, 'shipment_validate', function () use (&$expedition, &$expeditionCheck, &$validResult, &$validPath, $user, $obj, $recurringWarningLevel) {
+                        $levelBefore = CoreTransactionGuard::level($this->db);
+                        $validResult = $expedition->valid($user);
+                        if ($validResult < 0) {
+                            // 2.6.13 : cœurs 18/23 : un refus de stock laisse la transaction OUVERTE (statut 1 visible dans ce processus, puis tout annulé) ;
+                            // refermée AVANT la relecture, sinon la « course » ci-dessous clôturerait une expédition jamais validée
+                            CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, $validResult);
+                            // FIX B: après un valid() en échec, re-fetch depuis la base pour connaître
+                            // l'état réel. valid() peut avoir partiellement abouti (statut en base >= 1)
+                            // sans retourner >= 0 (ex. conflit trigger tiers). Ne pas re-valider dans ce cas.
+                            $this->log("closeUnclosedExpeditions - valid() failed for expedition "
+                                . $obj->ref . " (#" . $obj->expedition_id . "): "
+                                . ($expedition->error ?: 'Unknown') . " — re-fetching from DB to check actual status", $recurringWarningLevel);
+                            $expeditionCheck = new Expedition($this->db);
+                            $expeditionCheck->fetch((int) $obj->expedition_id);
+                            if ($expeditionCheck->statut >= 1) {
+                                // La validation a en réalité abouti (statut en base >= 1) — continuer vers setClosed()
+                                $this->log("closeUnclosedExpeditions - Expedition "
+                                    . $obj->ref . " (#" . $obj->expedition_id . ") is actually statut="
+                                    . $expeditionCheck->statut . " in DB — valid() race condition, continuing to setClosed()", LOG_WARNING);
+                                $expedition = $expeditionCheck;
+                                $validResult = 1;  // Considérer comme validée
+                                $validPath = 'race';
+                            } else {
+                                // Statut 0 en base : retry avec notrigger=1 sur l'objet re-fetché
+                                $this->log("closeUnclosedExpeditions - Expedition "
+                                    . $obj->ref . " (#" . $obj->expedition_id . ") still statut=0 in DB — retrying valid(notrigger=1)", $recurringWarningLevel);
+                                $retryLevel = CoreTransactionGuard::level($this->db);
+                                $validResult = $expeditionCheck->valid($user, 1);  // notrigger=1
+                                CoreTransactionGuard::settleAfterCall($this->db, $retryLevel, $validResult);
+                                $validPath = 'retry';
+                            }
+                        }
+                        return $validResult;
+                    }, 'ShopifyFulfillmentCatchupCron::closeUnclosedExpeditions', array($this, 'logCoreOperation'));
+
+                    if (!$validRun['performed']) {
+                        // Droit manquant et pose non éligible : aucun valid(), AUCUN marqueur d'échec dans note_private ; un WARNING agrégé par passage (ci-dessous)
+                        $notValidatedForRight++;
+                        $notValidatedReason = $validRun['abstainReason'];
+                        continue;
+                    }
+                    if ($validPath === 'retry' && $validResult < 0) {
+                        // Story 50-5 : throttling du log d'échec définitif (marqueur léger dans
+                        // note_private, sans migration) — un brouillon in-validable est retenté
+                        // 1×/run pendant DOLI2SHOP_CATCHUP_MAX_AGE_DAYS ; sans throttle, chaque
+                        // run reproduit un LOG_ERR identique jusqu'à la borne d'âge.
+                        $this->recordAndThrottleValidationFailure(
+                            (int) $obj->expedition_id,
+                            (string) ($expeditionCheck->ref ?? $obj->ref),
+                            $expeditionCheck->note_private ?? null,
+                            'valid(notrigger=1) also failed: ' . ($expeditionCheck->error ?: 'Unknown'),
+                            $entity
+                        );
+                        continue;
+                    }
+                    if ($validPath === 'retry') {
+                        $this->log("closeUnclosedExpeditions - Validated draft expedition "
+                            . $obj->ref . " (#" . $obj->expedition_id . ") (0 → 1) with notrigger=1", LOG_WARNING);
+                        $expedition = $expeditionCheck;
+                    } elseif ($validPath === 'direct') {
+                        $this->log("closeUnclosedExpeditions - Validated draft expedition "
+                            . $obj->ref . " (#" . $obj->expedition_id . ") (0 → 1)", LOG_INFO);
+                    }
+                    // Fix review 50-5 : validation réussie (directe, race condition ou retry notrigger=1) —
+                    // retirer le marqueur d'échec s'il était présent.
+                    $this->clearValidationFailureMarker($expedition);
+                }
+
+                // 2.6.3 : Expedition::setClosed() clôt aussi la commande en interne sur les cœurs 18/23 (droit de clôture, `global $user`) :
+                // exécuteur `shipment_close` (décision et pose sur $GLOBALS['user'], jamais d'abstention : l'expédition est close dans tous les cas).
+                $closeRun = doli2shopRunCoreOperation($user, 'shipment_close', function () use ($expedition) {
+                    $closeLevel = CoreTransactionGuard::level($this->db);
+                    $closeCallResult = $expedition->setClosed();
+                    CoreTransactionGuard::settleAfterCall($this->db, $closeLevel, $closeCallResult); // 2.6.13 : transaction restée ouverte par un refus de clôture
+                    return $closeCallResult;
+                }, 'ShopifyFulfillmentCatchupCron::closeUnclosedExpeditions', array($this, 'logCoreOperation'));
+                $closeResult = $closeRun['performed'] ? $closeRun['result'] : 0;
+                if ($closeResult < 0) {
+                    $this->log("closeUnclosedExpeditions - Failed to close expedition "
+                        . $obj->ref . " (#" . $obj->expedition_id . "): "
+                        . ($expedition->error ?: 'Unknown'), LOG_WARNING);
+                } else {
+                    $closedCount++;
+                    $this->log("closeUnclosedExpeditions - Closed expedition "
+                        . $obj->ref . " (#" . $obj->expedition_id . ") for order #"
+                        . $obj->fk_commande . " (Shopify #" . $obj->shopifyOrderId . ")", LOG_INFO);
+                }
+            } finally {
+                if ($notificationsSaved !== null) {
+                    CoreSideEffectSuspension::restoreNotifications($notificationsSaved);
+                }
+                if ($workflowSaved !== null) {
+                    CoreSideEffectSuspension::restoreWorkflow($workflowSaved);
+                }
             }
         }
         $this->db->free($resql);
@@ -856,6 +1163,22 @@ class ShopifyFulfillmentCatchupCron
         }
 
         return $closedCount;
+    }
+
+    /**
+     * 2.6.13 : la commande est-elle déjà close (statut 3) ?
+     *
+     * @param  int $orderId Commande
+     * @return bool
+     */
+    protected function isOrderClosed($orderId)
+    {
+        $resql = $this->db->query("SELECT fk_statut FROM " . MAIN_DB_PREFIX . "commande WHERE rowid = " . ((int) $orderId));
+        $obj = $resql ? $this->db->fetch_object($resql) : null;
+        if ($resql) {
+            $this->db->free($resql);
+        }
+        return $obj && (int) $obj->fk_statut === Commande::STATUS_CLOSED;
     }
 
     /**

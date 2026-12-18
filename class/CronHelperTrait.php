@@ -10,7 +10,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.1.2
+ * @version     2.6.14
  * @since       2.1.2
  * @link        https://doli2shop.ptitetete.org
  */
@@ -96,15 +96,13 @@ trait CronHelperTrait
      * event individuel reste protégé par l'atomic claim de WebhookManager ; ce verrou
      * complète au niveau du run complet (évite gaspillage + faux duplicates concurrents).
      *
-     * ⚠️ NON RÉENTRANT (LOW, review 3 couches 27/09/2026) : `GET_LOCK` MySQL/MariaDB n'a **pas**
-     * de compteur de références. Un second `acquireCronLock()` sur le **même nom**, obtenu sur la
-     * même connexion pendant que le premier est encore détenu, réussit silencieusement (MySQL
-     * autorise une connexion à ré-acquérir son propre verrou) — mais un `releaseCronLock()`
-     * imbriqué libère alors le niveau **englobant**, pas seulement le niveau interne : le verrou
-     * extérieur se retrouve libéré alors que son appelant croit toujours le détenir. Ne **jamais**
-     * imbriquer deux `acquireCronLock()`/`releaseCronLock()` portant le **même nom** de verrou sur
-     * un même parcours d'exécution (ex. une méthode qui en appelle une autre protégée par le même
-     * verrou) — scoper des noms distincts si un tel appel imbriqué est un jour nécessaire.
+     * RÉENTRANT AVEC COMPTEUR DE RÉFÉRENCES (corrigé en 2.6.12, mesuré le 14/12/2026 sur MySQL 26.10.0 et MariaDB 12.0.2 ;
+     * test/integration/KitExpeditionRepairLedgerIntegrationTest.php le re-mesure sur les bases de test) : deux `GET_LOCK` du même nom sur la même
+     * connexion, puis UN `RELEASE_LOCK`, laissent le verrou DÉTENU (`IS_FREE_LOCK` = 0) ; il faut autant de `RELEASE_LOCK` que de `GET_LOCK`.
+     * L'ancien commentaire (« pas de compteur de références : un release imbriqué libère le niveau englobant ») était donc FAUX sur ces versions.
+     * Conséquence utile : la réparation des expéditions de kits peut garder le verrou de commande pendant que `createExpeditionFromFulfillment()`
+     * le prend et le relâche à son tour. Reste vrai : ne pas imbriquer un release SANS son acquire (le compteur descendrait sous celui de l'appelant),
+     * et ne pas supposer ce comportement sur une version non mesurée.
      *
      * @param  string $lockName Nom logique du job (préfixé/borné en interne)
      * @param  int    $timeout  Secondes d'attente (0 = non bloquant, retour immédiat)

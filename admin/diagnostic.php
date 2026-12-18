@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.0.26
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -390,6 +390,7 @@ class ShopifyDiagnostic
         $this->checkModule();
         $this->checkSupport();
         $this->checkCronJobs();
+        $this->checkKitExpeditionRepair();
         $this->checkShopifyApi();
         $this->checkDolibarrApi();
         $this->checkRecentSyncs();
@@ -1233,6 +1234,26 @@ class ShopifyDiagnostic
     /**
      * Vérifications des tâches CRON
      */
+    /**
+     * 2.6.12 : réparation automatique des expéditions de kits faussées avant la 2.6.11 (en attente / terminée / N à examiner / N en échec /
+     * arrêtée / travail planifié inactif / boutique non traitée). LECTURE SEULE : requêtes SELECT littérales, aucune méthode d'accès base de la
+     * réparation n'est appelée (seules les fonctions pures de KitExpeditionRepair le sont).
+     *
+     * @return void
+     */
+    private function checkKitExpeditionRepair()
+    {
+        try {
+            require_once dirname(__FILE__) . '/../class/kitexpeditionrepair.class.php';
+            // Collecte en LECTURE SEULE partagée avec le diagnostic et testée sur une vraie base (KitExpeditionRepair::collectHealthChecks)
+            foreach (KitExpeditionRepair::collectHealthChecks($this->db, (int) $this->conf->entity, $this->langs) as $check) {
+                $this->addCheck('cron', $check['label'], $check['text'], $check['status']);
+            }
+        } catch (\Throwable $e) {
+            $this->addCheck('cron', $this->langs->transnoentities('DiagKitRepairLabel'), $e->getMessage(), 'warning');
+        }
+    }
+
     private function checkCronJobs()
     {
         $this->results['cron'] = [

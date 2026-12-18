@@ -14,7 +14,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.3.10
+ * @version     2.6.14
  * @since       2.3.8
  * @link        https://doli2shop.ptitetete.org
  */
@@ -333,6 +333,23 @@ class StoreSettings
         self::$bulkLoaded[$entity][$storeId] = true;
 
         return $settings;
+    }
+
+    /**
+     * Charge en lot les réglages d'une boutique et dit si la LECTURE a ÉCHOUÉ (2.6.14, correctif de review Edge M1 de la story
+     * commandes-tag-shopify-exclusion-import). getAllForStore() rend [] aussi bien pour « aucune ligne » que pour une erreur
+     * SQL ; un appelant qui décide d'un import (tags d'exclusion) doit distinguer les deux. Une lecture en échec n'est pas
+     * marquée chargée : l'appel suivant relit (échec transitoire). Sens « échec = true » : un double de test qui ne connaît pas
+     * cette méthode (mock, faux en mémoire) rend false, c'est-à-dire « lu ».
+     *
+     * @param  int  $storeId Identifiant boutique
+     * @return bool          true = erreur SQL (réglages inconnus), false = réglages chargés (même sans aucune ligne)
+     * @since  2.6.14
+     */
+    public function loadFailed(int $storeId): bool
+    {
+        $this->getAllForStore($storeId); // no-op si déjà chargé
+        return empty(self::$bulkLoaded[$this->entity][$storeId]);
     }
 
     // =========================================================================

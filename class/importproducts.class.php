@@ -12,7 +12,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.11
  * @since       1.0.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -29,6 +29,7 @@ dol_include_once('/categories/class/categorie.class.php');
 dol_include_once('/core/class/commonobject.class.php');
 dol_include_once('/product/class/product.class.php');
 require_once dirname(__FILE__) . '/shopifyapi.class.php';
+require_once dirname(__FILE__) . '/networkbudget.class.php';
 require_once dirname(__FILE__) . '/sqlutils.class.php';
 require_once dirname(__FILE__) . '/collectionsutils.class.php';
 require_once dirname(__FILE__) . '/syncflowpolicy.class.php';
@@ -44,6 +45,7 @@ require_once dirname(__FILE__) . '/shopifyproductimporter.class.php';
 
 // Include compatibility functions for older Dolibarr versions
 require_once dirname(__FILE__) . '/../lib/compatibility.lib.php';
+require_once dirname(__FILE__) . '/../lib/doli2shop.lib.php'; // 2.6.11 : doli2shopBuildInventoryDeleteSql() (réconciliation des variantes)
 
 // Requis pour dolibarr_set_const() — persistance du compteur de rotation des passes du cron (hotfix 2.6.2, S4)
 if (defined('DOL_DOCUMENT_ROOT')) {
@@ -95,6 +97,9 @@ class ImportProducts extends CommonObject
      *      l'écran de synchronisation manuelle (ajax/sync_products_batch.php) pour le rapport.
      */
     public $productRefusals = [];
+
+    /** @var bool 2.6.11 : posé par getProductOptions() (remis à false en tête de chaque appel) : restriction active, options vides alors que le parent a des combinaisons (celles des déclinaisons retenues sont absentes ou sans valeur). Signal de diagnostic : le refus de prepareProductData() ne dépend pas de lui */
+    protected $optionsLostToRestriction = false;
 
     /** @var array<int,bool> Enfants déliés déjà journalisés dans ce cycle (hotfix 2.6.2) : un WARNING nominatif par produit */
     private static $unlinkedChildWarned = [];
@@ -172,10 +177,144 @@ class ImportProducts extends CommonObject
      * mais où la vérification en direct du nombre de médias Shopify a prouvé que la destination
      * avait divergé (produit/médias supprimés côté Shopify, recréation, restauration de
      * sauvegarde…). C'est EXACTEMENT le symptôme signalé par un client
-     * (13/09/2026) : hash resté identique, 0 image côté Shopify, aucune resynchronisation.
+     * (septembre 2026) : hash resté identique, 0 image côté Shopify, aucune resynchronisation.
      * @since 2.5.5
      */
     public $imagesResyncForcedCount = 0;
+
+    /**
+     * 2.7.0 : nombre de produits dont les images ont été renvoyées parce que la correspondance ORDONNÉE (empreinte -> média)
+     * était absente (premier passage après la mise à jour) ou périmée, alors que le hash Dolibarr était identique et que Shopify
+     * détenait le bon nombre de médias. Distinct de `imagesResyncForcedCount` (divergence de la destination Shopify) : le premier
+     * passage de toute une boutique n'est pas une divergence et ne doit pas s'y confondre.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesResentForOrderCount = 0;
+
+    /**
+     * 2.7.0 (re-review) : nombre de produits dont le renvoi dû à l'ORDRE a été PLAFONNÉ ce cycle (IMAGE_ORDER_RESEND_MAX_ATTEMPTS renvois
+     * sans succès, par exemple une image dont l'envoi échoue toujours) : plus aucun renvoi pour l'ordre tant que le contenu ne change pas
+     * ou que l'action « Forcer le renvoi complet des images » n'a pas remis le compteur à zéro. Visible au résumé de cycle (LOG_WARNING).
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesOrderResendCappedCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesOrderResendCappedCount (bornée à 20). @since 2.7.0 */
+    public $imagesOrderResendCappedRefs = [];
+
+    /**
+     * 2.7.0 (re-review) : nombre de produits REPORTÉS parce qu'un lot de médias déjà créé par le module est encore en cours de
+     * traitement chez Shopify (ni READY ni FAILED, ou statut illisible), ou parce que la lecture de l'instantané des médias est
+     * incomplète (page en erreur). Distinct de `imagesDeferredForBudgetCount` (budget de polling épuisé) : le résumé ne doit pas
+     * dire « budget » pour un lot en vol.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesDeferredInFlightCount = 0;
+
+    /**
+     * Contexte de syncProductAllImages() du produit en cours (report 2.6.9, A9) : permet à deferInFlightAndCommit() de réconcilier, en association
+     * SEULE, les médias déjà READY connus par `order` pendant qu'un lot est en vol. Remis à null au début et à la sortie de chaque produit.
+     *
+     * @var array|null
+     */
+    private $imagesReconcileContext = null;
+
+    /** @var string[] Références des produits comptés par $imagesDeferredInFlightCount (bornée à 20). @since 2.7.0 */
+    public $imagesDeferredInFlightRefs = [];
+
+    /**
+     * 2.7.0 (re-review) : nombre de produits dont des médias restés non READY (ni FAILED) depuis plus de IMAGE_INFLIGHT_MAX_SECONDS
+     * ont été REMPLACÉS ce cycle par une nouvelle création (statut LU ; les anciens ne sont supprimés qu'après son succès intégral).
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesInFlightExpiredCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesInFlightExpiredCount (bornée à 20). @since 2.7.0 */
+    public $imagesInFlightExpiredRefs = [];
+
+    /**
+     * 2.7.0 (re-review 3) : nombre de produits dont la CRÉATION de médias a été PLAFONNÉE ce cycle (IMAGE_CREATION_MAX_ATTEMPTS créations
+     * sans succès intégral pour le même contenu, tous chemins confondus : produit neuf, renvoi forcé, contenu modifié, ordre).
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesCreationCappedCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesCreationCappedCount (bornée à 20). @since 2.7.0 */
+    public $imagesCreationCappedRefs = [];
+
+    /**
+     * 2.7.0 (re-review 5, M1) : nombre de produits dont la création de médias est ABANDONNÉE ce cycle (IMAGE_CREATION_TOTAL_MAX_ATTEMPTS
+     * créations cumulées sans succès intégral pour le même contenu, décroissance de 24 h comprise) : plus aucune création automatique.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesCreationAbandonedCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesCreationAbandonedCount (bornée à 20). @since 2.7.0 */
+    public $imagesCreationAbandonedRefs = [];
+
+    /**
+     * 2.7.0 (re-review 3) : nombre de produits dont le produit Shopify est absent ou illisible (`data.product` nul) à la lecture de
+     * l'instantané des médias : rien à protéger, rien à créer (la création échouerait), pas de report sans fin.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesProductMissingCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesProductMissingCount (bornée à 20). @since 2.7.0 */
+    public $imagesProductMissingRefs = [];
+
+    /**
+     * 2.7.0 (re-review 3) : nombre de produits dont la lecture des médias Shopify reste PARTIELLE depuis plus de IMAGE_INFLIGHT_MAX_SECONDS
+     * (page en erreur permanente). Le report n'est plus prioritaire (il ne tient plus la tête de file) et passe en alerte ; rien n'est
+     * créé ni supprimé sur une liste incomplète.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesPartialReadStuckCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesPartialReadStuckCount (bornée à 20). @since 2.7.0 */
+    public $imagesPartialReadStuckRefs = [];
+
+    /** Renvois d'images dus à l'ordre autorisés sans succès avant plafonnement (2.7.0, re-review). */
+    const IMAGE_ORDER_RESEND_MAX_ATTEMPTS = 3;
+
+    /** Créations de médias sans succès intégral, pour un même contenu, avant plafonnement (2.7.0, re-review 3) : tous chemins de création. */
+    const IMAGE_CREATION_MAX_ATTEMPTS = 3;
+
+    /** Durée (s) au-delà de laquelle un média ni READY ni FAILED est traité comme FAILED (2.7.0, re-review). */
+    const IMAGE_INFLIGHT_MAX_SECONDS = 86400;
+
+    /**
+     * Décroissance du plafond de création (2.7.0, re-review 4) : strictement au-delà de ce délai (s) après la DERNIÈRE tentative de création
+     * (`creation_attempt_at`), un produit plafonné reçoit de nouveau IMAGE_CREATION_MAX_ATTEMPTS tentatives. Sans elle, le plafond figeait le
+     * produit sans limite de temps. La décroissance borne le DÉBIT (IMAGE_CREATION_MAX_ATTEMPTS lots incomplets par fenêtre de 24 h), pas le
+     * CUMUL : elle est donc elle-même bornée par IMAGE_CREATION_TOTAL_MAX_ATTEMPTS (re-review 5).
+     */
+    const IMAGE_CREATION_DECAY_SECONDS = 86400;
+
+    /**
+     * Borne ABSOLUE du cumul de créations de médias sans succès intégral pour un même contenu (re-review 5, M1) : 3 fenêtres de
+     * IMAGE_CREATION_MAX_ATTEMPTS. Compteur `creation_attempts_total` du JSON, que la décroissance de 24 h ne remet PAS à zéro. Au-delà, la
+     * création automatique s'arrête DÉFINITIVEMENT (LOG_ERR, compteur de résumé) : seuls « Forcer le renvoi complet des images » ou un
+     * changement de contenu la relancent. Sans elle, une image qui ne part jamais ajoutait IMAGE_CREATION_MAX_ATTEMPTS lots incomplets par
+     * jour pendant des semaines, jusqu'au plafond de 250 médias par produit de Shopify. Propriété garantie : le nombre de médias du module
+     * créés pour un contenu est borné par IMAGE_CREATION_TOTAL_MAX_ATTEMPTS lots, quel que soit le nombre de jours.
+     */
+    const IMAGE_CREATION_TOTAL_MAX_ATTEMPTS = 9;
 
     /**
      * Nombre de produits dont la synchronisation d'images a été ABANDONNÉE parce que le module
@@ -240,6 +379,27 @@ class ImportProducts extends CommonObject
     public $imagesDeleteFailedCount = 0;
 
     /**
+     * 2.6.11 (balayage des médias obsolètes) : médias du module supprimés chez Shopify ce cycle parce que l'image n'existe plus dans Dolibarr
+     * (ou doublon d'un média voulu). Même convention que les autres compteurs d'images (remis à zéro par cycle, résumé, journal du cron).
+     *
+     * @var int
+     * @since 2.6.11
+     */
+    public $imagesObsoleteSweepDeletedCount = 0;
+
+    /** @var int Produits dont le balayage a été REFUSÉ ce cycle (absence non confirmée). @since 2.6.11 */
+    public $imagesObsoleteSweepRefusedCount = 0;
+
+    /** @var string[] Références comptées par $imagesObsoleteSweepRefusedCount (bornée à 20). @since 2.6.11 */
+    public $imagesObsoleteSweepRefusedRefs = [];
+
+    /** @var int Produits dont des suppressions attendent le cycle suivant (plafond par produit ou par boutique). @since 2.6.11 */
+    public $imagesObsoleteSweepCappedCount = 0;
+
+    /** @var string[] Références comptées par $imagesObsoleteSweepCappedCount (bornée à 20). @since 2.6.11 */
+    public $imagesObsoleteSweepCappedRefs = [];
+
+    /**
      * Références des produits comptés par $imagesDeleteFailedCount (même convention que
      * $imagesCreationFailedRefs — bornée à 20 entrées).
      *
@@ -271,6 +431,78 @@ class ImportProducts extends CommonObject
     public $imagesDeferredForBudgetRefs = [];
 
     /**
+     * Portage 2.6.11 (review R3, Blind L3 / Edge L4 ; ADAPTE) : produits REPORTÉS parce que la lecture des médias Shopify est TRONQUÉE (débit épuisé en cours de
+     * pagination). Compteur distinct de $imagesDeferredForBudgetCount : le résumé ne doit pas parler de « budget de polling » pour une lecture tronquée.
+     *
+     * @var int
+     * @since 2.6.11
+     */
+    public $imagesDeferredPartialReadCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesDeferredPartialReadCount (bornée à 20). @since 2.6.11 */
+    public $imagesDeferredPartialReadRefs = [];
+
+    /**
+     * Portage 2.6.11 (review R2, Blind L3 / L1) : produits dont la lecture tronquée est restée VIDE à la borne (rien n'est créé, jamais de doublons) : sous-ensemble DISTINCT de
+     * $imagesDeferredPartialReadCount (compteurs disjoints : leur somme ne compte aucun produit deux fois). Exposé en plus par $imagesPartialReadStuckCount.
+     *
+     * @var int
+     * @since 2.6.11
+     */
+    public $imagesPartialReadBlockedCount = 0;
+
+    /** @var int Portage 2.6.11 (review R2, Edge R2-E3) : produits dont l'écriture de l'état est en échec au-delà de IMAGE_STATE_WRITE_MAX_FAILURES (plus aucune mutation) */
+    public $imagesStateWriteStuckCount = 0;
+
+    /** @var int Parmi $imagesStateWriteStuckCount, produits dont « Forcer » ne règle PAS la cause (clé `variant_media_restore` au-delà de la borne : à rétablir à la main). R5, Blind M6 / Accept LOW-4. @since 2.6.11 */
+    public $imagesStateWriteStuckManualCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesStateWriteStuckCount (bornée à 20). @since 2.6.11 */
+    public $imagesStateWriteStuckRefs = [];
+
+    /** @var int Review R4 (Blind L2, Accept LOW-2) : produits AU PLAFOND d'échecs TRANSITOIRES d'écriture d'état : plus de mutation, écriture d'état retentée à chaque cycle, reprise seule dès qu'elle réussit (≠ bloqué : aucune action requise). @since 2.6.11 */
+    public $imagesStateWriteRetriedCount = 0;
+
+    /** @var string[] Références des produits comptés par $imagesStateWriteRetriedCount (bornée à 20). @since 2.6.11 */
+    public $imagesStateWriteRetriedRefs = [];
+
+    /** @var array<string,int>|false|null Carte {boutique:ligne => échecs consécutifs d'écriture d'état} lue dans llx_const (null = pas encore lue ce cycle, false = lecture impossible : traitée comme vide pour décider, jamais réécrite). @since 2.6.11 */
+    private $imageStateFailureCounters = null;
+
+    /**
+     * @var array<string,array{reset:bool,uncommitted:bool,inc:int}> Changements RELATIFS de la carte, appliqués sur la carte relue juste avant l'écriture (flushImageStateFailureCounters()) : `inc` = échecs
+     *      à ajouter (persistés même si le cycle est annulé), `reset` = remise à zéro (`uncommitted` : posée dans la transaction du cycle, abandonnée par un ROLLBACK). Remis en file si l'écriture échoue. @since 2.6.11
+     */
+    private $imageStateFailurePending = [];
+
+    /** @var bool Fonction d'arrêt de rejeu du flush de la carte des échecs déjà enregistrée pour cet objet (R5, Edge R5-E1). @since 2.6.11 */
+    private $imageStateShutdownFlushArmed = false;
+
+    /** @var bool Le flush en cours est celui de la fonction d'arrêt (R5) : pas de promesse de nouvel essai dans le journal. @since 2.6.11 */
+    private $imageStateInShutdownFlush = false;
+
+    /** @var int Portage 2.6.11 (review R1, Edge E7) : produits dont les images ont été REPORTÉES (et non renvoyées) lors du dernier importProductsManual() (lu par l'action « Forcer le renvoi complet ») */
+    public $lastManualImagesDeferred = 0;
+
+    /** @var int Produits BLOQUÉS (action requise : lecture tronquée vide au-delà de la borne, état non écrit) lors du dernier passage manuel, distincts de ceux reportés. @since 2.6.11 */
+    public $lastManualImagesBlocked = 0;
+
+    /** @var int Parmi $lastManualImagesBlocked, produits dont « Forcer » ne règle pas la cause (correction manuelle requise). R5. @since 2.6.11 */
+    public $lastManualImagesBlockedManual = 0;
+
+    /** @var int Produits au plafond d'échecs TRANSITOIRES d'écriture d'état lors du dernier passage manuel (aucune image partie, écriture retentée à chaque cycle, aucune action requise), distincts des reportés et des bloqués. @since 2.6.11 */
+    public $lastManualImagesStateRetried = 0;
+
+    /**
+     * Portage 2.6.11 (review R3, Edge L5) : issue de la dernière remise à zéro faite par forceFullImageResync() (true = faite, false = échec, null = aucune ligne
+     * d'état lue par la synchronisation : rien à remettre à zéro, le renvoi part sans marqueur). Lue par l'écran pour ne pas annoncer un « renvoi forcé » qui n'en est pas un.
+     *
+     * @var bool|null
+     * @since 2.6.11
+     */
+    public $lastForceResetOutcome = true;
+
+    /**
      * Story images-variantes (HOTFIX 2.6.9, story a) : nombre de produits dont la réconciliation « variante - média » a laissé
      * au moins une variante en ÉCHEC sur le cycle (userErrors, média introuvable, première image illisible, détachement refusé).
      * Un REPORT (média non READY, lecture Shopify en erreur, plafond, limite de débit) n'est PAS un échec.
@@ -287,6 +519,41 @@ class ImportProducts extends CommonObject
      * @since 2.6.9
      */
     public $imagesVariantLinkFailedRefs = [];
+
+    /**
+     * Produits dont la réconciliation a vu une variante VOULUE absente de la lecture Shopify : id de variante du mapping OBSOLÈTE (variante recréée ou supprimée
+     * chez Shopify), distinct d'un échec de liaison (story variante-image-p8, AC9). Remis à zéro par cycle.
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $imagesVariantObsoleteIdCount = 0;
+
+    /**
+     * Produits dont la synchronisation du contenu a été REPORTÉE parce que la lecture préalable de leurs variantes a été limitée en débit par Shopify (THROTTLED, story
+     * variante-image-p8, B4), y compris ceux écartés SANS appel pendant le délai d'arrêt qui suit une première limitation. Un report n'est ni un échec ni une perte :
+     * le produit reste candidat au passage suivant. Remis à zéro par cycle ; résumé « RÉSUMÉ CYCLE LECTURE DES VARIANTES REPORTÉE ».
+     *
+     * @var int
+     * @since 2.7.0
+     */
+    public $variantSnapshotDeferredCount = 0;
+
+    /**
+     * Références des produits comptés par $variantSnapshotDeferredCount (bornée à 20 entrées).
+     *
+     * @var string[]
+     * @since 2.7.0
+     */
+    public $variantSnapshotDeferredRefs = [];
+
+    /**
+     * Références des produits comptés par $imagesVariantObsoleteIdCount (bornée à 20 entrées), avec les ids obsolètes.
+     *
+     * @var string[]
+     * @since 2.7.0
+     */
+    public $imagesVariantObsoleteIdRefs = [];
 
     /**
      * Médias dont l'empreinte (SHA-256 de l'original) a été adoptée sur le cycle courant (lots antérieurs à 2.6.9, story
@@ -313,6 +580,16 @@ class ImportProducts extends CommonObject
      */
     public $imagesFingerprintDeferredCount = 0;
 
+    /** Re-review R1 : produits dont l'adoption reste reportée de façon chronique (reports imputables au produit > IMAGE_ADOPTION_MAX_DEFERRALS) : jamais un renvoi. */
+    public $imagesAdoptionChronicCount = 0;
+
+    public $imagesAdoptionChronicRefs = [];
+
+    /** Re-review R1 : produits dont l'adoption est reportée par le BUDGET du cycle depuis plus de IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN cycles consécutifs. */
+    public $imagesAdoptionBudgetStuckCount = 0;
+
+    public $imagesAdoptionBudgetStuckRefs = [];
+
     /**
      * Produits renvoyés UNE fois par le repli IMAGE_ADOPTION_STRATEGY = resend sur le cycle courant.
      *
@@ -336,6 +613,44 @@ class ImportProducts extends CommonObject
     /** Cycles CONSÉCUTIFS de report (hors budget) au-delà desquels un produit n'est plus repriorisé (report chronique : média PROCESSING durable, panne de transport permanente). */
     const IMAGE_ADOPTION_MAX_DEFERRALS = 10;
 
+    /**
+     * Portage 2.6.11 (review R2, Blind M1 / Edge M1) : reports CONSÉCUTIFS d'un produit dont la lecture des médias Shopify est TRONQUÉE. Au-delà, LOG_ERR et le produit retombe sur
+     * le comportement 2.6.10 (liste prise telle quelle : même exposition aux doublons qu'en 2.6.9, mais bornée).
+     */
+    const IMAGE_PARTIAL_READ_MAX_DEFERRALS = 3;
+
+    /**
+     * Portage 2.6.11 (review R1, Edge E3 ; review R2, Blind H1 = Edge E2 ; ADAPTE) : reports CONSÉCUTIFS, d'un produit, dont la lecture TRONQUÉE a été CAUSÉE par la limitation de débit
+     * de Shopify (signal pris sur la lecture elle-même : ShopifyApi::wasLastProductImagesReadThrottled(), jamais le niveau du seau, qui peut dater d'un appel antérieur). Ils ne
+     * consomment pas IMAGE_PARTIAL_READ_MAX_DEFERRALS (une rafale de débit épuisé ne doit pas épuiser la borne de tout le catalogue), mais ont leur PROPRE borne absolue : au-delà,
+     * l'exemption est retirée (LOG_ERR) et le produit suit la borne ordinaire. Aucun produit n'est donc reporté indéfiniment, même sous un débit durablement bas.
+     */
+    const IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS = 24;
+
+    /**
+     * Portage 2.6.11 (review R2, Edge R2-E3 ; refonte review R3, Blind H1 / Edge R3-E1, R3-E2 ; ADAPTE) : échecs TRANSITOIRES et CONSÉCUTIFS d'écriture de l'état d'un produit
+     * (correspondance ordonnée) au-delà desquels plus AUCUNE mutation Shopify ni réconciliation de variantes n'est tentée (LOG_ERR, exposé dans le résumé de cycle et le rapport du cron).
+     * Le compteur ne vit PAS dans le JSON `shopify_media_ids` (il échouerait pour la même cause que l'état) mais dans une constante de la table `llx_const` (IMAGE_STATE_FAILURE_COUNTERS_CONST) :
+     * une carte {boutique:ligne => échecs}. Il est remis à zéro par TOUTE écriture d'état réussie (réordonnancement, adoption, création) et par « Forcer le renvoi complet ». Les causes
+     * DÉTERMINISTES (JSON au-delà de la borne, ligne hors de la portée de la boutique) sont détectées AVANT toute mutation (detectDeterministicStateWriteRefusal()) : aucun compteur, rien n'est muté.
+     */
+    const IMAGE_STATE_WRITE_MAX_FAILURES = 5;
+
+    /** Constante (table `llx_const`, par entité) portant la carte {"<boutique>:<ligne porteuse>": échecs consécutifs d'écriture d'état}. @since 2.6.11 */
+    const IMAGE_STATE_FAILURE_COUNTERS_CONST = 'DOLI2SHOP_IMAGE_STATE_WRITE_FAILURES';
+
+    /** Entrées au plus de la carte des échecs d'écriture d'état (les plus anciennes sont écartées). @since 2.6.11 */
+    const IMAGE_STATE_FAILURE_COUNTERS_MAX_ENTRIES = 200;
+
+    /** Tentatives (rapprochées) d'écriture de la carte des échecs par flush (R5, Edge R5-E1) : couvre un interblocage ou une attente brève, sans retarder durablement le cycle. @since 2.6.11 */
+    const IMAGE_STATE_FLUSH_ATTEMPTS = 3;
+
+    /** Attente (microsecondes) avant chaque nouvelle tentative du flush (R5) : courte et croissante. @since 2.6.11 */
+    const IMAGE_STATE_FLUSH_BACKOFF_MICROSECONDS = array(100000, 300000);
+
+    /** Re-review R1 : reports d'adoption dus au BUDGET du cycle, consécutifs pour un produit, au-delà desquels un WARNING est journalisé (jamais un renvoi). */
+    const IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN = 20;
+
     /** Renvois `resend` TENTÉS au plus par produit (réussis ou non) ; au-delà plus aucun renvoi, un seul WARNING. @since 2.6.9 */
     const IMAGE_RESEND_MAX_ATTEMPTS = 2;
 
@@ -348,6 +663,46 @@ class ImportProducts extends CommonObject
     /** @var int Produits renvoyés par le repli `resend` sur le cycle courant (plafond IMAGE_RESEND_MAX_PRODUCTS_PER_CYCLE). */
     private $imageResendProductsThisCycle = 0;
 
+    /** Balayage des médias obsolètes (2.6.11) : médias retirés au plus par produit et par cycle ; le reste attend le cycle suivant. */
+    const IMAGE_OBSOLETE_SWEEP_MAX_PER_PRODUCT = 10;
+
+    /** Balayage des médias obsolètes (2.6.11) : médias retirés au plus par boutique et par cycle (un seul importeur par boutique). */
+    const IMAGE_OBSOLETE_SWEEP_MAX_PER_STORE = 50;
+
+    /**
+     * Balayage des médias obsolètes (2.6.11, review R1) : repos (secondes) d'un refus PERSISTANT. Un refus DURABLE (cause qui ne disparaît pas d'elle-même en un cycle : `order` incohérent, média de `order`, média voulu FAILED,
+     * mapping partiel (la signature porte les déclinaisons sans mapping), référence vide) est mémorisé dans l'état (clé `sweep_refusal` : signature de l'écart + horodatage) ; tant que
+     * l'écart est le même et que le repos n'est pas écoulé, le produit n'est ni relu chez Shopify ni journalisé.
+     */
+    const IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS = 21600;
+
+    /** Clé du JSON `shopify_media_ids` : refus persistant du balayage {s: signature, t: horodatage, c: cause}. @since 2.6.11 */
+    const OBSOLETE_SWEEP_REFUSAL_KEY = 'sweep_refusal';
+
+    /** @var int Borne (nombre de photos) de la comparaison par empreinte des photos du disque hors index, PAR DOSSIER (le parent, puis chaque déclinaison : jamais cumulée) et par évaluation ; au-delà, tous les médias du registre sont GARDÉS (fail-closed). */
+    const IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_FILES = 40;
+
+    /** @var int Borne (octets cumulés d'UN dossier) de la même comparaison ; au-delà, tous les médias du registre sont GARDÉS. */
+    const IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_BYTES = 104857600;
+
+    /** @var int Plafond GLOBAL (somme de tous les dossiers du produit : parent + déclinaisons) du nombre de photos hors index comparées par évaluation ; au-delà, tout est GARDÉ sans lecture. */
+    const IMAGE_OBSOLETE_SWEEP_DISK_HASH_TOTAL_MAX_FILES = 200;
+
+    /** @var int Plafond GLOBAL (octets cumulés de tous les dossiers du produit) de la même comparaison (200 Mio) ; au-delà, tout est GARDÉ sans lecture. */
+    const IMAGE_OBSOLETE_SWEEP_DISK_HASH_TOTAL_MAX_BYTES = 209715200;
+
+    /** @var string Cause mémorisée quand TOUS les médias candidats sont gardés par la protection des photos du disque (repos de 6 h tant que l'écart ET la liste du disque sont inchangés). */
+    const OBSOLETE_SWEEP_ALL_PROTECTED_CAUSE = 'tout-protege';
+
+    /** @var array<string,string> Cache d'instance des empreintes de photos du disque : « produit|chemin relatif|taille|mtime » => SHA-256 (jamais sans date de modification connue). */
+    private $diskPhotoHashCache = array();
+
+    /** @var int Médias obsolètes supprimés sur le cycle courant (plafond IMAGE_OBSOLETE_SWEEP_MAX_PER_STORE). */
+    private $obsoleteSweepStoreDeleted = 0;
+
+    /** @var bool Le WARNING de plafond du balayage a-t-il déjà été émis sur ce cycle (un seul par cycle) ? */
+    private $obsoleteSweepCapWarned = false;
+
     /** Plafond de produits réconciliés (« variante - média ») par cycle ; le reste est repris au cycle suivant. @since 2.6.9 */
     const VARIANT_MEDIA_MAX_PRODUCTS_PER_CYCLE = 10;
 
@@ -357,6 +712,120 @@ class ImportProducts extends CommonObject
     /** Nombre maximal de tentatives en échec pour une MÊME association voulue, avant d'arrêter de réessayer. @since 2.6.9 */
     const VARIANT_MEDIA_MAX_ATTEMPTS = 3;
 
+    /** Plafond de variantes VIDES réparées par cycle (budget DISTINCT des plafonds de réconciliation 10 / 50 : une réparation n'est jamais perdue par un plafond). @since 2.7.0 */
+    const VARIANT_MEDIA_REPAIR_MAX_VARIANTS_PER_CYCLE = 50;
+
+    /** Plafond de produits en réparation par cycle (lectures) ; le reste passe en tête au cycle suivant (images_priority_requeue). @since 2.7.0 */
+    const VARIANT_MEDIA_REPAIR_MAX_PRODUCTS_PER_CYCLE = 10;
+
+    /**
+     * Passes CONSÉCUTIVES au-delà desquelles un produit dont la réconciliation « variante - média » n'aboutit pas (ancien média PROCESSING/UPLOADED/absent,
+     * variante vide qui ne se lie pas, débit épuisé, lecture illisible) perd sa PRIORITÉ de repassage (`images_priority_requeue`) : il reste retenté à la
+     * resélection naturelle (24 h), avec un LOG_WARNING, pour ne pas affamer les autres produits. Choix de la review R1 (remplace l'espacement « 1 cycle sur
+     * 4 », compté en resélections du produit donc jusqu'à plusieurs jours). Ne compte PAS une file d'attente de budget (plafonds 10 produits / 50 variantes). @since 2.7.0
+     */
+    const VARIANT_MEDIA_PRIORITY_MAX_PASSES = 8;
+
+    /**
+     * Délai minimal (secondes) entre deux passes de RÉPARATION SEULE d'un produit dont la dernière passe n'a rien pu émettre parce qu'un id de variante du mapping est OBSOLÈTE (R4, Blind M3 : sans lui,
+     * 2 lectures et ~304 points de débit à chaque passage, indéfiniment, tant que l'id n'est pas réécrit : story mapping-id-variante-obsolete-jamais-corrigee, 2.7.1). Reprise espacée, jamais abandon :
+     * une fois l'id corrigé par ailleurs, la réparation repart au plus tard après ce délai. @since 2.7.0
+     */
+    const VARIANT_MEDIA_OBSOLETE_REPAIR_RETRY_SECONDS = 86400;
+
+    /** Points de débit GraphQL en dessous desquels une variante n'est PAS détachée (2 à 3 mutations enchaînées) : reportée. @since 2.7.0 */
+    const VARIANT_MEDIA_DETACH_MIN_THROTTLE_POINTS = 100;
+
+    /** Pauses cumulées maximales (secondes) de l'échelle de restauration d'une variante détachée, par cycle ; au-delà, reprise immédiate. @since 2.7.0 */
+    const VARIANT_MEDIA_RETRY_PAUSE_BUDGET_SECONDS = 12;
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge M1 ; ADAPTE) : produits dont l'API n'a pas pu lire l'état des variantes (liste des médias illisible, médias des variantes
+     * illisibles, exception avant toute association) tolérés par cycle ; au-delà, les produits suivants du cycle ne relisent pas (API muette : ils sont reportés sans
+     * lecture, sans consommer de passe). Sans cette borne, N produits illisibles coûtaient 2 à 3 lectures (304 points la page) chacun, à chaque cycle, indéfiniment.
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_UNREADABLE_MAX_PRODUCTS_PER_CYCLE = 3;
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge M3 ; ADAPTE) : relectures ciblées de l'état d'UNE variante (readCurrentVariantMedia(), 54 points la requête) par cycle ;
+     * au-delà, la relecture est refusée (rendue illisible, l'échelle continue comme pour une lecture en échec).
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_REREAD_MAX_PER_CYCLE = 20;
+
+    /** Portage 2.6.11 (review R2 du lot 4, Blind M4 ; ADAPTE) : valeur de readCurrentVariantMedia() pour une variante ABSENTE chez Shopify (plus aucune obligation de lui trouver un média). @since 2.6.11 */
+    const VARIANT_MEDIA_READ_ABSENT = '@absent';
+
+    /**
+     * Portage 2.6.11 (review R2 du lot 4, Edge M4 / Blind M2 ; ADAPTE) : échecs de TRANSPORT (exception « GraphQL API error » de executeGraphQL() : réseau coupé, délai de la passerelle ; chaque appel a déjà dormi
+     * 1 + 2 + 4 s) tolérés par cycle ; au-delà, le « disjoncteur » est ouvert : plus aucune lecture ni mutation de variante jusqu'au cycle suivant (sans lui, chaque produit brûlait ~30 s de sommeil brut
+     * jusqu'à dépasser l'échéance du cron). Un THROTTLED levé en exception bloque le cycle comme un THROTTLED lu dans une réponse.
+     * Review R3 (Edge M3) : dans un cron, UN seul échec ouvre déjà le disjoncteur s'il reste moins de VARIANT_MEDIA_TRANSPORT_WORST_CALL_SECONDS avant l'échéance de la boutique.
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_TRANSPORT_MAX_FAILURES_PER_CYCLE = 2;
+
+    /**
+     * Portage 2.6.11 (review R3 puis R4 du lot 4, Edge M3 ; ADAPTE) : durée (secondes) d'UN appel GraphQL en échec de transport sans réponse : (tentatives + 1) x délai du client Guzzle de ShopifyApi + sommeils
+     * 1 + 2 + 4 s = 4 x 30 + 7 = 127 s. Marge de 3 s par excès (130 pour 127), RELIÉE aux valeurs réelles de shopifyapi.class.php par un test qui lit leur source (testR4_LaMargeDuDisjoncteurSuitLesDelaisReelsDeExecuteGraphQL) :
+     * changer le délai ou le nombre de reprises fait échouer ce test. Sous ce temps restant avant l'échéance de la boutique, un premier échec de transport ouvre le disjoncteur : un second appel ne tiendrait plus
+     * dans la tranche du cron. Un appel DÉJÀ PARTI n'est jamais interrompu par l'échéance : le premier appel d'un produit lancé dans les dernières secondes de la tranche peut la dépasser de ~127 s (limite documentée).
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_TRANSPORT_WORST_CALL_SECONDS = 130;
+
+    /**
+     * Portage 2.6.11 (review R2, R3 puis R4 du lot 4 ; ADAPTE) : RÈGLE UNIQUE ET BORNÉE DU SILENCE (API muette, THROTTLED, échec de transport, mutation sans réponse). Toute grâce a une DURÉE TOTALE FINIE :
+     *  1. un produit dont une variante est CONNUE VIDE (`e`) ne perd pas sa priorité à cause d'un silence (aucune passe consommée) pendant ce délai (secondes) ; `e` n'est JAMAIS rafraîchie tant que la série de silences
+     *     dure (`t` > 0), qu'une lecture réussisse ou non : le délai court depuis l'observation qui précède la série, il ne glisse pas ;
+     *  2. pendant la grâce le produit se REPOSE après VARIANT_MEDIA_SILENT_MAX_PASSES passes silencieuses (ni lecture ni requête de la jambe variantes, repos de VARIANT_MEDIA_SILENT_REST_BASE_SECONDS doublé au plus
+     *     VARIANT_MEDIA_SILENT_REST_MAX_DOUBLINGS fois) puis ne tente qu'une passe d'essai à la fois ;
+     *  3. à l'épuisement du délai, le silence consomme les passes (borne VARIANT_MEDIA_PRIORITY_MAX_PASSES), la priorité est retirée et une erreur nominative (variante + image) est journalisée en LOG_ERR pour
+     *     restauration manuelle ; sans variante connue vide, la rotation THROTTLED retire la priorité après VARIANT_MEDIA_SILENT_MAX_PASSES passes (règles de la review R1). Une passe qui progresse (association émise) n'est pas un silence.
+     *  4. borne TOTALE (reviews R5 et R6) : une passe non silencieuse qui échoue pour une autre cause (502, INVALID, NON_READY_MEDIA) remet `t` à 0, `e` est alors rafraîchie et une nouvelle grâce de 24 h court, MAIS cette passe consomme
+     *     une des VARIANT_MEDIA_PRIORITY_MAX_PASSES passes. Les durées dépendent de la CADENCE du cron (`Doli2ShopProductsExport` : 60 min par défaut, modifiable) : série continue de silences = 24 h + au plus 9 cycles de cron (8 passes consommées puis la 9e retire ; mesuré 25 h 15 à 26 h 15 à 15 min, ~33 h à 60 min) ;
+     *     alternance silence / passe consommante = (8 + 1) grâces de 24 h, plus au plus un cycle de cron par grâce (le repos est DANS la grâce, il ne s'y ajoute pas) : ~9,1 jours à 15 min, ~9,4 jours à 60 min ; produit sans variante connue vide dont le
+     *     remplacement n'aboutit pas : retrait au 9e cycle de cron (2 h 15 à 15 min, 9 h à 60 min ; mesuré 2 h 15). Ne consomment pas : une passe qui ASSOCIE ET est mise en file par un plafond (une passe qui associe sans file d'attente mais laisse un report consomme) ; THROTTLED
+     *     sans tentative, qui est un silence (`t` croît) mais ne consomme JAMAIS (sans variante connue vide, c'est la rotation qui retire la priorité après VARIANT_MEDIA_SILENT_MAX_PASSES passes silencieuses) ; un cycle bloqué (compteurs `t` / `s` conservés) ; une file d'attente sans tentative ni association (compteurs conservés aussi) ;
+     *     (review R6) un produit qui échoue en transport après l'échec d'un produit précédent du même cycle (panne générale : seul le premier produit à échouer du cycle consomme). (review R7) les passes de la sentinelle sont CUMULÉES, non consécutives (`p` n'est remis à 0 que par l'aboutissement ou la fin de la priorité), et `p` plafonne à 9 sans être redonné : après le retrait, une passe par resélection naturelle (24 h), sans
+     *     priorité ni nouveau message, jusqu'à un changement de l'association voulue ou un « Forcer le renvoi complet ». Après cette durée de silence continu, le seul signal est le
+     *     LOG_ERR du journal (pas de signal à l'écran : story du lot 7).
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_EMPTY_MUTE_GRACE_SECONDS = 86400;
+
+    /**
+     * Portage 2.6.11 (review R3 du lot 4 ; ADAPTE) : passes silencieuses CONSÉCUTIVES (`t` : API muette, THROTTLED sans émission, échec de transport) tolérées pour un même produit avant son repos (variante connue vide) ou, sans
+     * variante connue vide, la rotation THROTTLED qui lui retire sa priorité. Voir VARIANT_MEDIA_EMPTY_MUTE_GRACE_SECONDS (règle unique du silence).
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_SILENT_MAX_PASSES = 3;
+
+    /** Portage 2.6.11 (review R3 du lot 4 ; ADAPTE) : durée de repos (secondes) après la VARIANT_MEDIA_SILENT_MAX_PASSES-ième passe silencieuse ; doublée à chaque passe silencieuse de plus. @since 2.6.11 */
+    const VARIANT_MEDIA_SILENT_REST_BASE_SECONDS = 3600;
+
+    /** Portage 2.6.11 (review R3 du lot 4 ; ADAPTE) : nombre maximal de doublements du repos (3600 s x 2^2 = 4 h au plus : review R4, une panne terminée ne retarde plus la réparation de plus de 4 h). @since 2.6.11 */
+    const VARIANT_MEDIA_SILENT_REST_MAX_DOUBLINGS = 2;
+
+    /** Portage 2.6.11 (review R3 du lot 4, Edge L2 ; ADAPTE) : `e` (dernière observation d'une variante vide) n'est rafraîchie qu'après ce délai (secondes) ET jamais pendant une série de silences (`t` > 0, review R4) : pas d'écriture d'état à chaque passage, grâce sans glissement. @since 2.6.11 */
+    const VARIANT_MEDIA_EMPTY_REFRESH_SECONDS = 3600;
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge M2 / L2 / L3 ; ADAPTE) : dans un cron dont l'échéance de la boutique est connue (setCronDeadline()), une pause de reprise de
+     * l'échelle n'a lieu que s'il reste plus de cette marge (secondes) APRÈS la pause : les mutations de la reprise peuvent elles-mêmes dormir (reprises internes de
+     * executeGraphQL() : 1 + 2 + 4 s sur un THROTTLED).
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_PAUSE_DEADLINE_MARGIN_SECONDS = 20;
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge L3 / Accept LOW-1 ; ADAPTE) : budget de pauses (secondes) de l'échelle HORS cron (échéance inconnue : API REST, webhook, import manuel,
+     * NOLOGIN ; NetworkBudget refuse déjà toute pause dans une session d'écran) : une borne COURTE au lieu des 12 s du cron. Pas de pause plus longue : sans échéance, rien ne la borne.
+     * @since 2.6.11
+     */
+    const VARIANT_MEDIA_RETRY_PAUSE_BUDGET_NO_CRON_SECONDS = 4;
+
     /** Taille maximale du JSON de `shopify_media_ids` (colonne TEXT = 65 535 octets : une troncature oublierait tout le lot). @since 2.6.9 */
     const KNOWN_MEDIA_IDS_MAX_JSON_BYTES = 60000;
 
@@ -365,6 +834,33 @@ class ImportProducts extends CommonObject
 
     /** @var int Variantes réconciliées sur le cycle courant (plafond VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE). */
     private $variantMediaVariantsThisCycle = 0;
+
+    /** @var int Produits en réparation de variantes vides sur le cycle courant (plafond VARIANT_MEDIA_REPAIR_MAX_PRODUCTS_PER_CYCLE). @since 2.7.0 */
+    private $variantMediaRepairProductsThisCycle = 0;
+
+    /** @var int Variantes vides réparées sur le cycle courant (plafond VARIANT_MEDIA_REPAIR_MAX_VARIANTS_PER_CYCLE). @since 2.7.0 */
+    private $variantMediaRepairsThisCycle = 0;
+
+    /** @var bool Un THROTTLED a été vu sur une mutation de variante ce cycle : plus AUCUN détachement jusqu'au cycle suivant. @since 2.7.0 */
+    private $variantMediaThrottledThisCycle = false;
+
+    /** @var bool runVariantMediaReconciliation() demande le repassage prioritaire du produit (lu par ses appelants juste après l'appel). @since 2.7.0 */
+    private $variantMediaKeepPriority = false;
+
+    /** @var float Secondes de pause déjà consommées par l'échelle de restauration ce cycle (plafond VARIANT_MEDIA_RETRY_PAUSE_BUDGET_SECONDS). @since 2.7.0 */
+    private $variantMediaPauseSecondsUsed = 0.0;
+
+    /** @var int Produits dont l'état des variantes n'a pas pu être lu sur le cycle courant (plafond VARIANT_MEDIA_UNREADABLE_MAX_PRODUCTS_PER_CYCLE). @since 2.6.11 */
+    private $variantMediaUnreadableProductsThisCycle = 0;
+
+    /** @var int Relectures ciblées d'une variante sur le cycle courant (plafond VARIANT_MEDIA_REREAD_MAX_PER_CYCLE). @since 2.6.11 */
+    private $variantMediaRereadsThisCycle = 0;
+
+    /** @var int Échecs de transport vus sur le cycle courant (disjoncteur VARIANT_MEDIA_TRANSPORT_MAX_FAILURES_PER_CYCLE). @since 2.6.11 */
+    private $variantMediaTransportFailuresThisCycle = 0;
+
+    /** @var \SplObjectStorage|null Exceptions déjà comptées par noteVariantMediaException() (un même objet relancé n'est compté qu'une fois), créé à la demande. @since 2.6.11 */
+    private $variantMediaNotedExceptions = null;
 
     /** @var int Avertissements « lot sans media_fp » émis sur le cycle courant (bornés : les lots antérieurs à 2.6.9 en ont tous un). */
     private $variantMediaNoFingerprintWarnings = 0;
@@ -658,6 +1154,8 @@ class ImportProducts extends CommonObject
         // Task 2.5 : vider le cache d'images en début de cycle CRON batch
         $this->clearImagesCache();
         $this->resetGoneCleanupRunState();
+        // Re-review 6 (M2) : file de persistances de secours vidée AVANT toute transaction du nouveau cycle (drainée si possible, sinon jetée).
+        $this->settleDeferredCreatedBatchPersistsAtCycleStart();
         // FIX v2.4.1 (hotfix) : réinitialiser le compteur d'échecs stock au début de CE cycle
         // (l'instance ImportProducts peut être réutilisée par certains appelants)
         $this->stockSyncFailedCount = 0;
@@ -671,16 +1169,49 @@ class ImportProducts extends CommonObject
         // sauts et de renvois forcés d'images sur CE cycle.
         $this->imagesSyncSkippedCount = 0;
         $this->imagesResyncForcedCount = 0;
+        $this->imagesResentForOrderCount = 0;
+        $this->imagesOrderResendCappedCount = 0;
+        $this->imagesOrderResendCappedRefs = [];
+        $this->imagesDeferredInFlightCount = 0;
+        $this->imagesDeferredInFlightRefs = [];
+        $this->imagesInFlightExpiredCount = 0;
+        $this->imagesInFlightExpiredRefs = [];
+        $this->imagesCreationCappedCount = 0;
+        $this->imagesCreationCappedRefs = [];
+        $this->imagesCreationAbandonedCount = 0;
+        $this->imagesCreationAbandonedRefs = [];
+        $this->imagesProductMissingCount = 0;
+        $this->imagesProductMissingRefs = [];
+        $this->imagesPartialReadStuckCount = 0;
+        $this->imagesPartialReadStuckRefs = [];
         $this->imagesNoSourceFoundCount = 0;
         $this->imagesNoSourceFoundRefs = [];
         $this->imagesCreationFailedCount = 0;
         $this->imagesCreationFailedRefs = [];
         $this->imagesDeleteFailedCount = 0;
         $this->imagesDeleteFailedRefs = [];
+        $this->imagesObsoleteSweepDeletedCount = 0;
+        $this->imagesObsoleteSweepRefusedCount = 0;
+        $this->imagesObsoleteSweepRefusedRefs = [];
+        $this->imagesObsoleteSweepCappedCount = 0;
+        $this->imagesObsoleteSweepCappedRefs = [];
+        $this->obsoleteSweepStoreDeleted = 0;
+        $this->obsoleteSweepCapWarned = false;
         $this->imagesDeferredForBudgetCount = 0;
         $this->imagesDeferredForBudgetRefs = [];
+        $this->imagesDeferredPartialReadCount = 0;
+        $this->imagesDeferredPartialReadRefs = [];
+        $this->imagesPartialReadBlockedCount = 0;
+        $this->imagesStateWriteStuckCount = 0;
+        $this->imagesStateWriteStuckManualCount = 0;
+        $this->imagesStateWriteStuckRefs = [];
+        $this->imagesStateWriteRetriedCount = 0;
+        $this->imagesStateWriteRetriedRefs = [];
         // 2.6.9 : plafonds, compteurs et état de réconciliation « variante - média » remis à zéro par CYCLE.
         $this->resetVariantMediaCycleState();
+        // Review R2 (Edge R2-E9) : variantes dont l'id vient d'être (re)posé : propres au CYCLE (un objet réutilisé sur plusieurs cycles ne doit pas garder une variante « acquise » à jamais).
+        // Remis à zéro ICI et non dans resetVariantMediaCycleState() (méthode verbatim de dev-v2.7.0, que ses tests appellent après avoir posé la propriété).
+        $this->variantIdsAcquiredThisRun = array();
         // Re-review 3 couches 27/09/2026 (point 3) : budget de polling remis à zéro par CYCLE.
         $this->pollingBudgetUsedSeconds = 0.0;
         // Story stock-article-non-active-emplacement-reselection-perpetuelle : même raison,
@@ -810,7 +1341,8 @@ class ImportProducts extends CommonObject
                         } else {
                             $this->syncProductAllImages($parentProduct['product']);
                         }
-                    } catch (Exception $e) {
+                    } catch (\Throwable $e) {
+                        // Re-review 6 (M1) : \Throwable (TypeError/Error PHP 8 compris), cohérent avec le catch de syncProductAllImages().
                         $this->log("Error syncing images for product " . $parentProduct['product']->ref . ": " . $e->getMessage(), LOG_ERR);
                         // Continue with next product instead of failing entire image sync
                     }
@@ -884,102 +1416,19 @@ class ImportProducts extends CommonObject
                     . " élément(s) sans correspondance de SKU (voir logs LOG_WARNING ci-dessus pour le détail SKU/produit)", LOG_WARNING);
             }
 
-            // Story hash-images-survit-a-la-purge-et-bloque-le-renvoi (AC3) : résumé visible des
-            // sauts d'envoi d'images du cycle (décision normale, mais jusqu'ici invisible ailleurs
-            // qu'en LOG_INFO) — lu également par ImportProductsCron::runSyncForStore().
-            if ($this->imagesSyncSkippedCount > 0) {
-                $this->log("RÉSUMÉ CYCLE IMAGES SAUTÉES: " . $this->imagesSyncSkippedCount
-                    . " produit(s) avec images inchangées (hash identique ET nombre de médias Shopify confirmé)", LOG_INFO);
-            }
-            // (AC2/AC3) : résumé visible des renvois forcés malgré un hash identique — c'est LE
-            // signal du symptôme d'un client (produit/médias supprimés côté Shopify, hash resté
-            // identique côté Dolibarr) : un compte à 0 ici ne prouve plus rien sur la destination.
-            if ($this->imagesResyncForcedCount > 0) {
-                $this->log("RÉSUMÉ CYCLE IMAGES RENVOYÉES APRÈS DIVERGENCE SHOPIFY: " . $this->imagesResyncForcedCount
-                    . " produit(s) où le hash Dolibarr était identique mais Shopify ne détenait plus le nombre de médias attendu"
-                    . " (voir logs LOG_WARNING ci-dessus pour le détail par produit)", LOG_WARNING);
-            }
+            $this->logImagesCycleSummary();
 
-            // Le cas le plus sournois des trois : ni saut volontaire, ni renvoi forcé, mais
-            // ABSENCE DE SOURCE. Il se journalise en LOG_WARNING et nomme les produits, parce
-            // qu'un compteur sans références oblige à fouiller le journal pour savoir lesquels.
-            if ($this->imagesNoSourceFoundCount > 0) {
-                $refsList = implode(', ', $this->imagesNoSourceFoundRefs);
-                if ($this->imagesNoSourceFoundCount > count($this->imagesNoSourceFoundRefs)) {
-                    $refsList .= ' (+' . ($this->imagesNoSourceFoundCount - count($this->imagesNoSourceFoundRefs)) . ' autre(s))';
-                }
-                $this->log("RÉSUMÉ CYCLE IMAGES SANS SOURCE DOLIBARR: " . $this->imagesNoSourceFoundCount
-                    . " produit(s) dont l'envoi d'images a été abandonné faute d'image trouvée côté Dolibarr"
-                    . " (ni index llx_ecm_files, ni disque) — ces produits restent SANS PHOTO côté Shopify."
-                    . " Produits concernés : " . $refsList, LOG_WARNING);
+            // R5 (Edge E4 / Gap L1) : le retour du COMMIT est LU. Refusé, le cœur laisse la transaction ouverte (profondeur 1) : le catch ci-dessous fait le ROLLBACK, abandonne les remises à zéro de ce
+            // cycle et laisse persistVariantMediaState() écrire les échecs comptés (sans cela le flush sautait en silence, transaction encore ouverte).
+            if ($this->db->commit() <= 0) {
+                throw new \RuntimeException('COMMIT du cycle d\'import refusé par la base de données');
             }
-
-            // Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : résumé visible
-            // des échecs de CRÉATION de médias du cycle — le produit garde ses anciennes photos
-            // (rien n'a été supprimé), mais la resynchronisation doit être réessayée au prochain
-            // cycle. Même convention que les compteurs d'images ci-dessus.
-            if ($this->imagesCreationFailedCount > 0) {
-                $refsList = implode(', ', $this->imagesCreationFailedRefs);
-                if ($this->imagesCreationFailedCount > count($this->imagesCreationFailedRefs)) {
-                    $refsList .= ' (+' . ($this->imagesCreationFailedCount - count($this->imagesCreationFailedRefs)) . ' autre(s))';
-                }
-                $this->log("RÉSUMÉ CYCLE IMAGES EN ÉCHEC DE CRÉATION: " . $this->imagesCreationFailedCount
-                    . " produit(s) dont la création de médias Shopify a échoué (totalement ou partiellement)"
-                    . " — anciennes photos PRÉSERVÉES (aucune suppression), nouvelle tentative au prochain cycle."
-                    . " Produits concernés : " . $refsList, LOG_ERR);
-            }
-
-            // MEDIUM (review 3 couches 27/09/2026) : résumé visible des échecs de SUPPRESSION
-            // survenus APRÈS une création réussie — le produit se retrouve avec un doublon
-            // (ancien + nouveau média), jamais sans photo, mais mérite d'être surveillé.
-            if ($this->imagesDeleteFailedCount > 0) {
-                $refsList = implode(', ', $this->imagesDeleteFailedRefs);
-                if ($this->imagesDeleteFailedCount > count($this->imagesDeleteFailedRefs)) {
-                    $refsList .= ' (+' . ($this->imagesDeleteFailedCount - count($this->imagesDeleteFailedRefs)) . ' autre(s))';
-                }
-                $this->log("RÉSUMÉ CYCLE IMAGES EN ÉCHEC DE SUPPRESSION: " . $this->imagesDeleteFailedCount
-                    . " produit(s) où la suppression des anciens médias a échoué après une création réussie"
-                    . " (doublon possible : ancien média non retiré + nouveau média créé)."
-                    . " Produits concernés : " . $refsList, LOG_ERR);
-            }
-
-            // 2.6.9 (story b) : résumé de l'adoption par contenu des lots antérieurs à 2.6.9 et du repli `resend`.
-            if ($this->imagesFingerprintAdoptedCount > 0 || $this->imagesFingerprintFailedCount > 0 || $this->imagesFingerprintDeferredCount > 0 || $this->imagesResendCount > 0) {
-                $this->log("RÉSUMÉ CYCLE IMAGES : ADOPTION PAR CONTENU: " . $this->imagesFingerprintAdoptedCount . " empreinte(s) adoptée(s), "
-                    . $this->imagesFingerprintFailedCount . " échec(s) réel(s), " . $this->imagesFingerprintDeferredCount . " reportée(s) (budget, média pas READY, réseau), "
-                    . $this->imagesResendCount . " produit(s) renvoyé(s) par le repli resend (budget de téléchargement " . round($this->adoptionDownloadSecondsUsed, 1)
-                    . " s sur " . self::IMAGE_ADOPTION_CYCLE_BUDGET_SECONDS . ")", $this->imagesFingerprintFailedCount > 0 ? LOG_WARNING : LOG_INFO);
-            }
-
-            // 2.6.9 : résumé des produits dont l'association variante - média est restée en échec (un report n'en est pas un).
-            if ($this->imagesVariantLinkFailedCount > 0) {
-                $refsList = implode(', ', $this->imagesVariantLinkFailedRefs);
-                if ($this->imagesVariantLinkFailedCount > count($this->imagesVariantLinkFailedRefs)) {
-                    $refsList .= ' (+' . ($this->imagesVariantLinkFailedCount - count($this->imagesVariantLinkFailedRefs)) . ' autre(s))';
-                }
-                $this->log("RÉSUMÉ CYCLE IMAGES : ASSOCIATION VARIANTE EN ÉCHEC: " . $this->imagesVariantLinkFailedCount
-                    . " produit(s) dont au moins une variante n'a pas pu être liée à son image (erreur Shopify, média introuvable, image illisible)."
-                    . " Réessayé aux cycles suivants (3 tentatives au plus pour une même association). Produits concernés : " . $refsList, LOG_WARNING);
-            }
-
-            // HIGH (re-review 27/09/2026, point 1) : résumé visible des produits DIFFÉRÉS —
-            // budget de polling du cycle déjà épuisé, ou lot d'un cycle précédent encore en
-            // cours de traitement chez Shopify. Ni un échec ni une réussite : une décharge de
-            // charge, nouvelle tentative garantie EN PRIORITÉ au cycle suivant.
-            if ($this->imagesDeferredForBudgetCount > 0) {
-                $refsList = implode(', ', $this->imagesDeferredForBudgetRefs);
-                if ($this->imagesDeferredForBudgetCount > count($this->imagesDeferredForBudgetRefs)) {
-                    $refsList .= ' (+' . ($this->imagesDeferredForBudgetCount - count($this->imagesDeferredForBudgetRefs)) . ' autre(s))';
-                }
-                $this->log("RÉSUMÉ CYCLE IMAGES DIFFÉRÉES: " . $this->imagesDeferredForBudgetCount
-                    . " produit(s) reportés (budget de polling du cycle épuisé, ou lot précédent encore en cours) —"
-                    . " traités en PRIORITÉ au prochain cycle. Produits concernés : " . $refsList, LOG_INFO);
-            }
-
-            $this->db->commit();
+            $this->markImageStateResetsCommitted();
             $this->persistRotationCounter($rotationConst, $rotationToPersist);
             // 2.6.3 : nettoyages de mapping « produit Shopify supprimé » empilés pendant la transaction, exécutés maintenant.
             $this->drainDeferredGoneCleanups();
+            // Re-review 5 (M2) : médias créés par un cycle d'images interrompu, persistés maintenant que la transaction englobante est close.
+            $this->drainDeferredCreatedBatchPersists();
             // 2.6.9 : état de réconciliation « variante - média » écrit après le commit, hors transaction.
             $this->persistVariantMediaState();
             return true;
@@ -987,14 +1436,258 @@ class ImportProducts extends CommonObject
             // Review lot 4 (LOW-1) : \Throwable (TypeError/Error PHP 8 compris), sinon une Error laissait la transaction ouverte
             // et le compteur de rotation non écrit ; l'exception est re-levée telle quelle (comportement extérieur inchangé).
             $this->db->rollback();
+            // Review R4 : les remises à zéro du compteur d'échecs d'écriture d'état posées dans cette transaction ne correspondent à aucun état écrit : abandonnées ; les échecs comptés restent.
+            $this->discardImageStateResetsOfRolledBackCycle();
             // BH-M1 : écrit aussi après un rollback — la passe a servi une famille, le cycle suivant doit passer à la suivante.
             $this->persistRotationCounter($rotationConst, $rotationToPersist);
             // 2.6.3 : un produit confirmé « supprimé » le reste même si le cycle a échoué ensuite.
             $this->drainDeferredGoneCleanups();
+            // Re-review 5 (M2) : le rollback externe ne doit PAS emporter la persistance des médias déjà créés chez Shopify.
+            $this->drainDeferredCreatedBatchPersists();
             // 2.6.9 : écrit aussi après un rollback (le marqueur et le compteur ne dépendent pas de la transaction annulée).
             $this->persistVariantMediaState();
             $this->log("Import Error: " . $e->getMessage(), LOG_ERR);
             throw $e;
+        }
+    }
+
+    /**
+     * Résumés de cycle des synchronisations d'images (sauts, renvois, plafonds, lots en cours, échecs, reports). Extraits de importProducts()
+     * (2.7.0, re-review) pour être EXÉCUTÉS par les tests : jusque-là, le niveau de journal et le texte de chaque résumé n'étaient vérifiés
+     * que par un scan du code. Lus aussi par ImportProductsCron::runSyncForStore().
+     *
+     * @return void
+     * @since 2.7.0
+     */
+    protected function logImagesCycleSummary(): void
+    {
+        // Story hash-images-survit-a-la-purge-et-bloque-le-renvoi (AC3) : résumé visible des
+        // sauts d'envoi d'images du cycle (décision normale, mais jusqu'ici invisible ailleurs
+        // qu'en LOG_INFO) — lu également par ImportProductsCron::runSyncForStore().
+        if ($this->imagesSyncSkippedCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES SAUTÉES: " . $this->imagesSyncSkippedCount
+                . " produit(s) avec images inchangées (hash identique ET nombre de médias Shopify confirmé)", LOG_INFO);
+        }
+        // (AC2/AC3) : résumé visible des renvois forcés malgré un hash identique — c'est LE
+        // signal du symptôme d'un client (produit/médias supprimés côté Shopify, hash resté
+        // identique côté Dolibarr) : un compte à 0 ici ne prouve plus rien sur la destination.
+        if ($this->imagesResyncForcedCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES RENVOYÉES APRÈS DIVERGENCE SHOPIFY: " . $this->imagesResyncForcedCount
+                . " produit(s) où le hash Dolibarr était identique mais Shopify ne détenait plus le nombre de médias attendu"
+                . " (voir logs LOG_WARNING ci-dessus pour le détail par produit)", LOG_WARNING);
+        }
+        // 2.7.0 : renvois dus à l'ORDRE (correspondance ordonnée absente au premier passage après la mise à jour, ou périmée).
+        // Message distinct du précédent : ce n'est pas une divergence de Shopify, et le premier passage consomme du quota d'API.
+        if ($this->imagesResentForOrderCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES RENVOYÉES POUR L'ORDRE: " . $this->imagesResentForOrderCount
+                . " produit(s) dont les images ont été renvoyées car la correspondance ordonnée image -> média Shopify était absente"
+                . " (premier passage après la mise à jour) ou périmée (voir logs par produit)", LOG_INFO);
+        }
+
+        // 2.7.0 (re-review) : renvois pour l'ordre PLAFONNÉS (n'aboutissent pas : envoi d'image qui échoue toujours...). Alerte, pas info.
+        if ($this->imagesOrderResendCappedCount > 0) {
+            $refsList = implode(', ', $this->imagesOrderResendCappedRefs);
+            if ($this->imagesOrderResendCappedCount > count($this->imagesOrderResendCappedRefs)) {
+                $refsList .= ' (+' . ($this->imagesOrderResendCappedCount - count($this->imagesOrderResendCappedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES RENVOI POUR L'ORDRE PLAFONNÉ: " . $this->imagesOrderResendCappedCount
+                . " produit(s) dont le renvoi pour l'ordre n'a pas abouti après " . self::IMAGE_ORDER_RESEND_MAX_ATTEMPTS
+                . " tentatives : plus de renvoi tant que le contenu ne change pas ; corriger la cause (image qui ne part pas) puis"
+                . " utiliser « Forcer le renvoi complet des images ». Produits concernés : " . $refsList, LOG_WARNING);
+        }
+        // 2.7.0 (re-review) : lots en vol ou lecture incomplète, distincts du report pour budget de polling.
+        if ($this->imagesDeferredInFlightCount > 0) {
+            $refsList = implode(', ', $this->imagesDeferredInFlightRefs);
+            if ($this->imagesDeferredInFlightCount > count($this->imagesDeferredInFlightRefs)) {
+                $refsList .= ' (+' . ($this->imagesDeferredInFlightCount - count($this->imagesDeferredInFlightRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES REPORTÉES (LOT EN COURS DE TRAITEMENT OU LECTURE INCOMPLÈTE): " . $this->imagesDeferredInFlightCount
+                . " produit(s) reportés sans création : médias déjà créés pas encore READY (ou statut illisible), ou liste des médias Shopify"
+                . " lue partiellement — traités en PRIORITÉ au prochain cycle. Produits concernés : " . $refsList, LOG_INFO);
+        }
+        // 2.7.0 (re-review 3) : créations plafonnées (tous chemins), produit Shopify absent, lecture partielle durable : alertes.
+        if ($this->imagesCreationCappedCount > 0) {
+            $refsList = implode(', ', $this->imagesCreationCappedRefs);
+            if ($this->imagesCreationCappedCount > count($this->imagesCreationCappedRefs)) {
+                $refsList .= ' (+' . ($this->imagesCreationCappedCount - count($this->imagesCreationCappedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES CRÉATION PLAFONNÉE: " . $this->imagesCreationCappedCount
+                . " produit(s) dont la création de médias n'a pas abouti après " . self::IMAGE_CREATION_MAX_ATTEMPTS
+                . " tentatives pour le même contenu : plus de création tant que le contenu ne change pas ; corriger la cause (image qui ne part"
+                . " pas) puis utiliser « Forcer le renvoi complet des images ». Produits concernés : " . $refsList, LOG_WARNING);
+        }
+        if ($this->imagesCreationAbandonedCount > 0) {
+            $refsList = implode(', ', $this->imagesCreationAbandonedRefs);
+            if ($this->imagesCreationAbandonedCount > count($this->imagesCreationAbandonedRefs)) {
+                $refsList .= ' (+' . ($this->imagesCreationAbandonedCount - count($this->imagesCreationAbandonedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES CRÉATION ABANDONNÉE: " . $this->imagesCreationAbandonedCount
+                . " produit(s) dont la création de médias est ABANDONNÉE après " . self::IMAGE_CREATION_TOTAL_MAX_ATTEMPTS
+                . " tentatives cumulées pour le même contenu (décroissance de 24 h comprise) : plus AUCUNE création automatique ; corriger la cause"
+                . " (image qui ne part pas) puis « Forcer le renvoi complet des images ». Produits concernés : " . $refsList, LOG_ERR);
+        }
+        if ($this->imagesProductMissingCount > 0) {
+            $refsList = implode(', ', $this->imagesProductMissingRefs);
+            if ($this->imagesProductMissingCount > count($this->imagesProductMissingRefs)) {
+                $refsList .= ' (+' . ($this->imagesProductMissingCount - count($this->imagesProductMissingRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES PRODUIT SHOPIFY INTROUVABLE: " . $this->imagesProductMissingCount
+                . " produit(s) dont le produit Shopify est absent ou illisible : aucune image envoyée. Produits concernés : " . $refsList, LOG_WARNING);
+        }
+        if ($this->imagesPartialReadStuckCount > 0) {
+            $refsList = implode(', ', $this->imagesPartialReadStuckRefs);
+            if ($this->imagesPartialReadStuckCount > count($this->imagesPartialReadStuckRefs)) {
+                $refsList .= ' (+' . ($this->imagesPartialReadStuckCount - count($this->imagesPartialReadStuckRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES LECTURE SHOPIFY PARTIELLE DEPUIS TROP LONGTEMPS: " . $this->imagesPartialReadStuckCount
+                . " produit(s) dont la liste des médias Shopify reste lue partiellement au-delà de " . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS
+                . " reports consécutifs (portage 2.6.11 : borne en cycles, pas en heures) : liste vide = rien n'est créé ni supprimé, produit repris à son tour normal (plus de priorité) ;"
+                . " liste partielle non vide = prise telle quelle (doublons possibles). Produits concernés : " . $refsList, LOG_ERR);
+        }
+        if ($this->imagesStateWriteStuckCount > 0) {
+            $stateRefsList = implode(', ', $this->imagesStateWriteStuckRefs);
+            if ($this->imagesStateWriteStuckCount > count($this->imagesStateWriteStuckRefs)) {
+                $stateRefsList .= ' (+' . ($this->imagesStateWriteStuckCount - count($this->imagesStateWriteStuckRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES ÉTAT NON ÉCRIT: " . $this->imagesStateWriteStuckCount . " produit(s) BLOQUÉS (action requise) dont l'état des médias ne peut pas être écrit (cause déterministe : état trop volumineux, ligne hors de la boutique)"
+                . " : AUCUNE mutation Shopify, aucune réconciliation de variantes, aucun média retiré tant que la cause n'est pas corrigée. Produits concernés : " . $stateRefsList, LOG_ERR);
+        }
+        if ($this->imagesStateWriteRetriedCount > 0) {
+            $retriedRefsList = implode(', ', $this->imagesStateWriteRetriedRefs);
+            if ($this->imagesStateWriteRetriedCount > count($this->imagesStateWriteRetriedRefs)) {
+                $retriedRefsList .= ' (+' . ($this->imagesStateWriteRetriedCount - count($this->imagesStateWriteRetriedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES ÉCRITURE D'ÉTAT RETENTÉE: " . $this->imagesStateWriteRetriedCount . " produit(s) au plafond de " . self::IMAGE_STATE_WRITE_MAX_FAILURES
+                . " échecs consécutifs d'écriture de l'état des médias : plus aucune mutation Shopify, l'écriture d'état est retentée à chaque cycle et la synchronisation reprend d'elle-même dès qu'elle réussit"
+                . " (si cela dure, chercher une erreur de base de données dans le journal du module). Produits concernés : " . $retriedRefsList, LOG_WARNING);
+        }
+        if ($this->imagesInFlightExpiredCount > 0) {
+            $refsList = implode(', ', $this->imagesInFlightExpiredRefs);
+            if ($this->imagesInFlightExpiredCount > count($this->imagesInFlightExpiredRefs)) {
+                $refsList .= ' (+' . ($this->imagesInFlightExpiredCount - count($this->imagesInFlightExpiredRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES EN COURS DEPUIS TROP LONGTEMPS: " . $this->imagesInFlightExpiredCount
+                . " produit(s) dont des médias ni READY ni FAILED depuis plus de " . (int) (self::IMAGE_INFLIGHT_MAX_SECONDS / 3600)
+                . " h, statut LU, ont été remplacés par une nouvelle création (les anciens ne sont supprimés qu'APRÈS son succès intégral). Produits concernés : " . $refsList, LOG_WARNING);
+        }
+
+        // Le cas le plus sournois des trois : ni saut volontaire, ni renvoi forcé, mais
+        // ABSENCE DE SOURCE. Il se journalise en LOG_WARNING et nomme les produits, parce
+        // qu'un compteur sans références oblige à fouiller le journal pour savoir lesquels.
+        if ($this->imagesNoSourceFoundCount > 0) {
+            $refsList = implode(', ', $this->imagesNoSourceFoundRefs);
+            if ($this->imagesNoSourceFoundCount > count($this->imagesNoSourceFoundRefs)) {
+                $refsList .= ' (+' . ($this->imagesNoSourceFoundCount - count($this->imagesNoSourceFoundRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES SANS SOURCE DOLIBARR: " . $this->imagesNoSourceFoundCount
+                . " produit(s) dont l'envoi d'images a été abandonné faute d'image trouvée côté Dolibarr"
+                . " (ni index llx_ecm_files, ni disque) — ces produits restent SANS PHOTO côté Shopify."
+                . " Produits concernés : " . $refsList, LOG_WARNING);
+        }
+
+        // Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : résumé visible
+        // des échecs de CRÉATION de médias du cycle — le produit garde ses anciennes photos
+        // (rien n'a été supprimé), mais la resynchronisation doit être réessayée au prochain
+        // cycle. Même convention que les compteurs d'images ci-dessus.
+        if ($this->imagesCreationFailedCount > 0) {
+            $refsList = implode(', ', $this->imagesCreationFailedRefs);
+            if ($this->imagesCreationFailedCount > count($this->imagesCreationFailedRefs)) {
+                $refsList .= ' (+' . ($this->imagesCreationFailedCount - count($this->imagesCreationFailedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES EN ÉCHEC DE CRÉATION: " . $this->imagesCreationFailedCount
+                . " produit(s) dont la création de médias Shopify a échoué (totalement ou partiellement)"
+                . " — anciennes photos PRÉSERVÉES (aucune suppression), nouvelle tentative au prochain cycle."
+                . " Produits concernés : " . $refsList, LOG_ERR);
+        }
+
+        // MEDIUM (review 3 couches 27/09/2026) : résumé visible des échecs de SUPPRESSION
+        // survenus APRÈS une création réussie — le produit se retrouve avec un doublon
+        // (ancien + nouveau média), jamais sans photo, mais mérite d'être surveillé.
+        if ($this->imagesDeleteFailedCount > 0) {
+            $refsList = implode(', ', $this->imagesDeleteFailedRefs);
+            if ($this->imagesDeleteFailedCount > count($this->imagesDeleteFailedRefs)) {
+                $refsList .= ' (+' . ($this->imagesDeleteFailedCount - count($this->imagesDeleteFailedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES EN ÉCHEC DE SUPPRESSION: " . $this->imagesDeleteFailedCount
+                . " produit(s) où la suppression des anciens médias a échoué après une création réussie"
+                . " (doublon possible : ancien média non retiré + nouveau média créé)."
+                . " Produits concernés : " . $refsList, LOG_ERR);
+        }
+
+        // 2.6.11 : balayage des médias obsolètes (photos retirées de Dolibarr, doublons) : une ligne seulement s'il s'est passé quelque chose.
+        if ($this->imagesObsoleteSweepDeletedCount > 0 || $this->imagesObsoleteSweepRefusedCount > 0 || $this->imagesObsoleteSweepCappedCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES : BALAYAGE DES MÉDIAS OBSOLÈTES: " . $this->imagesObsoleteSweepDeletedCount . " média(s) supprimé(s), "
+                . $this->imagesObsoleteSweepRefusedCount . " produit(s) refusé(s) (absence non confirmée : lecture Shopify ou liste Dolibarr incomplète, lot en cours, mapping partiel...), "
+                . $this->imagesObsoleteSweepCappedCount . " produit(s) plafonné(s) (suite au prochain cycle)"
+                . ($this->imagesObsoleteSweepRefusedCount > 0 ? ". Refusés : " . implode(', ', $this->imagesObsoleteSweepRefusedRefs) : ''), $this->imagesObsoleteSweepRefusedCount > 0 ? LOG_WARNING : LOG_INFO);
+        }
+
+        // 2.6.9 (story b) : résumé de l'adoption par contenu des lots antérieurs à 2.6.9 et du repli `resend`.
+        if ($this->imagesFingerprintAdoptedCount > 0 || $this->imagesFingerprintFailedCount > 0 || $this->imagesFingerprintDeferredCount > 0 || $this->imagesResendCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES : ADOPTION PAR CONTENU: " . $this->imagesFingerprintAdoptedCount . " empreinte(s) adoptée(s), "
+                . $this->imagesFingerprintFailedCount . " échec(s) réel(s), " . $this->imagesFingerprintDeferredCount . " reportée(s) (budget, média pas READY, réseau), "
+                . $this->imagesResendCount . " produit(s) renvoyé(s) par le repli resend (budget de téléchargement " . round($this->adoptionDownloadSecondsUsed, 1)
+                . " s sur " . self::IMAGE_ADOPTION_CYCLE_BUDGET_SECONDS . ")", $this->imagesFingerprintFailedCount > 0 ? LOG_WARNING : LOG_INFO);
+        }
+
+        // Re-review R1 : adoption reportée de façon chronique (reports imputables au produit) ou depuis trop de cycles par le budget : ces produits RESTENT
+        // en report (jamais un renvoi) ; seul « Forcer le renvoi complet des images » les renvoie. Alerte visible, pas silence.
+        if ($this->imagesAdoptionChronicCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES : ADOPTION REPORTÉE DE FAÇON CHRONIQUE: " . $this->imagesAdoptionChronicCount . " produit(s) dont l'adoption par contenu est reportée depuis plus de "
+                . self::IMAGE_ADOPTION_MAX_DEFERRALS . " cycles (média non READY, panne de transport durable) : aucune image renvoyée, produit laissé en l'état ; corriger la cause ou utiliser « Forcer le renvoi complet des images ». Produits concernés : "
+                . implode(', ', $this->imagesAdoptionChronicRefs), LOG_WARNING);
+        }
+        if ($this->imagesAdoptionBudgetStuckCount > 0) {
+            $this->log("RÉSUMÉ CYCLE IMAGES : ADOPTION REPORTÉE PAR LE BUDGET: " . $this->imagesAdoptionBudgetStuckCount . " produit(s) dont l'adoption par contenu est reportée par le budget de téléchargement depuis plus de "
+                . self::IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN . " cycles consécutifs : aucune image renvoyée. Produits concernés : " . implode(', ', $this->imagesAdoptionBudgetStuckRefs), LOG_WARNING);
+        }
+
+        // 2.6.9 : résumé des produits dont l'association variante - média est restée en échec (un report n'en est pas un).
+        if ($this->imagesVariantLinkFailedCount > 0) {
+            $refsList = implode(', ', $this->imagesVariantLinkFailedRefs);
+            if ($this->imagesVariantLinkFailedCount > count($this->imagesVariantLinkFailedRefs)) {
+                $refsList .= ' (+' . ($this->imagesVariantLinkFailedCount - count($this->imagesVariantLinkFailedRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES : ASSOCIATION VARIANTE EN ÉCHEC: " . $this->imagesVariantLinkFailedCount
+                . " produit(s) dont au moins une variante n'a pas pu être liée à son image (erreur Shopify, média introuvable, image illisible)."
+                . " Réessayé aux cycles suivants (3 tentatives au plus pour une même association). Produits concernés : " . $refsList, LOG_WARNING);
+        }
+
+        // Story variante-image-p8 (AC9) : id de variante du mapping OBSOLÈTE (variante recréée ou supprimée chez Shopify) : visible, jamais confondu avec un échec de liaison.
+        if ($this->imagesVariantObsoleteIdCount > 0) {
+            $refsList = implode(', ', $this->imagesVariantObsoleteIdRefs);
+            if ($this->imagesVariantObsoleteIdCount > count($this->imagesVariantObsoleteIdRefs)) {
+                $refsList .= ' (+' . ($this->imagesVariantObsoleteIdCount - count($this->imagesVariantObsoleteIdRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES : ID DE VARIANTE DU MAPPING OBSOLÈTE: " . $this->imagesVariantObsoleteIdCount
+                . " produit(s) dont au moins une variante du mapping n'existe plus chez Shopify (variante recréée ?) : son image ne peut pas être liée tant que l'id n'est pas corrigé"
+                . " (corrigé à la prochaine synchronisation du contenu du produit). Produits concernés : " . $refsList, LOG_WARNING);
+        }
+
+        // HIGH (re-review 27/09/2026, point 1) : résumé visible des produits DIFFÉRÉS —
+        // budget de polling du cycle déjà épuisé, ou lot d'un cycle précédent encore en
+        // cours de traitement chez Shopify. Ni un échec ni une réussite : une décharge de
+        // charge, nouvelle tentative garantie EN PRIORITÉ au cycle suivant.
+        if ($this->imagesDeferredForBudgetCount > 0) {
+            $refsList = implode(', ', $this->imagesDeferredForBudgetRefs);
+            if ($this->imagesDeferredForBudgetCount > count($this->imagesDeferredForBudgetRefs)) {
+                $refsList .= ' (+' . ($this->imagesDeferredForBudgetCount - count($this->imagesDeferredForBudgetRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE IMAGES DIFFÉRÉES: " . $this->imagesDeferredForBudgetCount
+                . " produit(s) reportés (budget de polling du cycle épuisé) —"
+                . " traités en PRIORITÉ au prochain cycle. Produits concernés : " . $refsList, LOG_INFO);
+        }
+
+        // Portage 2.6.11 (review R3 ; ADAPTE) : reports pour lecture TRONQUÉE des médias Shopify, comptés à part du budget de polling.
+        if ($this->imagesDeferredPartialReadCount > 0) {
+            $partialRefsList = implode(', ', $this->imagesDeferredPartialReadRefs);
+            if ($this->imagesDeferredPartialReadCount > count($this->imagesDeferredPartialReadRefs)) {
+                $partialRefsList .= ' (+' . ($this->imagesDeferredPartialReadCount - count($this->imagesDeferredPartialReadRefs)) . ' autre(s))';
+            }
+            $this->log("RÉSUMÉ CYCLE LECTURES DE MÉDIAS TRONQUÉES: " . $this->imagesDeferredPartialReadCount
+                . " produit(s) reportés (lecture des médias Shopify incomplète : débit épuisé ou panne passagère) — aucune création ni suppression, traités en PRIORITÉ au prochain cycle (sauf un produit à la borne,"
+                . " voir le résumé « lecture partielle depuis trop longtemps ») (au plus " . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS . " reports consécutifs par produit). Produits concernés : " . $partialRefsList,
+                $this->imagesPartialReadStuckCount > 0 ? LOG_WARNING : LOG_INFO);
         }
     }
 
@@ -1621,6 +2314,14 @@ class ImportProducts extends CommonObject
      * @var array<int,array{dolibarrProductId:int,shopifyProductId:string,source:string,storeId:int}>
      */
     private $deferredGoneCleanups = array();
+
+    /**
+     * Persistances de secours des médias créés par un cycle interrompu (re-review 5, M2), empilées tant qu'une transaction est ouverte
+     * (un rollback imbriqué est un no-op, un rollback externe emporterait l'écriture) ; vidée par drainDeferredCreatedBatchPersists().
+     *
+     * @var array<string,array{state:array,ref:string}>
+     */
+    private $deferredCreatedBatchPersists = array();
 
     /**
      * Produits Dolibarr dont le nettoyage a été refusé (ligne marquée `failed`) pendant l'appel courant : l'appelant ne
@@ -3538,6 +4239,8 @@ class ImportProducts extends CommonObject
         $this->pendingGoneProductCleanup = null;
         // 2.6.3 : posé par refuseAttachment() (refus de premier rattachement) ; lu dans le catch ci-dessous.
         $this->firstAttachRefused = false;
+        // Hotfix 2.6.10 (R1-M2) : message d'échec « liste de variantes incomplète » (null = lecture complète).
+        $incompleteVariantsMessage = null;
 
         $this->db->begin();
 
@@ -3823,6 +4526,9 @@ class ImportProducts extends CommonObject
                             $this->log("TYPE MISMATCH: Dolibarr parent '" . $dolProduct->ref
                                 . "' matched Shopify simple (ID: " . $shopifyProductId
                                 . ") — deleting simple, will create parent", LOG_WARNING);
+                            // 2.6.11 (review R1, Gap MEDIUM-3) : SEUL appel de deleteProduct() de syncProduct(), hérité de la 2.6.9 (chemin de recréation, inchangé par le
+                            // portage) ; À RETIRER EN 2.7.0 (dev : « jamais le module ne supprime un produit Shopify pour le remplacer », amendement A-AC2/V1b).
+                            // Épinglé par ShopifyProductDeleteSiteGuardTest : condition `$isParentProduct && $matchType === 'simple'` et un seul appel.
                             $deleteResult = $this->shopifyApi->deleteProduct($shopifyProductId);
                             if (!$deleteResult) {
                                 $this->log("TYPE MISMATCH: Failed to delete Shopify simple product "
@@ -3954,6 +4660,16 @@ class ImportProducts extends CommonObject
             // Défense de dernier recours si un nouveau chemin contournait G1/G2/G3 ; l'exception est rattrapée plus bas (failed).
             if (!empty($productData['productOptions']) && empty($productData['variants'])) {
                 throw new Exception("Produit " . $dolProduct->ref . " : envoi à Shopify refusé, des options de produit sans aucune variante seraient transmises");
+            }
+
+            // Hotfix 2.6.10 : limite Shopify de 2 048 variantes par produit. Au-delà, refus EXPLICITE avant tout envoi (aucune
+            // troncature silencieuse) ; l'exception est rattrapée plus bas (produit en échec, message lisible dans le mapping).
+            $variantsToSendCount = (!empty($productData['variants']) && is_array($productData['variants'])) ? count($productData['variants']) : 0;
+            if ($variantsToSendCount > ShopifyApi::SHOPIFY_MAX_VARIANTS_PER_PRODUCT) {
+                $this->log("syncProduct - produit " . $dolProduct->ref . " : " . $variantsToSendCount . " variantes à envoyer, limite Shopify de "
+                    . ShopifyApi::SHOPIFY_MAX_VARIANTS_PER_PRODUCT . " par produit dépassée : envoi refusé", LOG_ERR);
+                throw new Exception("Produit " . $dolProduct->ref . " : " . $variantsToSendCount . " variantes, Shopify en accepte au plus "
+                    . ShopifyApi::SHOPIFY_MAX_VARIANTS_PER_PRODUCT . " par produit : envoi refusé");
             }
 
             while ($retryCount < $maxRetries && !$syncSuccess && !$permanentError) {
@@ -4096,11 +4812,31 @@ class ImportProducts extends CommonObject
                             [$publicUrl, (int)$productId, $publicUrl], 5); // Increased retries to 5 for better handling
                     }
 
+                    // Hotfix 2.6.10 : la réponse de productSet ne porte que ses 100 premières variantes ; la suite est lue par
+                    // pagination (lecture fraîche). Lecture incomplète (R1-M2) : JAMAIS d'exception ici — le produit existe déjà chez
+                    // Shopify, un rollback perdrait son mapping (doublon au cycle suivant). On garde le mapping parent et les ids
+                    // des variantes effectivement lues, on ne pousse NI stock NI prix, et le produit est terminé en ÉCHEC visible
+                    // après le commit (voir plus bas), repris au cycle suivant par productSet sur ids puis complétion.
+                    // R2-M-A : cette décision est prise AVANT toute écriture `success` (parent et lignes enfants) : une marque de
+                    // succès de contenu (last_content_sync, failed_streak = 0) posée avant l'échec le rendait invisible au cycle suivant
+                    // (délai de reprise jamais croissant, contenu jugé à jour, variantes 101+ sans mapping jusqu'à la règle des 24 h).
+                    $variantCompletion = $this->completeShopifyVariantNodes($shopifyProduct, $dolProduct->ref);
+                    $shopifyVariantNodes = $variantCompletion['nodes'];
+                    if (!$variantCompletion['complete']) {
+                        $incompleteVariantsMessage = "Produit " . $dolProduct->ref . " : liste des variantes Shopify incomplète après l'envoi (cause : "
+                            . $variantCompletion['reason'] . "), reprise après le délai habituel des produits en échec ; stock et prix des variantes non poussés ce cycle";
+                    }
+
                     // Save parent product mapping if new
                     if (!$isUpdate) {
                         $this->log("Calling saveProductMapping for new product: " . $dolProduct->ref . " (" . $productId . ") with Shopify ID: " . $shopifyProductId, LOG_INFO);
                         $saveResult = $this->saveProductMapping($productId, $shopifyProductId);
                         $this->log("saveProductMapping result for new product: " . ($saveResult ? "Success" : "Failed"), LOG_INFO);
+                    } elseif ($incompleteVariantsMessage !== null) {
+                        // R2-M-A : produit déjà lié, liste incomplète : ids seulement (aucun statut, aucun last_content_sync,
+                        // failed_streak / last_failed_at / last_sync_error intacts) ; l'échec est écrit après le commit.
+                        $this->log("Existing product " . $dolProduct->ref . " (" . $productId . ") : liste de variantes incomplète, mapping mis à jour sans marque de succès", LOG_INFO);
+                        $this->manageProductMapping($productId, $shopifyProductId, null, null, null, null, false);
                     } else {
                         // FIX: Issue #42 - Pass shopifyProductId with original format to maintain consistency
                         $this->log("Calling updateProductTimestamp for existing product: " . $dolProduct->ref . " (" . $productId . ") with Shopify ID: " . $shopifyProductId, LOG_INFO);
@@ -4110,19 +4846,27 @@ class ImportProducts extends CommonObject
                     }
 
                     // Save variant mappings
-                    if (!empty($shopifyProduct->variants->nodes)) {
+                    if (!empty($shopifyVariantNodes)) {
                         // STEP 2: Update inventory and variant-specific data
                         // ===================================================
 
                         if (!empty($variants)) {
-                            // For products with variants, map each variant
-                            $this->mapVariantsToShopify($shopifyProduct->variants->nodes, $variants, $shopifyProductId, $productId);
+                            // For products with variants, map each variant (les ids effectivement lus, même si la liste est incomplète)
+                            $this->mapVariantsToShopify($shopifyVariantNodes, $variants, $shopifyProductId, $productId, $incompleteVariantsMessage === null);
 
-                            // Update inventory and other variant-specific fields for all variants
-                            $this->updateVariantInventory($shopifyProductId, $shopifyProduct->variants->nodes, $variants, $productId);
+                            // 2.6.11 (F1) : la réponse de productSet fait foi. Liste COMPLÈTE seulement : une liste incomplète ne prouve pas l'absence d'une variante.
+                            if ($incompleteVariantsMessage === null) {
+                                $this->reconcileVariantMappingsWithShopifyResponse($shopifyVariantNodes, $variants, $shopifyProductId);
+                            }
+
+                            // Update inventory and other variant-specific fields for all variants — jamais sur une liste incomplète
+                            // (stock/prix des variantes non lues non poussés ; last_stock_sync jamais posé pour elles).
+                            if ($incompleteVariantsMessage === null) {
+                                $this->updateVariantInventory($shopifyProductId, $shopifyVariantNodes, $variants, $productId);
+                            }
                         } else {
                             // For simple products, map the single variant
-                            $firstVariant = $shopifyProduct->variants->nodes[0];
+                            $firstVariant = $shopifyVariantNodes[0];
                             $shopifyVariantId = str_replace('gid://shopify/ProductVariant/', '', $firstVariant->id);
 
                             // UNIFIED: Use manageProductMapping to update variant ID for simple products
@@ -4135,7 +4879,9 @@ class ImportProducts extends CommonObject
                             }
 
                             // Update inventory and other variant-specific fields for the simple product
-                            $this->updateVariantInventory($shopifyProductId, $shopifyProduct->variants->nodes, [$dolProduct], $productId);
+                            if ($incompleteVariantsMessage === null) {
+                                $this->updateVariantInventory($shopifyProductId, $shopifyVariantNodes, [$dolProduct], $productId);
+                            }
                         }
                     }
 
@@ -4181,6 +4927,25 @@ class ImportProducts extends CommonObject
             }
 
             $this->db->commit();
+
+            // Hotfix 2.6.10 (R1-M2) : lecture de la suite des variantes incomplète. Le commit ci-dessus est IMBRIQUÉ sous la transaction
+            // englobante des appelants (importProducts(), importProductsManual()) : le mapping devient durable au commit du cycle, comme
+            // sur le chemin de succès (pas de garantie « jamais perdu » : un échec plus tardif du cycle annule tout) ; le produit existe chez
+            // Shopify ; le produit est terminé en échec visible (last_sync_error, failed_streak : reprise après le délai habituel
+            // des produits en échec), sans collecte de collections ni marque de succès.
+            if ($incompleteVariantsMessage !== null) {
+                $this->log("ERREUR de synchronisation: " . $incompleteVariantsMessage, LOG_ERR);
+                $failedWritten = $this->manageProductMapping($productId, null, null, null, 'failed', $incompleteVariantsMessage, true, !empty($variants));
+                if (!$failedWritten) {
+                    // R2 (edge E3b) : le mapping est commité mais l'échec n'a pas pu être écrit ; la ligne reste `pending`. Produit LIÉ
+                    // (last_content_sync renseigné) : repris par le balayage des verrous périmés (STALE_LOCK_MINUTES), qui écrit lui-même
+                    // l'échec. Produit NEUF (last_content_sync vide) : repris par la synchro suivante, car il est toujours à synchroniser
+                    // (R3 edge LOW-3 : le balayage des verrous périmés ne le concernait pas). On le dit explicitement.
+                    $this->log("ERREUR syncProduct - produit " . $dolProduct->ref . " : liste de variantes incomplète MAIS statut `failed` non écrit (ligne laissée `pending` ; produit neuf : repris par la synchro suivante car last_content_sync est vide ; produit lié : repris par le balayage des verrous périmés)", LOG_ERR);
+                }
+                $this->log("========== FIN SYNCHRONISATION PRODUIT (variantes incomplètes, mapping conservé) ==========", LOG_INFO);
+                return false;
+            }
 
             // 2.6.3 : nettoyage demandé par updateVariantInventory(), exécuté ICI, transaction terminée. Nettoyé : la ligne
             // n'existe plus ; on NE passe PAS par la libération `success` (qui réécrirait une ligne) ni par la collecte de
@@ -4272,6 +5037,41 @@ class ImportProducts extends CommonObject
             // hors syncProduct() reprendrait NOW()).
             $this->contentSyncInstant = null;
             $this->pendingGoneProductCleanup = null;
+        }
+    }
+
+    /**
+     * Texte nominatif d'une restauration due (SKU, ancienne variante, média) pour le journal.
+     *
+     * @param array $entry Entrée {sku, oldVariantId, mediaGid, ...}
+     * @return string
+     * @since 2.7.0
+     */
+    private static function describeVariantMediaRestoreEntry(array $entry)
+    {
+        return (isset($entry['sku']) ? $entry['sku'] : '?') . ' (ancienne variante ' . (isset($entry['oldVariantId']) ? $entry['oldVariantId'] : '?') . ', média ' . (isset($entry['mediaGid']) ? $entry['mediaGid'] : '?') . ')';
+    }
+
+    /**
+     * Journalise une liste de noms SANS en omettre : VARIANT_MEDIA_LOG_NAMES_PER_LINE noms par ligne, plusieurs lignes au besoin (`partie i/n`). Jamais de « (+N) » sans noms.
+     *
+     * @param string   $head  Début du message (répété sur chaque ligne)
+     * @param string[] $names Noms
+     * @param int      $level Niveau de journal
+     * @param string   $tail  Fin du message (première ligne seulement)
+     * @return void
+     * @since 2.7.0
+     */
+    private function logVariantMediaNames($head, array $names, $level, $tail = '')
+    {
+        $chunks = array_chunk(array_values($names), self::VARIANT_MEDIA_LOG_NAMES_PER_LINE);
+        if (empty($chunks)) {
+            $this->log($head . $tail, $level);
+            return;
+        }
+        $total = count($chunks);
+        foreach ($chunks as $index => $chunk) {
+            $this->log($head . ($total > 1 ? ' [partie ' . ($index + 1) . '/' . $total . ']' : '') . ' : ' . implode(' ; ', $chunk) . ($index === 0 ? $tail : ''), $level);
         }
     }
 
@@ -4756,15 +5556,253 @@ class ImportProducts extends CommonObject
     }
 
     /**
+     * Liste des variantes Shopify d'un produit qui vient de passer par productSet (hotfix 2.6.10).
+     *
+     * La réponse de productSet ne porte que les 100 premières variantes. Tant que `pageInfo.hasNextPage` est faux (cas de la
+     * quasi-totalité des produits), aucun appel supplémentaire. Sinon, ShopifyApi::completeProductSetVariants() lit la suite
+     * (pagination à curseur).
+     *
+     * Résultat TRI-ÉTAT, jamais d'exception (R1-M2 : une exception après productSet annulait le mapping d'un produit déjà créé chez
+     * Shopify) : `complete` vrai = liste complète ; faux = `nodes` ne porte que les variantes effectivement lues (ids valides),
+     * l'appelant ne pousse alors ni stock ni prix et termine le produit en échec visible.
+     *
+     * @param object $shopifyProduct Nœud `product` de la réponse productSet
+     * @param string $dolibarrProductRef Référence du produit Dolibarr (journal)
+     * @return array{complete:bool,nodes:array,reason:string} Nœuds de variantes (objets Shopify : id, sku, inventoryItem, inventoryPolicy)
+     * @since 2.6.10
+     */
+    private function completeShopifyVariantNodes($shopifyProduct, $dolibarrProductRef)
+    {
+        $nodes = (isset($shopifyProduct->variants->nodes) && is_array($shopifyProduct->variants->nodes)) ? $shopifyProduct->variants->nodes : array();
+        $hasNextPage = !empty($shopifyProduct->variants->pageInfo->hasNextPage);
+        $noPageInfoButFull = !isset($shopifyProduct->variants->pageInfo) && count($nodes) >= ShopifyApi::VARIANTS_PAGE_SIZE;
+        if (!$hasNextPage && !$noPageInfoButFull) {
+            return array('complete' => true, 'nodes' => $nodes, 'reason' => '');
+        }
+
+        $this->log("completeShopifyVariantNodes - produit " . $dolibarrProductRef . " : plus de " . count($nodes)
+            . " variantes, lecture de la suite par pagination", LOG_INFO);
+        $completion = $this->shopifyApi->completeProductSetVariants($shopifyProduct);
+        if (!is_array($completion) || !isset($completion['status']) || $completion['status'] !== 'ok' || !isset($completion['nodes']) || !is_array($completion['nodes'])) {
+            $reason = (is_array($completion) && isset($completion['reason'])) ? $completion['reason'] : 'inconnue';
+            $partialNodes = (is_array($completion) && isset($completion['nodes']) && is_array($completion['nodes'])) ? $completion['nodes'] : $nodes;
+            $this->log("completeShopifyVariantNodes - produit " . $dolibarrProductRef . " : lecture des variantes incomplète (cause : " . $reason
+                . "), " . count($partialNodes) . " variante(s) lue(s) conservée(s), stock et prix non poussés, produit en échec", LOG_ERR);
+            return array('complete' => false, 'nodes' => $partialNodes, 'reason' => (string) $reason);
+        }
+
+        return array('complete' => true, 'nodes' => $completion['nodes'], 'reason' => '');
+    }
+
+    /**
+     * Réconcilie les lignes de mapping des déclinaisons avec la réponse d'un `productSet` COMPLET (2.6.11, F1).
+     *
+     * Le `productSet` est déclaratif : les déclinaisons hors vente sont omises et Shopify supprime leurs variantes ; mapVariantsToShopify()
+     * ne parcourt que les variantes REÇUES, donc la ligne d'une déclinaison dont la variante a disparu gardait son `shopifyVariantId` d'origine.
+     * Quand Shopify ré-apparie en plus une variante neuve à une ancienne variante de mêmes options, deux lignes portaient le même id.
+     *
+     * Règle (la réponse Shopify fait foi) : pour chaque déclinaison de `$dolVariants` (hors vente comprise), une ligne de mapping de la portée de la
+     * boutique garde son `shopifyVariantId` SEULEMENT si un nœud de la réponse porte cet id ET un SKU égal à la référence de la déclinaison ;
+     * sinon `shopifyVariantId = NULL`. Jamais de DELETE (l'état des images `shopify_media_ids` vit sur ces lignes), `fk_store` jamais réécrit, `tms` conservé.
+     * Les articles d'inventaire des produits touchés sont purgés dans la même portée (un mouvement de stock ne doit plus viser l'article d'une autre variante).
+     *
+     * À n'appeler que si la liste de variantes est COMPLÈTE.
+     *
+     * @param array  $shopifyVariantNodes Nœuds de variantes de la réponse (id, sku)
+     * @param array  $dolVariants         Déclinaisons Dolibarr du produit parent (hors vente comprises)
+     * @param string $shopifyProductId    Id Shopify du produit (nu)
+     * @return int Nombre de lignes dont l'id a été retiré
+     * @since 2.6.11
+     */
+    private function reconcileVariantMappingsWithShopifyResponse(array $shopifyVariantNodes, array $dolVariants, $shopifyProductId)
+    {
+        $skuByShopifyVariantId = array();
+        foreach ($shopifyVariantNodes as $node) {
+            if (!is_object($node) || empty($node->id)) {
+                continue;
+            }
+            $skuByShopifyVariantId[(string) str_replace('gid://shopify/ProductVariant/', '', (string) $node->id)]
+                = SkuVariantMatcher::normalizeSku(isset($node->sku) ? $node->sku : null);
+        }
+
+        $dolVariantById = array();
+        foreach ($dolVariants as $dolVariant) {
+            if (is_object($dolVariant) && !empty($dolVariant->id)) {
+                $dolVariantById[(int) $dolVariant->id] = $dolVariant;
+            }
+        }
+
+        $rowsToDetach = array(); // [mapping row id => [dolibarr product id, ref]]
+        // Une requête par paquet de 500 déclinaisons (un produit peut en porter 2 048) : jamais une requête par déclinaison.
+        foreach (array_chunk(array_keys($dolVariantById), 500) as $chunkIds) {
+            $sql = "SELECT id, fk_product, shopifyVariantId FROM " . MAIN_DB_PREFIX . $this->table_element
+                . " WHERE fk_product IN (" . implode(',', array_map('intval', $chunkIds)) . ") AND entity = " . (int) $this->entity
+                . $this->buildMappingStoreReadScope()
+                . " AND shopifyVariantId IS NOT NULL AND shopifyVariantId <> ''"
+                . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'";
+            $result = SqlUtils::executeQuery($this->db, $sql, "reading variant mapping rows to reconcile", false);
+            if (!$result) {
+                // Lecture en échec : conservateur, aucune remise à NULL pour ce paquet.
+                $this->log("ImportProducts::reconcileVariantMappingsWithShopifyResponse - lecture des lignes de mapping en échec, aucune remise à NULL", LOG_WARNING);
+                continue;
+            }
+            for ($rowIndex = 0; $rowIndex < 20000 && ($row = $this->db->fetch_object($result)); $rowIndex++) {
+                if (!isset($row->id, $row->fk_product) || !isset($dolVariantById[(int) $row->fk_product])) {
+                    continue;
+                }
+                $dolVariant = $dolVariantById[(int) $row->fk_product];
+                $dolVariantSku = SkuVariantMatcher::normalizeSku(isset($dolVariant->ref) ? $dolVariant->ref : null);
+                $rowVariantId = trim((string) $row->shopifyVariantId);
+                $alive = $dolVariantSku !== null
+                    && array_key_exists($rowVariantId, $skuByShopifyVariantId)
+                    && $skuByShopifyVariantId[$rowVariantId] === $dolVariantSku;
+                if (!$alive) {
+                    $rowsToDetach[(int) $row->id] = array((int) $dolVariant->id, (string) $dolVariant->ref);
+                }
+            }
+            $this->db->free($result);
+        }
+
+        return $this->nullVariantIdOfMappingRows($rowsToDetach, $shopifyProductId, 'réponse productSet');
+    }
+
+    /**
+     * Pose l'id de variante Shopify attribué par la réponse de productSet sur la ligne de mapping de la déclinaison dans la boutique courante, quand cette ligne existe
+     * sans porter cet id (id retiré par la réconciliation, vide, ou périmé : variante recréée). Boutique par défaut ou secondaire : la ligne `fk_store = X` seule (une ligne
+     * historique 0 reste lue mais jamais écrite : manageProductMapping() crée alors la ligne X) ; `getStoreId() == 0` : la ligne de plus petit id. `fk_store` et `tms` intacts.
+     *
+     * @param int    $dolibarrVariantId  Déclinaison Dolibarr
+     * @param string $shopifyVariantId   Id de variante Shopify (nu)
+     * @param int    $parentProductId    Produit parent ; une ligne dont fk_product_parent est vide (NULL/0) y est rattachée au passage
+     * @return bool Vrai si une ligne a été écrite
+     * @since 2.6.11
+     */
+    private function adoptVariantIdOnOwnMappingRow($dolibarrVariantId, $shopifyVariantId, $parentProductId)
+    {
+        $storeId = $this->getMappingStoreId();
+        // Même sélection que la lecture de mapVariantsToShopify() (buildVariantMappingSelectSql : fk_product + entité + portée boutique, SANS filtre de parent) : une ligne
+        // historique à fk_product_parent NULL/0 est adoptée, jamais doublée par un INSERT de manageProductMapping(). La ligne déjà rattachée au bon parent passe d'abord.
+        $sql = "SELECT id, fk_product_parent FROM " . MAIN_DB_PREFIX . $this->table_element
+            . " WHERE fk_product = " . (int) $dolibarrVariantId . " AND entity = " . (int) $this->entity
+            . $this->buildMappingStoreStrictScope()
+            . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'"
+            . " ORDER BY (CASE WHEN fk_product_parent = " . (int) $parentProductId . " THEN 0 ELSE 1 END) ASC, id ASC LIMIT 1";
+        $result = SqlUtils::executeQuery($this->db, $sql, "reading the variant mapping row to adopt a variant id", false);
+        if (!$result) {
+            return false;
+        }
+        $row = $this->db->fetch_object($result);
+        $this->db->free($result);
+        if (!$row || !isset($row->id)) {
+            return false;
+        }
+        // Parent corrigé au passage seulement s'il est vide (NULL/0) : la clé unique porte fk_store, donc aucune collision avec une autre ligne de la même boutique.
+        $parentFix = (empty($row->fk_product_parent) && (int) $parentProductId > 0) ? ", fk_product_parent = " . (int) $parentProductId : "";
+        $resql = $this->db->query("UPDATE " . MAIN_DB_PREFIX . $this->table_element
+            . " SET shopifyVariantId = '" . $this->db->escape($shopifyVariantId) . "'" . $parentFix . ", tms = tms WHERE id = " . (int) $row->id . " AND entity = " . (int) $this->entity);
+        if (!$resql) {
+            $this->log("ImportProducts::adoptVariantIdOnOwnMappingRow - écriture de l'id de variante en échec : " . $this->db->lasterror(), LOG_ERR);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Garde d'unicité (2.6.11, F1) : retire chaque id de variante Shopify de toute ligne de mapping de la portée de la boutique, du même produit Shopify, qui n'est PAS
+     * celle de la déclinaison à qui la réponse l'attribue. Même règle d'écriture que la réconciliation : NULL, jamais DELETE, `fk_store` et `tms` intacts, inventaire purgé.
+     * Une requête par paquet de 500 ids.
+     *
+     * @param array<string,int> $ownerByVariantId Id de variante Shopify (nu) => déclinaison Dolibarr qui le porte légitimement
+     * @param string            $shopifyProductId Id Shopify du produit (nu)
+     * @return int Nombre de lignes dont l'id a été retiré
+     * @since 2.6.11
+     */
+    private function detachVariantIdsFromOtherMappingRows(array $ownerByVariantId, $shopifyProductId)
+    {
+        $rowsToDetach = array();
+        foreach (array_chunk(array_map('strval', array_keys($ownerByVariantId)), 500) as $chunkIds) {
+            $escaped = array_map(function ($variantId) {
+                return "'" . $this->db->escape($variantId) . "'";
+            }, $chunkIds);
+            $sql = "SELECT id, fk_product, shopifyVariantId FROM " . MAIN_DB_PREFIX . $this->table_element
+                . " WHERE shopifyVariantId IN (" . implode(',', $escaped) . ")"
+                . " AND shopifyProductId = '" . $this->db->escape($shopifyProductId) . "'"
+                . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'"
+                . " AND entity = " . (int) $this->entity
+                . $this->buildMappingStoreReadScope();
+            $result = SqlUtils::executeQuery($this->db, $sql, "reading rows sharing a variant id", false);
+            if (!$result) {
+                $this->log("ImportProducts::detachVariantIdsFromOtherMappingRows - lecture des lignes en collision en échec, aucune remise à NULL", LOG_WARNING);
+                continue;
+            }
+            for ($rowIndex = 0; $rowIndex < 20000 && ($row = $this->db->fetch_object($result)); $rowIndex++) {
+                if (!isset($row->id, $row->fk_product, $row->shopifyVariantId)) {
+                    continue;
+                }
+                $owner = isset($ownerByVariantId[(string) $row->shopifyVariantId]) ? $ownerByVariantId[(string) $row->shopifyVariantId] : null;
+                if ($owner !== null && (int) $row->fk_product !== (int) $owner) {
+                    $rowsToDetach[(int) $row->id] = array((int) $row->fk_product, '#' . (int) $row->fk_product);
+                }
+            }
+            $this->db->free($result);
+        }
+
+        return $this->nullVariantIdOfMappingRows($rowsToDetach, $shopifyProductId, 'id attribué à une autre déclinaison');
+    }
+
+    /**
+     * Met `shopifyVariantId` à NULL sur des lignes de mapping précises (clé primaire) et purge l'inventaire des produits touchés, même portée de boutique.
+     * Jamais de DELETE de mapping, `fk_store` jamais réécrit, `tms` conservé (`tms = tms`). Journal INFO unique (références, 10 au plus), aucune donnée client.
+     *
+     * @param array  $rows             [clé primaire de la ligne => [id produit Dolibarr, référence]]
+     * @param string $shopifyProductId Id Shopify du produit (journal)
+     * @param string $cause            Motif (journal)
+     * @return int Lignes mises à NULL
+     * @since 2.6.11
+     */
+    private function nullVariantIdOfMappingRows(array $rows, $shopifyProductId, $cause)
+    {
+        if (empty($rows)) {
+            return 0;
+        }
+        $nulled = 0;
+        $productIds = array();
+        $refs = array();
+        foreach ($rows as $mappingRowId => $info) {
+            $resql = $this->db->query("UPDATE " . MAIN_DB_PREFIX . $this->table_element
+                . " SET shopifyVariantId = NULL, tms = tms WHERE id = " . (int) $mappingRowId . " AND entity = " . (int) $this->entity);
+            if (!$resql) {
+                $this->log("ImportProducts::nullVariantIdOfMappingRows - remise à NULL de la ligne " . (int) $mappingRowId . " en échec : " . $this->db->lasterror(), LOG_ERR);
+                continue;
+            }
+            $nulled++;
+            $productIds[(int) $info[0]] = true;
+            $refs[(int) $info[0]] = (string) $info[1];
+        }
+        if (!empty($productIds)) {
+            $inventorySql = doli2shopBuildInventoryDeleteSql(MAIN_DB_PREFIX, (int) $this->entity, array_keys($productIds), $this->getMappingStoreId(), $this->isMappingDefaultStore());
+            if ($inventorySql !== '' && !$this->db->query($inventorySql)) {
+                $this->log("ImportProducts::nullVariantIdOfMappingRows - purge de l'inventaire en échec : " . $this->db->lasterror(), LOG_ERR);
+            }
+            $shown = array_slice(array_values($refs), 0, 10);
+            $this->log("ImportProducts::nullVariantIdOfMappingRows - produit Shopify " . $shopifyProductId . " : " . $nulled . " ligne(s) de déclinaison sans variante valide (" . $cause . "), identifiant retiré, ligne conservée : "
+                . implode(', ', $shown) . (count($refs) > 10 ? ', ...' : ''), LOG_INFO);
+        }
+        return $nulled;
+    }
+
+    /**
      * Map variant products from Dolibarr to Shopify
      *
      * @param array $shopifyVariants Shopify variant nodes
      * @param array $dolVariants Dolibarr variant products
      * @param string $shopifyProductId Shopify product ID
      * @param int $parentProductId Dolibarr parent product ID
+     * @param bool $stampSuccess Faux (liste de variantes incomplète, R2-M-A) : les lignes déjà mappées ne reçoivent que leurs ids
+     *                           (aucun statut `success`, aucun last_content_sync, failed_streak intact) ; la cascade d'échec suit
      * @return void
      */
-    private function mapVariantsToShopify($shopifyVariants, $dolVariants, $shopifyProductId, $parentProductId)
+    private function mapVariantsToShopify($shopifyVariants, $dolVariants, $shopifyProductId, $parentProductId, $stampSuccess = true)
     {
         // Note: We don't need a transaction here as this is called from syncProduct
         // which already has a transaction wrapper
@@ -4782,6 +5820,7 @@ class ImportProducts extends CommonObject
             }
         }
 
+        $variantOwners = array(); // [id de variante Shopify => déclinaison Dolibarr à qui la réponse l'attribue]
         // Map Shopify variants to Dolibarr variants
         foreach ($shopifyVariants as $shopifyVariant) {
             $shopifyVariantSku = SkuVariantMatcher::normalizeSku(isset($shopifyVariant->sku) ? $shopifyVariant->sku : null);
@@ -4796,6 +5835,10 @@ class ImportProducts extends CommonObject
                     continue; // Skip this variant rather than corrupting the mapping
                 }
 
+                // 2.6.11 (F1, garde d'unicité) : cet id appartient désormais à CETTE déclinaison (la réponse de productSet fait foi, appariement par SKU) ;
+                // la garde, passée UNE fois après la boucle, retire l'id de toute autre ligne du même produit Shopify.
+                $variantOwners[(string) $shopifyVariantId] = (int) $dolVariant->id;
+
                 // Check if mapping already exists
                 $sql = $this->buildVariantMappingSelectSql();
                 $result = SqlUtils::executeQuery($this->db, $sql, "checking variant mapping", true, [(int)$dolVariant->id]);
@@ -4803,9 +5846,25 @@ class ImportProducts extends CommonObject
                 $variantMappingSuccess = false;
                 
                 if ($result && $this->db->num_rows($result) > 0) {
+                    // Portage 2.6.11 (review R1, Blind M2, puis R2 Blind M2 / Edge R2-E9) : l'id Shopify de cette variante est-il DÉJÀ porté par une ligne de mapping de la portée de la boutique courante ?
+                    // (même portée que la lecture d'images : boutique par défaut = ligne X ou ligne historique 0 ; secondaire = sa ligne seule). Le prédicat est celui de l'UPDATE de
+                    // manageProductMapping() (`shopifyVariantId = ?`) : l'ancienne comparaison à UNE ligne choisie (priorité de boutique) pouvait différer de la ligne réellement écrite et, avec des lignes
+                    // doublées (X sans id, ligne 0 porteuse), marquer la variante « acquise » à CHAQUE cycle. Curseur libéré ; lecture en échec = « non porté » (conservateur : aucun détachement).
+                    $this->db->free($result);
+                    $variantIdAlreadyMapped = $this->isVariantIdMappedInStoreScope((int) $dolVariant->id, (string) $shopifyVariantId);
+                    // 2.6.11 (F1) : manageProductMapping() ne cible QUE la ligne qui porte déjà cet id (`shopifyVariantId = ?` dans son WHERE) ; une ligne sans id (retirée par la réconciliation
+                    // d'un cycle antérieur) ou à id remplacé n'était jamais renseignée (« ligne déjà existante, INSERT ignoré »). L'id attribué par la réponse est donc posé d'abord sur LA ligne de la boutique.
+                    if (!$variantIdAlreadyMapped) {
+                        $this->adoptVariantIdOnOwnMappingRow((int) $dolVariant->id, (string) $shopifyVariantId, (int) $parentProductId);
+                    }
                     // UNIFIED: Use manageProductMapping to update existing variant mapping
                     $this->log("Updating existing variant mapping: " . $dolVariant->ref . " (" . $dolVariant->id . ") with Shopify ID: " . $shopifyProductId . " and variant ID: " . $shopifyVariantId, LOG_INFO);
-                    $updateResult = $this->manageProductMapping($dolVariant->id, $shopifyProductId, $shopifyVariantId, $parentProductId, 'success', null, false);
+                    $updateResult = $this->manageProductMapping($dolVariant->id, $shopifyProductId, $shopifyVariantId, $parentProductId, $stampSuccess ? 'success' : null, null, false);
+                    if ($updateResult && !$variantIdAlreadyMapped) {
+                        // L'id de cette variante vient d'être renseigné (ligne à id vide) ou remplacé (variante recréée) par CE process : la réconciliation des images ne détache jamais son
+                        // média courant à ce premier cycle (reconcileVariantMedia(), garde « id renseigné à l'instant »), la variante garde son image et est reprise au suivant.
+                        $this->variantIdsAcquiredThisRun[(string) $shopifyVariantId] = true;
+                    }
                     if ($updateResult) {
                         $this->log("Updated mapping for variant: " . $dolVariant->ref . " (Shopify ID: " . $shopifyVariantId . ")", LOG_DEBUG);
                         $variantMappingSuccess = true;
@@ -4824,7 +5883,12 @@ class ImportProducts extends CommonObject
                 }
                 
                 // Release sync lock for variant based on mapping result
-                if ($variantMappingSuccess) {
+                if ($variantMappingSuccess && !$stampSuccess) {
+                    // R2-M-A : liste incomplète : verrou libéré SANS statut ni marque de contenu ; le statut `failed` (+ failed_streak)
+                    // est posé par la cascade d'échec du parent, après le commit.
+                    $this->manageProductMapping($dolVariant->id, null, null, null, null, null, true, false);
+                    $this->log("Released sync lock for variant: " . $dolVariant->ref . " (liste incomplète, aucun succès marqué)", LOG_DEBUG);
+                } elseif ($variantMappingSuccess) {
                     $this->manageProductMapping($dolVariant->id, null, null, null, 'success', null, true, false);
                     $this->log("Released sync lock for variant: " . $dolVariant->ref . " (success)", LOG_DEBUG);
                 } else {
@@ -4836,6 +5900,11 @@ class ImportProducts extends CommonObject
                 // Note: No releaseSyncLock here as we don't have the Dolibarr variant ID
                 // These unmatched variants will remain "pending" which is appropriate
             }
+        }
+
+        // 2.6.11 (F1, AC2) : comme la réconciliation, la garde d'unicité ne s'exécute que sur une liste COMPLÈTE (une liste incomplète ne prouve rien sur les autres lignes).
+        if ($stampSuccess) {
+            $this->detachVariantIdsFromOtherMappingRows($variantOwners, (string) $shopifyProductId);
         }
     }
 
@@ -5799,8 +6868,43 @@ class ImportProducts extends CommonObject
     /** @var bool Refus de premier rattachement en cours de propagation vers le catch de syncProduct() (2.6.3) */
     private $firstAttachRefused = false;
 
+    /** @var array<string,bool> Ids de variante écrits au mapping PAR CE process (« id Shopify numérique » => true) : première apparition de l'id (V3, images) */
+    private $variantIdsAcquiredThisRun = array();
+
     /** Nombre maximal de SKU nommés dans le message stocké (la liste complète va au journal). */
     const ATTACH_MESSAGE_MAX_SKUS = 10;
+
+    /** Clé du JSON `shopify_media_ids` portant les restaurations d'image dues après la recréation d'une variante (story variante-image-p8). @since 2.7.0 */
+    const VARIANT_MEDIA_RESTORE_KEY = 'variant_media_restore';
+
+    /** Nombre maximal d'entrées décodées de `variant_media_restore` (garde-fou du décodeur : 150 entrées usuelles tiennent dans VARIANT_MEDIA_RESTORE_MAX_BYTES). @since 2.7.0 */
+    const VARIANT_MEDIA_RESTORE_MAX_ENTRIES = 150;
+
+    /** Noms par ligne de journal pour les listes nominatives de variantes (intention d'envoi, état non écrit, entrées écartées) : au-delà, plusieurs lignes, jamais de noms omis. @since 2.7.0 */
+    const VARIANT_MEDIA_LOG_NAMES_PER_LINE = 20;
+
+    /** Écritures de l'état de restauration en échec (UPDATE refusé par la base) avant abandon (LOG_ERR nominatif à chaque échec) : la file reste en mémoire entre deux écritures. @since 2.7.0 */
+    const VARIANT_MEDIA_STATE_WRITE_MAX_FAILURES = 3;
+
+    /**
+     * Clés du JSON `shopify_media_ids` portées par la RÉCONCILIATION « variante - média » et l'ADOPTION par contenu (2.6.9), sous leur forme
+     * BRUTE (celle du JSON). Protocole d'état UNIQUE (report 2.6.9 dans 2.7.0, amendement A2) : les écrivains de 2.7.0 reconstruisent le
+     * JSON à partir de la provenance décodée ; sans cette liste ils jetteraient ces clés (media_fp perdu : adoption par téléchargement en
+     * boucle ; resend_* perdus : plafonds contournés ; media_pending_delete perdu : anciens médias jamais supprimés).
+     *
+     * @var string[]
+     */
+    const VARIANT_MEDIA_STATE_KEYS = array('media_fp', 'variants_linked_hash', 'variants_link_attempts', 'media_pending_delete', 'media_pending_cycles',
+        'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail', 'resend_done', 'resend_attempts', 'resend_partial', 'force_resend', 'fp_budget_deferrals', 'variant_media_restore', 'partial_read_deferrals', 'partial_read_throttled', 'product_absent_deferrals', 'sweep_refusal');
+
+    /**
+     * Parmi VARIANT_MEDIA_STATE_KEYS, celles qui décrivent LE LOT courant (empreintes, marqueur d'association, adoption) : un lot de contenu
+     * différent (création) les rend périmées. Les autres (médias gardés en attente de suppression, compteurs de renvoi) survivent à une
+     * création : elles ne dépendent pas du contenu du nouveau lot.
+     *
+     * @var string[]
+     */
+    const VARIANT_MEDIA_LOT_BOUND_KEYS = array('force_resend', 'fp_budget_deferrals', 'media_fp', 'variants_linked_hash', 'variants_link_attempts', 'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail');
 
     /**
      * Normalise une chaîne de comparaison de rattachement : trim + casse ignorée.
@@ -6169,7 +7273,42 @@ class ImportProducts extends CommonObject
         if (!empty($variants)) {
             // For products with variants, retrieve options from Dolibarr
             $productOptions = [];
-            $dolibarrOptions = $this->getProductOptions($dolProduct);
+            // 2.6.11 : options et valeurs calculées sur les SEULES déclinaisons envoyées (en vente), avec la même partition que
+            // les variantes (partitionVariantsBySaleStatus(), fonction pure). Une déclinaison hors vente n'est pas envoyée
+            // (productSet déclaratif : Shopify la supprime) ; son attribut propre (ex. « Équipement ») ne doit donc pas devenir
+            // une option que les déclinaisons en vente n'ont pas (refus « options manquantes » de tout le produit).
+            // Aucune déclinaison en vente (inatteignable derrière G1/G2, G3 en filet) : null = toutes les combinaisons, comme avant.
+            $variantPartition = self::partitionVariantsBySaleStatus($variants);
+            // Ids <= 0 écartés (objet sans id : jamais `IN (0)`) ; liste vide = null = aucune restriction.
+            $sellableChildIds = [];
+            foreach ($variantPartition['sellable'] as $sellableVariant) {
+                $sellableChildId = (int) $sellableVariant->id;
+                if ($sellableChildId > 0) {
+                    $sellableChildIds[] = $sellableChildId;
+                }
+            }
+            // Restriction inutilisable (déclinaisons en vente sans id exploitable) : on ne lit PAS les options de toutes les
+            // combinaisons (elles reviendraient avec l'attribut des hors vente, ou avec l'option fictive « Variant / Default »).
+            $sellableCount = count($variantPartition['sellable']);
+            if ($sellableCount > 0 && empty($sellableChildIds)) {
+                $dolibarrOptions = [];
+                $this->log("prepareProductData - produit " . $dolProduct->ref . " : aucune déclinaison en vente n'a d'id exploitable, options non calculables", LOG_WARNING);
+            } else {
+                $dolibarrOptions = $this->getProductOptions($dolProduct, !empty($sellableChildIds) ? $sellableChildIds : null);
+            }
+
+            // 2.6.11 : aucune option exploitable pour les déclinaisons en vente (pas de combinaison avec valeur enregistrée, ou
+            // id inexploitable). Qu'il soit déjà en ligne ou non, un produit ne part pas avec une option fictive « Variant /
+            // Default » : en ligne, le productSet déclaratif remplacerait ses vraies options ; pas encore en ligne, le refus
+            // aval serait « options manquantes : Variant », option que le client n'a jamais définie. Refus local dédié.
+            // Seul cas hors périmètre : aucune déclinaison en vente (inatteignable derrière G1/G2, G3 en filet).
+            if ($sellableCount > 0 && empty($dolibarrOptions)) {
+                $this->refuseProductLocally($dolProduct, $this->localRefusalText(
+                    'ProductOptionsNoSellableCombinationRefusal',
+                    "Produit %s refusé avant envoi : aucune des déclinaisons en vente n'a de combinaison d'attributs avec valeur enregistrée dans Dolibarr. Régénérez les combinaisons, puis relancez une synchronisation manuelle.",
+                    $dolProduct->ref
+                ));
+            }
 
             // Hotfix 2.6.2 (AC2) : contrôle LOCAL de la limite d'options AVANT tout appel productSet. La limite de
             // la boutique (Shop.resourceLimits.maxProductOptions, cache 24 h par boutique, repli 3) n'est lue que
@@ -6280,8 +7419,8 @@ class ImportProducts extends CommonObject
             $refusedVariants = [];
             $combinationOwners = [];
 
-            // 2.6.5 : une seule définition du « hors vente » (partitionVariantsBySaleStatus()), partagée avec les gardes G1/G2.
-            $variantPartition = self::partitionVariantsBySaleStatus($variants);
+            // 2.6.5 : une seule définition du « hors vente » (partitionVariantsBySaleStatus()), partagée avec les gardes G1/G2
+            // (partition calculée plus haut, avant getProductOptions(), depuis la 2.6.11).
             $offSaleVariantIds = [];
             foreach ($variantPartition['offSale'] as $offSaleVariant) {
                 $offSaleVariantIds[spl_object_hash($offSaleVariant)] = true;
@@ -6289,7 +7428,7 @@ class ImportProducts extends CommonObject
 
             foreach ($variants as $variant) {
                 // Get the sell status from the appropriate property (status or tosell)
-                $sellStatus = isset($variant->status) ? $variant->status : ($variant->tosell ?? null);
+                $sellStatus = self::getVariantSellStatus($variant);
 
                 // Log the variant status for debugging
                 $this->log("Processing variant: " . $variant->ref . " - sell status: " . $sellStatus, LOG_DEBUG);
@@ -6843,8 +7982,7 @@ class ImportProducts extends CommonObject
         // AC1 : déclinaisons Dolibarr sans variante Shopify correspondante.
         $reportableDolMismatches = [];
         foreach ($matchResult['unmatchedDolProducts'] as $dolProduct) {
-            $isHorsVentes = ($dolProduct->tosell !== null && $dolProduct->tosell !== ''
-                && ($dolProduct->tosell == 0 || $dolProduct->tosell === '0'));
+            $isHorsVentes = self::isVariantOffSale($dolProduct);
             if ($isHorsVentes) {
                 continue;
             }
@@ -7005,8 +8143,8 @@ class ImportProducts extends CommonObject
         foreach ($dolProducts as $dolProduct) {
             // Skip images for variants that are "Hors Ventes"
             // Check if tosell is explicitly set to 0 (not just empty)
-            if ($dolProduct->tosell !== null && $dolProduct->tosell !== '' && ($dolProduct->tosell == 0 || $dolProduct->tosell === '0')) {
-                $this->log("Skipping inventory for Hors Ventes variant: " . $dolProduct->ref . " (tosell value: '" . var_export($dolProduct->tosell, true) . "')", LOG_DEBUG);
+            if (self::isVariantOffSale($dolProduct)) {
+                $this->log("Skipping inventory for Hors Ventes variant: " . $dolProduct->ref . " (status: '" . var_export(isset($dolProduct->status) ? $dolProduct->status : ($dolProduct->tosell ?? null), true) . "')", LOG_DEBUG);
                 continue;
             }
 
@@ -7054,7 +8192,7 @@ class ImportProducts extends CommonObject
                 // [ERROR] AVANT (FAUX): empty() || == 1  →  Condition TOUJOURS vraie
                 // [OK] APRÈS (CORRECT): !empty() && == 1  →  Synchronise SI configuré ET activé
                 if (!empty($this->config->sync_product_stocks) && $this->config->sync_product_stocks == 1) {
-                    // FIX #149: Logs diagnostiques pour debugging problème sync stocks d'un client
+                    // FIX #149: Logs diagnostiques pour debugging d'un problème de synchronisation des stocks signalé par un client
                     $this->log("Synchronisation stocks ACTIVÉE pour produit " . $dolProduct->ref, LOG_DEBUG);
 
                     // 2.6.8 : variante dont le suivi du stock est désactivé chez Shopify (tracked === false explicite) : aucune quantité
@@ -7239,6 +8377,11 @@ class ImportProducts extends CommonObject
                 } else {
                     $this->log("Failed to update variants after " . $maxRetries . " attempts . Last error: " . $lastErrorMessage, LOG_ERR);
                 }
+                // Hotfix 2.6.10 (R1-L2) : un échec ici (au-delà de 100 variantes : un lot ou plusieurs) laisse des variantes dont les champs
+                // (politique d'inventaire, poids, codes douane) ne sont PAS à jour chez Shopify ; l'étape est sans effet sur le statut du
+                // produit (comportement inchangé de la 2.6.9) mais n'est plus silencieuse : erreur explicite, nombre de variantes concernées.
+                $this->log("updateVariantInventory - " . count($variantsData) . " variante(s) du produit Shopify " . $shopifyProductId
+                    . " potentiellement NON mises à jour (champs de variante), échec de productVariantsBulkUpdate : " . $lastErrorMessage, LOG_ERR);
                 // Continue with other updates even if this one failed
             }
         }
@@ -7376,10 +8519,48 @@ class ImportProducts extends CommonObject
      * ShopifyApi::aggregateInventoryResults()), `$quantities` est réduit à cette liste avant la
      * tentative suivante — un sous-lot réussi n'est jamais rejoué.
      *
+     * Hotfix 2.6.10 : la liste est découpée en lots de ShopifyApi::VARIANT_WRITE_BATCH_SIZE (100) AVANT tout envoi — un produit de
+     * plus de 250 variantes partait en UN appel dont le tableau d'entrée dépassait la limite Shopify (250 éléments), refusé en
+     * bloc (stock de TOUT le produit non poussé). Chaque lot suit le circuit complet de updateInventoryQuantitiesBatch()
+     * (validation, retries, sous-lots delta/repli) ; l'échec d'un lot n'annule NI ne masque les lots suivants (ils sont tous
+     * tentés) ; le résultat est vrai SEULEMENT si tous les lots ont réussi.
+     *
      * @param array $quantities Array of inventory quantities
      * @return bool Success status
      */
     private function updateInventoryQuantities($quantities)
+    {
+        if (empty($quantities)) {
+            return true;
+        }
+
+        $quantities = array_values($quantities);
+        if (count($quantities) <= ShopifyApi::VARIANT_WRITE_BATCH_SIZE) {
+            return $this->updateInventoryQuantitiesBatch($quantities);
+        }
+
+        $chunks = array_chunk($quantities, ShopifyApi::VARIANT_WRITE_BATCH_SIZE);
+        $this->log("updateInventoryQuantities - " . count($quantities) . " article(s) de stock découpé(s) en " . count($chunks)
+            . " lot(s) de " . ShopifyApi::VARIANT_WRITE_BATCH_SIZE, LOG_INFO);
+        $allSucceeded = true;
+        foreach ($chunks as $chunkIndex => $chunk) {
+            if (!$this->updateInventoryQuantitiesBatch($chunk)) {
+                $allSucceeded = false;
+                $this->log("updateInventoryQuantities - lot " . ($chunkIndex + 1) . "/" . count($chunks) . " en échec : les autres lots sont tout de même envoyés", LOG_WARNING);
+            }
+        }
+
+        return $allSucceeded;
+    }
+
+    /**
+     * Un lot (au plus ShopifyApi::VARIANT_WRITE_BATCH_SIZE articles) de updateInventoryQuantities() : validation, retries,
+     * sous-lots delta/repli (cf. le détail ci-dessus).
+     *
+     * @param array $quantities Lot d'inventory quantities
+     * @return bool Success status
+     */
+    private function updateInventoryQuantitiesBatch($quantities)
     {
         if (empty($quantities)) {
             return true;
@@ -7485,7 +8666,7 @@ class ImportProducts extends CommonObject
 
                 $response = $this->shopifyApi->inventorySetQuantities($quantities);
 
-                // v2.0.36: Log complete response for debugging (critical for a client issue)
+                // v2.0.36: Log complete response for debugging (critical pour diagnostiquer un problème signalé par un client)
                 $responseJson = json_encode($response);
                 $this->log("Full GraphQL response for inventorySetQuantities: " . $responseJson, LOG_DEBUG);
 
@@ -7689,22 +8870,44 @@ class ImportProducts extends CommonObject
      * refuse les options homonymes et en limite le nombre (3). Chaque option porte `attributeIds`
      * (rowid Dolibarr fusionnés, croissants) et `labels` (libellés d'origine distincts).
      *
-     * @param object $dolProduct Dolibarr product
+     * Hotfix 2.6.11 : `$restrictToChildIds` limite attributs, valeurs ET jeux d'attributs par combinaison aux combinaisons
+     * dont le produit enfant (`fk_product_child`) figure dans la liste (déclinaisons EN vente) ; `null` (défaut) = toutes
+     * les combinaisons du parent (comportement historique). Les trois lectures partagent le même filtre, sinon la fusion
+     * des homonymes s'appuierait sur d'autres combinaisons que les options. Le repli « Variant / Default » compte toujours
+     * toutes les combinaisons.
+     *
+     * @param object     $dolProduct         Dolibarr product
+     * @param array|null $restrictToChildIds Ids Dolibarr des déclinaisons retenues (entiers) ; null = aucune restriction
      * @return array Array of product options
      */
-    protected function getProductOptions($dolProduct)
+    protected function getProductOptions($dolProduct, ?array $restrictToChildIds = null)
     {
+        // 2.6.11 : drapeau propre à CET appel (jamais hérité d'un produit précédent traité par la même instance).
+        $this->optionsLostToRestriction = false;
+
         // On travaille uniquement avec des objets Product
         $productId = $dolProduct->id;
 
         $this->log("Getting product options for product: " . $dolProduct->ref . " (ID: " . $productId . ")", LOG_DEBUG);
+
+        // Filtre 2.6.11 : ids castés en entier (aucune valeur dynamique non typée dans le SQL), dédoublonnés ; liste vide = null.
+        // Ids <= 0 écartés (jamais `IN (0)`) ; liste vide, avant ou après ce tri = aucune restriction (comportement historique).
+        $childFilterSql = '';
+        if ($restrictToChildIds !== null) {
+            $childIds = array_values(array_unique(array_filter(array_map('intval', $restrictToChildIds), function ($childId) {
+                return $childId > 0;
+            })));
+            if (!empty($childIds)) {
+                $childFilterSql = " AND pac.fk_product_child IN (" . implode(',', $childIds) . ")";
+            }
+        }
 
         $sql = "SELECT DISTINCT pa.rowid, pa.ref, pa.label
                 FROM " . MAIN_DB_PREFIX . "product_attribute pa
                 INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_value pav ON pav.fk_product_attribute = pa.rowid
                 INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_combination2val pac2v ON pac2v.fk_prod_attr_val = pav.rowid
                 INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_combination pac ON pac2v.fk_prod_combination = pac.rowid
-                WHERE pac.fk_product_parent = ?
+                WHERE pac.fk_product_parent = ?" . $childFilterSql . "
                 ORDER BY pa.label, pa.rowid";
 
         $result = SqlUtils::executeQuery($this->db, $sql, "getting product options", true, [(int)$productId]);
@@ -7717,7 +8920,7 @@ class ImportProducts extends CommonObject
                         INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_combination2val pac2v ON pac2v.fk_prod_attr_val = pav.rowid
                         INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_combination pac ON pac2v.fk_prod_combination = pac.rowid
                         WHERE pav.fk_product_attribute = ?
-                        AND pac.fk_product_parent = ?";
+                        AND pac.fk_product_parent = ?" . $childFilterSql;
 
             $result_values = SqlUtils::executeQuery($this->db,
                 $sql_values,
@@ -7753,7 +8956,7 @@ class ImportProducts extends CommonObject
                 FROM " . MAIN_DB_PREFIX . "product_attribute_combination pac
                 INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_combination2val pac2v ON pac2v.fk_prod_combination = pac.rowid
                 INNER JOIN " . MAIN_DB_PREFIX . "product_attribute_value pav ON pav.rowid = pac2v.fk_prod_attr_val
-                WHERE pac.fk_product_parent = ?";
+                WHERE pac.fk_product_parent = ?" . $childFilterSql;
         $resultCombinations = SqlUtils::executeQuery($this->db, $sqlCombinations, "getting variant attribute sets", true, [(int)$productId]);
         $variantAttributeSets = [];
         while ($combination = $this->db->fetch_object($resultCombinations)) {
@@ -7777,7 +8980,12 @@ class ImportProducts extends CommonObject
             $sql = "SELECT COUNT(*) as count FROM " . MAIN_DB_PREFIX . "product_attribute_combination
                     WHERE fk_product_parent = ?";
             $result = SqlUtils::executeQuery($this->db, $sql, "counting product variants", true, [(int)$productId]);
-            if ($result && ($obj = $this->db->fetch_object($result)) && $obj->count > 0) {
+            if ($result && ($obj = $this->db->fetch_object($result)) && $obj->count > 0 && $childFilterSql !== '') {
+                // Restriction active : les déclinaisons retenues n'ont aucune combinaison alors que le parent en a. Pas d'option
+                // fictive (elle remplacerait les vraies options d'un produit déjà en ligne) : options vides + drapeau, l'appelant décide.
+                $this->optionsLostToRestriction = true;
+                $this->log("getProductOptions - produit " . $dolProduct->ref . " : aucune combinaison pour les déclinaisons retenues", LOG_WARNING);
+            } elseif ($result && $obj && $obj->count > 0) {
                 $this->log("No options found but product has variants . Creating default option .", LOG_WARNING);
                 $options[] = [
                     'name' =>  'Variant',
@@ -7810,14 +9018,43 @@ class ImportProducts extends CommonObject
     {
         $partition = ['sellable' => [], 'offSale' => []];
         foreach ($variants as $variant) {
-            $sellStatus = isset($variant->status) ? $variant->status : ($variant->tosell ?? null);
-            if ($sellStatus !== null && $sellStatus !== '' && ($sellStatus == 0 || $sellStatus === '0')) {
+            if (self::isVariantOffSale($variant)) {
                 $partition['offSale'][] = $variant;
             } else {
                 $partition['sellable'][] = $variant;
             }
         }
         return $partition;
+    }
+
+    /**
+     * Prédicat UNIQUE « déclinaison hors vente » (2.6.11, story variantes-retirees-mapping-jamais-nettoye-ids-reutilises, F2).
+     *
+     * Product::fetch() renseigne `status` et ne renseigne jamais `tosell` (propriété laissée nulle) : un test sur `->tosell` seul ne
+     * détecte rien sur un vrai objet Product. La règle est donc celle de la partition : `status` s'il est renseigné, sinon `tosell` ;
+     * hors vente ⇔ valeur non nulle, non vide et égale à 0 (`0`, `'0'`). Nulle ou vide = EN vente. Tous les chemins qui écartent les
+     * déclinaisons hors vente (envoi de stock, non-appariés, images, balayage des médias obsolètes) passent par ici.
+     *
+     * @param object $variant Déclinaison (objet Product, ligne SQL ou double)
+     * @return bool Vrai si la déclinaison est hors vente
+     * @since 2.6.11
+     */
+    public static function isVariantOffSale($variant)
+    {
+        $sellStatus = self::getVariantSellStatus($variant);
+        return $sellStatus !== null && $sellStatus !== '' && ($sellStatus == 0 || $sellStatus === '0');
+    }
+
+    /**
+     * Valeur brute de l'état de vente d'une déclinaison : `status` s'il est renseigné, sinon `tosell`, sinon null. Seule source de la règle (prédicat et journal).
+     *
+     * @param object $variant Déclinaison (objet Product, ligne SQL ou double)
+     * @return mixed
+     * @since 2.6.11
+     */
+    public static function getVariantSellStatus($variant)
+    {
+        return isset($variant->status) ? $variant->status : ($variant->tosell ?? null);
     }
 
     /**
@@ -8966,7 +10203,7 @@ class ImportProducts extends CommonObject
      *                                   (Story 57-7) — conservé pour rétro-compatibilité de signature
      * @param object|null $product Dolibarr product — requis pour la branche 'product' (Story 57-2)
      * @return array|null Image data with content, mime_type, size, filename
-     * @version     2.6.9
+     * @version     2.6.10
      * @since 2.0.33
      */
     protected function getImageContent($image, $modulepart = 'product', $originalFile = null, $product = null)
@@ -9216,7 +10453,7 @@ class ImportProducts extends CommonObject
      *                                  fournit l'entité à utiliser pour résoudre
      *                                  `multidir_output`, à la place de l'entité contextuelle
      * @return array|null Image data with content, mime_type, size, filename or null on failure
-     * @version     2.6.9
+     * @version     2.6.10
      * @since 2.1.6
      */
     private function getImageContentFromDisk($image, $modulepart = 'product', $originalFile = null, $product = null)
@@ -9622,6 +10859,10 @@ class ImportProducts extends CommonObject
             $compositeHash,
             (int)$imageCount
         ]);
+        if ($result === false) {
+            // Portage 2.6.11 (review R1, Blind M4) : l'échec n'est plus muet. Le hash n'étant pas écrit, le cycle suivant réévalue le produit (aucune perte, un contrôle de plus).
+            $this->log("ImportProducts::updateStoredCompositeHash - hash composite des images NON écrit pour le produit #" . (int) $productId . " (requête en échec) : le produit sera réévalué au prochain cycle.", LOG_ERR);
+        }
         return ($result !== false);
     }
 
@@ -9641,11 +10882,34 @@ class ImportProducts extends CommonObject
      *
      * @param string|null $rawJson Valeur brute de la colonne (NULL/vide sur une ligne pas encore
      *                             alimentée par cette story, ou avant la migration)
-     * @return array{hash: ?string, ids: string[], media_fp: array<string,string>, linked_hash: ?string, attempts: ?array, pending_delete: string[], pending_cycles: int, adopt_attempts: int, resend_done: bool, adopt_deferrals: int, absent: string[], absent_pending: string[], resend_attempts: int, resend_partial: bool, fail: array<string,int>}
+     * 2.7.0 (ordre des images propagé à Shopify) : deux clés optionnelles s'ajoutent, `order` (liste ORDONNÉE de
+     * `{"h": empreinte, "m": gid du média}`, l'ordre canonique réellement appliqué à Shopify) et `order_applied`
+     * (booléen : le réordonnancement a-t-il été accepté). Décodage TOLÉRANT : un JSON ancien (sans `order`), une
+     * liste mal formée (entrée non tableau, `h`/`m` vides ou non textuels, empreinte en double) ou un `order` non
+     * liste donnent `order` = null, jamais une exception ni une liste partielle. `order_applied` n'est vrai que si la
+     * clé vaut exactement `true` (clé absente avec un `order` présent = réordonnancement à refaire, sans danger).
+     *
+     * `order_candidate` (2.7.0, review) : {hash, pairs} des médias d'un lot créé mais pas confirmé complet (création incomplète),
+     * pour qu'un cycle ultérieur qui le trouve READY puisse le promouvoir en `order` au lieu de renvoyer encore.
+     *
+     * `order_resend_attempts` (entier >= 0, 2.7.0 re-review) : renvois dus à l'ordre tentés sans succès pour ce hash ; `inflight_since`
+     * (horodatage Unix, ou null) : premier report du produit parce qu'un média déjà créé n'est ni READY ni FAILED (ou parce que la lecture
+     * des médias Shopify est partielle). `creation_attempts` (entier >= 0, re-review 3) : créations de médias sans succès intégral pour
+     * CE hash, tous chemins confondus ; `partial_read_since` : premier report pour lecture PARTIELLE des médias Shopify (horloge distincte de
+     * `inflight_since`, pour qu'un horodatage ancien d'une lecture partielle ne fasse pas expirer un lot en vol). `creation_attempt_at` (horodatage
+     * Unix, re-review 4) : dernière tentative de création sans succès intégral, base de la décroissance du plafond. `creation_attempts_total`
+     * (entier >= 0, re-review 5) : cumul des tentatives pour CE hash, que la décroissance ne remet pas à zéro (borne absolue). Absents ou
+     * invalides : 0 / null.
+     *
+     * 2.6.9 (hotfix, report dans 2.7.0) : clés OPTIONNELLES de la réconciliation « variante - média » et de l'adoption par contenu, toutes
+     * exposées par ce décodeur (protocole d'état unique, amendement A2) : `media_fp`, `linked_hash`, `attempts`, `pending_delete`, `pending_cycles`,
+     * `adopt_attempts`, `resend_done`, `adopt_deferrals`, `absent`, `absent_pending`, `resend_attempts`, `resend_partial`, `fail`.
+     *
+     * @return array{hash: ?string, ids: string[], order: ?array, order_applied: bool, order_candidate: ?array, order_resend_attempts: int, inflight_since: ?int, creation_attempts: int, partial_read_since: ?int, creation_attempt_at: ?int, creation_attempts_total: int, write_token: ?string, media_fp: array<string,string>, linked_hash: ?string, attempts: ?array, pending_delete: string[], pending_cycles: int, adopt_attempts: int, resend_done: bool, adopt_deferrals: int, absent: string[], absent_pending: string[], resend_attempts: int, resend_partial: bool, fail: array<string,int>, force_resend: bool, budget_deferrals: int, variant_media_restore: array, partial_deferrals: int, throttled_deferrals: int, absent_deferrals: int}
      */
     private function decodeKnownModuleMediaIds($rawJson)
     {
-        $empty = ['hash' => null, 'ids' => [], 'media_fp' => [], 'linked_hash' => null, 'attempts' => null, 'pending_delete' => [], 'pending_cycles' => 0, 'adopt_attempts' => 0, 'resend_done' => false, 'adopt_deferrals' => 0, 'absent' => [], 'absent_pending' => [], 'resend_attempts' => 0, 'resend_partial' => false, 'fail' => []];
+        $empty = ['hash' => null, 'ids' => [], 'order' => null, 'order_applied' => false, 'order_candidate' => null, 'order_resend_attempts' => 0, 'inflight_since' => null, 'creation_attempts' => 0, 'partial_read_since' => null, 'creation_attempt_at' => null, 'creation_attempts_total' => 0, 'write_token' => null, 'media_fp' => [], 'linked_hash' => null, 'attempts' => null, 'pending_delete' => [], 'pending_cycles' => 0, 'adopt_attempts' => 0, 'resend_done' => false, 'adopt_deferrals' => 0, 'absent' => [], 'absent_pending' => [], 'resend_attempts' => 0, 'resend_partial' => false, 'fail' => [], 'force_resend' => false, 'budget_deferrals' => 0, 'variant_media_restore' => [], 'partial_deferrals' => 0, 'throttled_deferrals' => 0, 'absent_deferrals' => 0];
         if (empty($rawJson)) {
             return $empty;
         }
@@ -9657,6 +10921,39 @@ class ImportProducts extends CommonObject
             return is_string($v) && $v !== '';
         }));
         $hash = (isset($decoded['hash']) && is_string($decoded['hash']) && $decoded['hash'] !== '') ? $decoded['hash'] : null;
+
+        $order = $this->decodeOrderPairs(isset($decoded['order']) ? $decoded['order'] : null);
+        $orderApplied = ($order !== null && isset($decoded['order_applied']) && $decoded['order_applied'] === true);
+
+        // `order_candidate` : paires (empreinte -> média) d'un lot créé mais jamais confirmé complet, liées au hash composite
+        // auquel il correspond. Tolérant comme `order` : une forme douteuse donne null.
+        $orderCandidate = null;
+        if (isset($decoded['order_candidate']) && is_array($decoded['order_candidate'])) {
+            $candidateHash = isset($decoded['order_candidate']['hash']) ? $decoded['order_candidate']['hash'] : null;
+            $candidatePairs = $this->decodeOrderPairs(isset($decoded['order_candidate']['pairs']) ? $decoded['order_candidate']['pairs'] : null);
+            if (is_string($candidateHash) && $candidateHash !== '' && $candidatePairs !== null) {
+                $orderCandidate = ['hash' => $candidateHash, 'pairs' => $candidatePairs];
+            }
+        }
+
+        $resendAttempts = (isset($decoded['order_resend_attempts']) && is_int($decoded['order_resend_attempts']) && $decoded['order_resend_attempts'] > 0)
+            ? $decoded['order_resend_attempts'] : 0;
+        $inFlightSince = (isset($decoded['inflight_since']) && is_int($decoded['inflight_since']) && $decoded['inflight_since'] > 0)
+            ? $decoded['inflight_since'] : null;
+
+        $partialReadSince = (isset($decoded['partial_read_since']) && is_int($decoded['partial_read_since']) && $decoded['partial_read_since'] > 0)
+            ? $decoded['partial_read_since'] : null;
+        $creationAttempts = (isset($decoded['creation_attempts']) && is_int($decoded['creation_attempts']) && $decoded['creation_attempts'] > 0)
+            ? $decoded['creation_attempts'] : 0;
+
+        $creationAttemptAt = (isset($decoded['creation_attempt_at']) && is_int($decoded['creation_attempt_at']) && $decoded['creation_attempt_at'] > 0)
+            ? $decoded['creation_attempt_at'] : null;
+
+        $creationAttemptsTotal = (isset($decoded['creation_attempts_total']) && is_int($decoded['creation_attempts_total']) && $decoded['creation_attempts_total'] > 0)
+            ? $decoded['creation_attempts_total'] : 0;
+
+        // Re-review 11 : jeton de l'écriture de création (identifiant unique du cycle qui a écrit l'état), absent des JSON d'avant ce lot.
+        $writeToken = (isset($decoded['write_token']) && is_string($decoded['write_token']) && $decoded['write_token'] !== '') ? $decoded['write_token'] : null;
 
         // 2.6.9 : clés OPTIONNELLES de la réconciliation « variante - média » ; absentes = comportement antérieur, clés inconnues ignorées.
         // `media_fp` : [id média (nu dans le JSON, rendu en gid complet) => empreinte SHA-256 du contenu de l'image] ;
@@ -9675,6 +10972,21 @@ class ImportProducts extends CommonObject
             && isset($decoded['variants_link_attempts']['h']) && is_string($decoded['variants_link_attempts']['h'])
             && isset($decoded['variants_link_attempts']['n']) && is_numeric($decoded['variants_link_attempts']['n'])) {
             $attempts = array('h' => $decoded['variants_link_attempts']['h'], 'n' => (int) $decoded['variants_link_attempts']['n']);
+            // 2.7.0 (review R1) : `p` = passes CONSÉCUTIVES de repassage prioritaire sans aboutir (VARIANT_MEDIA_PRIORITY_MAX_PASSES) ; absent = 0.
+            if (isset($decoded['variants_link_attempts']['p']) && is_numeric($decoded['variants_link_attempts']['p']) && (int) $decoded['variants_link_attempts']['p'] > 0) {
+                $attempts['p'] = (int) $decoded['variants_link_attempts']['p'];
+            }
+            // 2.7.0 (R4, Blind M3) : `o` = horodatage de la dernière passe de réparation seule qui n'a émis AUCUNE association à cause d'un id de variante obsolète ; absent = 0.
+            if (isset($decoded['variants_link_attempts']['o']) && is_numeric($decoded['variants_link_attempts']['o']) && (int) $decoded['variants_link_attempts']['o'] > 0) {
+                $attempts['o'] = (int) $decoded['variants_link_attempts']['o'];
+            }
+            // 2.6.11 (review R2 puis R3 du lot 4 ; ADAPTE) : `e` = horodatage de la dernière observation d'une variante VIDE (garde la priorité de repassage face aux silences) ;
+            // `t` = passes silencieuses consécutives du produit (API muette, THROTTLED sans émission, échec de transport) ; `s` = horodatage de la dernière (début du repos) ; absents = 0.
+            foreach (array('e', 't', 's') as $extraAttemptKey) {
+                if (isset($decoded['variants_link_attempts'][$extraAttemptKey]) && is_numeric($decoded['variants_link_attempts'][$extraAttemptKey]) && (int) $decoded['variants_link_attempts'][$extraAttemptKey] > 0) {
+                    $attempts[$extraAttemptKey] = (int) $decoded['variants_link_attempts'][$extraAttemptKey];
+                }
+            }
         }
         // `media_pending_delete` : anciens médias du module GARDÉS parce qu'une variante y était encore liée alors que l'association vers
         // le nouveau média n'était pas confirmée (une variante qui avait une image n'en est jamais privée par la synchro) ; supprimés
@@ -9714,7 +11026,7 @@ class ImportProducts extends CommonObject
                 }
             }
         }
-        $resendAttempts = (isset($decoded['resend_attempts']) && is_numeric($decoded['resend_attempts'])) ? max(0, (int) $decoded['resend_attempts']) : 0;
+        $variantResendAttempts = (isset($decoded['resend_attempts']) && is_numeric($decoded['resend_attempts'])) ? max(0, (int) $decoded['resend_attempts']) : 0;
         $resendPartial = !empty($decoded['resend_partial']);
         // `fp_fail` : {id média nu => nombre d'échecs RÉELS de son adoption} (3e lot) : ordonne les candidats (jamais-échoués d'abord) et exclut
         // un id à IMAGE_ADOPTION_MAX_ATTEMPTS échecs (lui seul, pas le lot). Effacé par l'adoption de cet id, par la création et par « Forcer ».
@@ -9726,7 +11038,270 @@ class ImportProducts extends CommonObject
                 }
             }
         }
-        return ['hash' => $hash, 'ids' => $ids, 'media_fp' => $mediaFp, 'linked_hash' => $linkedHash, 'attempts' => $attempts, 'pending_delete' => array_values(array_unique($pendingDelete)), 'pending_cycles' => $pendingCycles, 'adopt_attempts' => $adoptAttempts, 'resend_done' => $resendDone, 'adopt_deferrals' => $adoptDeferrals, 'absent' => array_values(array_unique($absent)), 'absent_pending' => array_values(array_unique($absentPending)), 'resend_attempts' => $resendAttempts, 'resend_partial' => $resendPartial, 'fail' => $failures];
+        // 2.7.0 (story variante-image-p8) : `variant_media_restore` = restaurations d'image dues (variante recréée par productSet), liste bornée ; entrée douteuse ignorée.
+        $variantMediaRestore = self::decodeVariantMediaRestoreEntries(isset($decoded['variant_media_restore']) ? $decoded['variant_media_restore'] : null);
+        return ['hash' => $hash, 'ids' => $ids, 'order' => $order, 'order_applied' => $orderApplied, 'order_candidate' => $orderCandidate,
+            'order_resend_attempts' => $resendAttempts, 'inflight_since' => $inFlightSince, 'creation_attempts' => $creationAttempts,
+            'partial_read_since' => $partialReadSince, 'creation_attempt_at' => $creationAttemptAt, 'creation_attempts_total' => $creationAttemptsTotal, 'write_token' => $writeToken,
+            'media_fp' => $mediaFp, 'linked_hash' => $linkedHash, 'attempts' => $attempts, 'pending_delete' => array_values(array_unique($pendingDelete)), 'pending_cycles' => $pendingCycles,
+            'adopt_attempts' => $adoptAttempts, 'resend_done' => $resendDone, 'adopt_deferrals' => $adoptDeferrals, 'absent' => array_values(array_unique($absent)), 'absent_pending' => array_values(array_unique($absentPending)),
+            'resend_attempts' => $variantResendAttempts, 'resend_partial' => $resendPartial, 'fail' => $failures,
+            'force_resend' => !empty($decoded['force_resend']), 'budget_deferrals' => (isset($decoded['fp_budget_deferrals']) && is_numeric($decoded['fp_budget_deferrals'])) ? max(0, (int) $decoded['fp_budget_deferrals']) : 0,
+            'variant_media_restore' => $variantMediaRestore,
+            // 2.6.11 (review R1 du balayage) : refus persistant du balayage {s, t, c}, ou null
+            'sweep_refusal' => (isset($decoded['sweep_refusal']) && is_array($decoded['sweep_refusal']) && isset($decoded['sweep_refusal']['s'], $decoded['sweep_refusal']['t'])
+                && is_string($decoded['sweep_refusal']['s']) && is_numeric($decoded['sweep_refusal']['t']))
+                ? array('s' => $decoded['sweep_refusal']['s'], 't' => (int) $decoded['sweep_refusal']['t'], 'c' => (isset($decoded['sweep_refusal']['c']) && is_scalar($decoded['sweep_refusal']['c'])) ? (string) $decoded['sweep_refusal']['c'] : '')
+                    + ((isset($decoded['sweep_refusal']['m']) && $decoded['sweep_refusal']['m'] === 'q') ? array('m' => 'q') : array())
+                    + ((isset($decoded['sweep_refusal']['d']) && is_string($decoded['sweep_refusal']['d'])) ? array('d' => $decoded['sweep_refusal']['d']) : array())
+                : null,
+            // Portage 2.6.11 (review R2, Blind M1 / Edge M1 ; ADAPTE) : reports CONSÉCUTIFS pour lecture TRONQUÉE des médias Shopify (borne IMAGE_PARTIAL_READ_MAX_DEFERRALS)
+            'partial_deferrals' => (isset($decoded['partial_read_deferrals']) && is_numeric($decoded['partial_read_deferrals'])) ? max(0, (int) $decoded['partial_read_deferrals']) : 0,
+            // Review R2 (Blind H1 = Edge E2, Edge E7, Edge R2-E3) : compteurs SÉPARÉS : reports dus au débit, report « produit absent »
+            'throttled_deferrals' => (isset($decoded['partial_read_throttled']) && is_numeric($decoded['partial_read_throttled'])) ? max(0, (int) $decoded['partial_read_throttled']) : 0,
+            'absent_deferrals' => (isset($decoded['product_absent_deferrals']) && is_numeric($decoded['product_absent_deferrals'])) ? max(0, (int) $decoded['product_absent_deferrals']) : 0];
+    }
+
+    /**
+     * Décode la liste `variant_media_restore` : chaque entrée `{sku, oldVariantId, mediaGid, attempts?}` ; une entrée douteuse (non tableau,
+     * identifiants non textuels ou vides) est ignorée, jamais une liste devinée. Garde-fou : VARIANT_MEDIA_RESTORE_MAX_ENTRIES entrées au plus (l'écrivain a déjà borné la liste en octets).
+     *
+     * @param mixed $raw Valeur décodée du JSON
+     * @return array<int,array{sku:string,oldVariantId:string,mediaGid:string,attempts:int}>
+     * @since 2.7.0
+     */
+    private static function decodeVariantMediaRestoreEntries($raw)
+    {
+        $entries = array();
+        if (!is_array($raw)) {
+            return $entries;
+        }
+        foreach ($raw as $rawEntry) {
+            if (!is_array($rawEntry) || count($entries) >= self::VARIANT_MEDIA_RESTORE_MAX_ENTRIES) {
+                continue;
+            }
+            $oldVariantId = isset($rawEntry['oldVariantId']) && (is_string($rawEntry['oldVariantId']) || is_int($rawEntry['oldVariantId'])) ? str_replace('gid://shopify/ProductVariant/', '', (string) $rawEntry['oldVariantId']) : '';
+            $mediaGid = isset($rawEntry['mediaGid']) && is_string($rawEntry['mediaGid']) ? $rawEntry['mediaGid'] : '';
+            if ($mediaGid === '' || $oldVariantId === '' || !isset($rawEntry['sku']) || !is_string($rawEntry['sku'])) {
+                continue;
+            }
+            $entries[] = array(
+                'sku' => $rawEntry['sku'],
+                'oldVariantId' => $oldVariantId,
+                'mediaGid' => (strpos($mediaGid, 'gid://') === 0) ? $mediaGid : 'gid://shopify/MediaImage/' . $mediaGid,
+                'attempts' => (isset($rawEntry['attempts']) && is_numeric($rawEntry['attempts']) && (int) $rawEntry['attempts'] > 0) ? (int) $rawEntry['attempts'] : 0,
+            );
+            // `idle` = passes SANS avancement (variante hors vente, aucun successeur, média pas READY) et `at` = date (secondes) de la dernière : bornent le repassage
+            // (priorité retirée, lecture espacée), jamais l'abandon de l'entrée. Écrits seulement s'ils sont positifs (une entrée sans eux reste identique).
+            $lastIndex = count($entries) - 1;
+            if (isset($rawEntry['idle']) && is_numeric($rawEntry['idle']) && (int) $rawEntry['idle'] > 0) {
+                $entries[$lastIndex]['idle'] = (int) $rawEntry['idle'];
+            }
+            if (isset($rawEntry['at']) && is_numeric($rawEntry['at']) && (int) $rawEntry['at'] > 0) {
+                $entries[$lastIndex]['at'] = (int) $rawEntry['at'];
+            }
+        }
+        return $entries;
+    }
+
+    /**
+     * Décode une liste ordonnée de paires `{"h": empreinte, "m": gid}` (2.7.0). Une seule entrée douteuse (non tableau, `h`/`m`
+     * vides ou non textuels, empreinte OU média en double) invalide TOUTE la liste : jamais une liste partielle.
+     *
+     * @param mixed $raw Valeur décodée du JSON
+     * @return array<int,array{h:string,m:string}>|null null si absente, vide ou malformée
+     * @since 2.7.0
+     */
+    private function decodeOrderPairs($raw)
+    {
+        if (!is_array($raw) || empty($raw)) {
+            return null;
+        }
+        $pairs = [];
+        $seenHashes = [];
+        $seenMedia = [];
+        foreach ($raw as $entry) {
+            if (
+                !is_array($entry)
+                || !isset($entry['h']) || !is_string($entry['h']) || $entry['h'] === ''
+                || !isset($entry['m']) || !is_string($entry['m']) || $entry['m'] === ''
+                || isset($seenHashes[$entry['h']])
+                || isset($seenMedia[$entry['m']])
+            ) {
+                return null;
+            }
+            $seenHashes[$entry['h']] = true;
+            $seenMedia[$entry['m']] = true;
+            $pairs[] = ['h' => $entry['h'], 'm' => $entry['m']];
+        }
+        return $pairs;
+    }
+
+    /**
+     * Ordre canonique UNIQUE des médias d'un produit (2.7.0, D1) — utilisé par l'étape 7 du chemin de création, par la
+     * comparaison de la branche « hash identique » et par le réordonnancement seul : trois lecteurs de la même
+     * séquence, jamais trois calculs qui divergeraient.
+     *
+     * `$orderedHashes` est la liste des empreintes d'images UNIQUES dans l'ordre de deduplicateImages() : images du
+     * parent d'abord (ordre Dolibarr `position, nom`), puis celles des déclinaisons groupées par déclinaison dans
+     * l'ordre des déclinaisons (triées par rowid, D2), chaque empreinte une seule fois (première occurrence). Une
+     * empreinte sans média connu (création partielle) est ignorée. Les médias « autres » (non créés par le module,
+     * ajoutés à la main) suivent, dans l'ordre fourni, sans doublon.
+     *
+     * @param string[]             $orderedHashes  Empreintes uniques, dans l'ordre canonique
+     * @param array<string,string> $hashToMediaId  empreinte => gid du média Shopify correspondant
+     * @param string[]             $otherMediaIds  Médias à placer après ceux du module, dans leur ordre actuel
+     * @return array{order: array<int,array{h:string,m:string}>, mediaIds: string[]}
+     * @since 2.7.0
+     */
+    private function buildCanonicalMediaOrder(array $orderedHashes, array $hashToMediaId, array $otherMediaIds)
+    {
+        $order = [];
+        $mediaIds = [];
+        $seenHashes = [];
+        foreach ($orderedHashes as $hash) {
+            if (isset($seenHashes[$hash]) || !isset($hashToMediaId[$hash]) || $hashToMediaId[$hash] === '') {
+                continue;
+            }
+            $seenHashes[$hash] = true;
+            $order[] = ['h' => $hash, 'm' => $hashToMediaId[$hash]];
+            $mediaIds[] = $hashToMediaId[$hash];
+        }
+        foreach ($otherMediaIds as $otherMediaId) {
+            if (!in_array($otherMediaId, $mediaIds, true)) {
+                $mediaIds[] = $otherMediaId;
+            }
+        }
+        return ['order' => $order, 'mediaIds' => $mediaIds];
+    }
+
+    /**
+     * Décide, pour un produit dont le hash composite est inchangé, ce que doit devenir l'ORDRE des médias (2.7.0).
+     *
+     * Le hash composite trie les empreintes avant de les concaténer : un changement d'ordre seul le laisse identique,
+     * c'est pourquoi la séquence est comparée ICI, à la correspondance ordonnée `order` enregistrée à la dernière
+     * création/réordonnancement réussi.
+     *
+     * Verdicts : 'skip' (rien à faire), 'reorder' (même contenu, autre séquence ou réordonnancement en attente :
+     * `mediaIds`/`order` rendus), 'resend' (correspondance absente ou périmée : renvoi complet forcé),
+     * 'indeterminate' (médias Shopify illisibles : aucune action, on ne détruit rien sur une lecture vide).
+     *
+     * @param string               $shopifyProductId  Produit Shopify
+     * @param array                $provenance        Retour de decodeKnownModuleMediaIds()
+     * @param string[]             $canonicalHashes   Empreintes uniques dans l'ordre canonique courant
+     * `kind` (verdict 'resend') : 'absent' (correspondance absente/illisible : premier passage) ou 'stale' (périmée).
+     * `alreadyInOrder` (verdict 'reorder', 2.6.11) : l'ordre réel est déjà conforme, seul `order_applied` est à écrire (aucune mutation).
+     *
+     * @return array{action: string, reason: string, kind?: string, alreadyInOrder?: bool, order?: array, mediaIds?: string[]}
+     * @since 2.7.0
+     */
+    protected function evaluateImageOrderState($shopifyProductId, array $provenance, array $canonicalHashes)
+    {
+        $storedOrder = $provenance['order'];
+        if ($storedOrder === null) {
+            return $this->capOrderResend(['action' => 'resend', 'kind' => 'absent', 'reason' => 'correspondance ordonnée absente ou illisible'], $provenance);
+        }
+
+        $storedHashes = array_map(function ($entry) {
+            return $entry['h'];
+        }, $storedOrder);
+        $storedSorted = $storedHashes;
+        $canonicalSorted = array_values(array_unique($canonicalHashes));
+        sort($storedSorted);
+        sort($canonicalSorted);
+        if ($storedSorted !== $canonicalSorted) {
+            return $this->capOrderResend(['action' => 'resend', 'kind' => 'stale', 'reason' => "l'ensemble des empreintes enregistrées diffère de celui des images courantes"], $provenance);
+        }
+
+        $shopifyImages = $this->shopifyApi->getProductImages($shopifyProductId);
+        if (empty($shopifyImages) || !is_array($shopifyImages)) {
+            return ['action' => 'indeterminate', 'reason' => 'médias image Shopify illisibles (liste vide)'];
+        }
+        // Lecture PARTIELLE (échec de pagination, plus de 50 médias) : un média « absent » de cette liste n'est peut-être qu'à la page
+        // qu'on n'a pas lue. Conclure « périmé » provoquerait un renvoi complet destructif : verdict indéterminé, aucune action.
+        if ($this->shopifyApi->wasLastProductImagesReadPartial()) {
+            return ['action' => 'indeterminate', 'reason' => 'lecture partielle des médias image Shopify (pagination interrompue)'];
+        }
+        $shopifyMediaIds = [];
+        foreach ($shopifyImages as $shopifyImage) {
+            $shopifyMediaIds[] = $shopifyImage->id;
+        }
+        $hashToMediaId = [];
+        foreach ($storedOrder as $entry) {
+            if (!in_array($entry['m'], $shopifyMediaIds, true)) {
+                return $this->capOrderResend(['action' => 'resend', 'kind' => 'stale', 'reason' => 'le média ' . $entry['m'] . ' enregistré n\'existe plus côté Shopify'], $provenance);
+            }
+            $hashToMediaId[$entry['h']] = $entry['m'];
+        }
+
+        $sequenceUnchanged = ($storedHashes === array_values(array_unique($canonicalHashes)));
+
+        // Écart entre l'ordre RÉEL chez Shopify et la séquence attendue (réordonnancement accepté mais échoué en asynchrone, ou
+        // réordonné à la main côté Shopify) : position relative des médias du module dans la liste triée POSITION. Dolibarr fait foi,
+        // l'ordre est réaligné par UNE mutation, jamais par un renvoi.
+        // Portage 2.6.11 (review R1, Blind M3 = Edge E4 ; ADAPTE) : l'écart est calculé AUSSI quand `order_applied` est faux (réordonnancement en attente, ou ordre dérivé A13 d'un état 2.6.9) :
+        // un ordre réel déjà conforme n'appelle AUCUNE mutation (voir `alreadyInOrder`), seulement l'écriture de `order_applied`.
+        $shopifyOrderMatches = true;
+        if ($sequenceUnchanged) {
+            $expectedMediaSequence = array_values($hashToMediaId);   // ordre de `order` (hashToMediaId est rempli dans l'ordre stocké)
+            $actualMediaSequence = array_values(array_filter($shopifyMediaIds, function ($mediaId) use ($expectedMediaSequence) {
+                return in_array($mediaId, $expectedMediaSequence, true);
+            }));
+            $shopifyOrderMatches = ($actualMediaSequence === $expectedMediaSequence);
+        }
+
+        if ($sequenceUnchanged && $provenance['order_applied'] && $shopifyOrderMatches) {
+            return ['action' => 'skip', 'reason' => 'séquence identique, réordonnancement appliqué'];
+        }
+
+        $others = array_values(array_diff($shopifyMediaIds, array_values($hashToMediaId)));
+        $canonical = $this->buildCanonicalMediaOrder($canonicalHashes, $hashToMediaId, $others);
+        if ($sequenceUnchanged && !$provenance['order_applied'] && $shopifyOrderMatches) {
+            // Séquence inchangée, ordre réel DÉJÀ conforme, mais `order_applied` faux : aucune mutation (Shopify peut ne pas rendre de `job` pour un réordonnancement sans effet,
+            // ce qui ferait refaire la mutation à chaque cycle) ; seul l'état est réécrit avec `order_applied` = vrai.
+            return [
+                'action' => 'reorder',
+                'reason' => "ordre réel chez Shopify déjà conforme (réordonnancement en attente ou ordre dérivé) : état mis à jour sans mutation",
+                'alreadyInOrder' => true,
+                'order' => $canonical['order'],
+                'mediaIds' => $canonical['mediaIds'],
+            ];
+        }
+        if (!$sequenceUnchanged) {
+            $reorderReason = 'ordre des images modifié';
+        } elseif (!$provenance['order_applied']) {
+            $reorderReason = 'réordonnancement en attente (échec antérieur)';
+        } else {
+            $reorderReason = "ordre réel chez Shopify différent de la séquence attendue (réordonnancement échoué ou modifié à la main)";
+        }
+        return [
+            'action' => 'reorder',
+            'reason' => $reorderReason,
+            'order' => $canonical['order'],
+            'mediaIds' => $canonical['mediaIds'],
+        ];
+    }
+
+    /**
+     * Plafond des renvois dus à l'ORDRE (2.7.0, re-review) : après IMAGE_ORDER_RESEND_MAX_ATTEMPTS renvois sans succès (compteur
+     * `order_resend_attempts` du JSON, remis à zéro au succès et par « Forcer le renvoi complet »), un verdict 'resend' devient 'skip'
+     * (`capped` = true) : sans lui, une image dont l'envoi échoue toujours recréait un lot par cycle, sans jamais rien supprimer.
+     *
+     * @param array $verdict    Verdict 'resend' de evaluateImageOrderState()
+     * @param array $provenance Retour de decodeKnownModuleMediaIds()
+     * @return array Le verdict, ou un verdict 'skip' plafonné
+     * @since 2.7.0
+     */
+    private function capOrderResend(array $verdict, array $provenance)
+    {
+        // A13 : plafond EFFECTIF unique. Le plafond du repli `resend` de 2.6.9 (IMAGE_RESEND_MAX_ATTEMPTS) atteint verrouille aussi le renvoi pour l'ordre :
+        // jamais 2 + 3 renvois cumulés.
+        if ((int) $provenance['order_resend_attempts'] >= self::IMAGE_ORDER_RESEND_MAX_ATTEMPTS
+            || (int) (isset($provenance['resend_attempts']) ? $provenance['resend_attempts'] : 0) >= self::IMAGE_RESEND_MAX_ATTEMPTS) {
+            return ['action' => 'skip', 'capped' => true, 'reason' => 'renvoi pour l\'ordre plafonné après ' . (int) $provenance['order_resend_attempts']
+                . ' tentatives sans succès (' . $verdict['reason'] . ')'];
+        }
+        return $verdict;
     }
 
     /**
@@ -9767,20 +11342,2199 @@ class ImportProducts extends CommonObject
      * @param int         $dolibarrProductId
      * @param int         $entity
      * @param string[]    $mediaIds
+     * 2.7.0 : `$order` (liste ordonnée `{h, m}` de buildCanonicalMediaOrder()) et `$orderApplied` s'écrivent avec le lot.
+     * `$order` = null signifie « clé OMISE », jamais « conserver l'ancienne » (D3) : une création partielle ou un lot
+     * réutilisé dont la correspondance n'est pas connue ne laisse aucune ancienne séquence se faire passer pour
+     * actuelle.
+     *
      * @param string|null $compositeHash Hash composite courant (état des images Dolibarr)
-     * @return void
+     * @param array|null  $order         Correspondance ordonnée à écrire, ou null pour l'omettre
+     * @param bool        $orderApplied  Le réordonnancement a-t-il été accepté par Shopify (ignoré sans `$order`)
+     * @param array|null  $orderCandidate Paires {h, m} des médias d'un lot créé mais pas confirmé complet (création incomplète), écrites
+     *                                    sous `order_candidate` avec le hash composite ; ignorées si `$order` est écrit
+     * @param int         $orderResendAttempts Renvois dus à l'ordre tentés sans succès (2.7.0 re-review) ; 0 = clé omise. Jamais « conserver l'ancien »
+     * @param int         $creationAttempts    Créations de médias sans succès intégral pour ce hash (2.7.0 re-review 3) ; 0 = clé omise, jamais « conserver l'ancien »
+     * @param int|null    $creationAttemptAt   Horodatage de cette tentative (re-review 4, décroissance du plafond) ; omis si `$creationAttempts` vaut 0
+     * @param int         $creationAttemptsTotal Cumul des tentatives pour ce hash (re-review 5, borne absolue) ; 0 = clé omise, jamais « conserver l'ancien »
+     * @param array       $carryKeys     Clés brutes de la famille 2.6.9 à recopier (lot CONSERVÉ : réordonnancement seul, aucune création) ; vide = comportement de création (2.6.9 : le lot est neuf)
+     * @return bool true si l'écriture a été exécutée (re-review 6 : un JSON refusé par la borne ou une requête en échec renvoie false, l'appelant n'en déduit rien)
      */
-    private function saveKnownModuleMediaIds($dolibarrProductId, $entity, array $mediaIds, $compositeHash)
+    private function saveKnownModuleMediaIds($dolibarrProductId, $entity, array $mediaIds, $compositeHash, $order = null, $orderApplied = true, $orderCandidate = null, $orderResendAttempts = 0, $creationAttempts = 0, $creationAttemptAt = null, $creationAttemptsTotal = 0, $writeToken = null, array $carryKeys = array())
     {
         $mediaIds = array_values(array_unique($mediaIds));
         sort($mediaIds);
-        $json = json_encode(['hash' => $compositeHash, 'ids' => $mediaIds]);
+        $restoreKeyUnknown = false;
+        if (!array_key_exists(self::VARIANT_MEDIA_RESTORE_KEY, $carryKeys)) {
+            $storedRestoreKey = $this->readStoredVariantMediaRestoreKey($dolibarrProductId);
+            if ($storedRestoreKey === null) {
+                // Portage 2.6.11 (review R1 Edge M1, puis R2 Blind M2 / Edge L4 ; ADAPTE) : en 2.6.11 AUCUN chemin n'écrit `variant_media_restore` (p8 n'est pas porté) ; refuser
+                // l'écriture laisserait les `ids` du lot qui vient d'être créé non persistés (doublons au cycle suivant), donc on écrit SANS la clé... mais une ligne issue d'une
+                // 2.7.0-dev ou d'un retour arrière PEUT la porter, et l'effacer sur une lecture transitoire perdrait la seule mémoire d'une variante recréée sans image.
+                // Garde CÔTÉ SQL, dans l'UPDATE lui-même (atomique, sans relecture) : la ligne n'est réécrite que si elle ne contient pas `variant_media_restore`.
+                // Cas normal de production (aucun écrivain de la clé) : les `ids` sont persistés ; cas où la clé existe : écriture NON faite, WARNING nominatif.
+                $restoreKeyUnknown = true;
+                $this->log("ImportProducts::saveKnownModuleMediaIds - fk_product=" . (int) $dolibarrProductId
+                    . " : lecture de la clé de restauration impossible, `ids` persistés SANS elle UNIQUEMENT si la ligne ne la porte pas (garde SQL : jamais d'effacement de `variant_media_restore`)", LOG_WARNING);
+            } else {
+                $carryKeys += $storedRestoreKey;
+            }
+        }
+        $payload = $this->buildKnownMediaPayload($mediaIds, $compositeHash, $order, $orderApplied, $orderCandidate, $orderResendAttempts, $creationAttempts, null, null, $creationAttemptAt, $creationAttemptsTotal, $writeToken, $carryKeys);
+        $json = $this->encodeKnownMediaPayloadBounded($payload, $carryKeys, 'saveKnownModuleMediaIds fk_product=' . (int) $dolibarrProductId);
+        if ($json === null) {
+            return false;
+        }
         $sql = $this->buildKnownMediaIdsUpdateSql($dolibarrProductId, $entity);
-        SqlUtils::executeQuery($this->db, $sql, "updating known module media ids", false, [
+        if ($restoreKeyUnknown) {
+            $sql .= " AND (shopify_media_ids IS NULL OR shopify_media_ids NOT LIKE '%variant\\_media\\_restore%')";
+        }
+        $updated = SqlUtils::executeQuery($this->db, $sql, "updating known module media ids", false, [
             $json,
             (int) $dolibarrProductId,
             (int) $entity
         ]);
+        if ($updated === false) {
+            return false;
+        }
+        // Review R2 (Edge L3 ; ADAPTE) : un UPDATE qui n'affecte AUCUNE ligne n'est pas forcément un succès (ligne hors portée de la boutique, ligne provisoire, garde de la clé de restauration).
+        // MySQL rend aussi 0 pour une réécriture à l'identique : on relit alors la ligne et on compare. Lecture impossible : on ne peut pas prouver l'échec, comportement 2.6.9 (succès),
+        // sauf sous la garde de la clé de restauration, où l'on ne peut pas prouver non plus que la clé est absente (échec nommé).
+        if ((int) $this->db->affected_rows($updated) === 0) {
+            $stored = $this->readStoredMediaIdsRawForCompare($dolibarrProductId);
+            if ($stored === false) {
+                if ($restoreKeyUnknown) {
+                    $this->log("ImportProducts::saveKnownModuleMediaIds - fk_product=" . (int) $dolibarrProductId . " : aucune ligne modifiée sous la garde de `variant_media_restore` et relecture impossible : écriture considérée comme NON faite", LOG_WARNING);
+                    return false;
+                }
+                return true;   // écriture non prouvée (aucune ligne modifiée, relecture impossible) : le compteur d'échecs n'est PAS remis à zéro
+            }
+            if (!self::sameMediaStateJson($stored, $json)) {
+                $this->log("ImportProducts::saveKnownModuleMediaIds - fk_product=" . (int) $dolibarrProductId . " : aucune ligne modifiée et la ligne lue diffère du JSON voulu ("
+                    . ($restoreKeyUnknown ? "garde de `variant_media_restore` : la ligne porte déjà cette clé, ou ligne hors portée" : "ligne absente ou hors portée de la boutique") . ") : écriture NON faite", LOG_WARNING);
+                return false;
+            }
+        }
+        $this->clearImageStateWriteFailures($dolibarrProductId);
+        return true;
+    }
+
+    /**
+     * Deux JSON d'état de médias sont-ils équivalents ? (review R3, Blind LOW : comparaison APRÈS décodage, jamais sur les octets : un autre écrivain peut réordonner les clés.)
+     * Les objets sont comparés sans tenir compte de l'ordre de leurs clés, les listes dans leur ordre. JSON illisible d'un côté : comparaison des octets.
+     *
+     * @param string|null $stored JSON relu en base
+     * @param string      $wanted JSON voulu
+     * @return bool
+     * @since 2.6.11
+     */
+    private static function sameMediaStateJson($stored, $wanted)
+    {
+        if ($stored === $wanted) {
+            return true;
+        }
+        $left = is_string($stored) ? json_decode($stored, true) : null;
+        $right = json_decode((string) $wanted, true);
+        if (!is_array($left) || !is_array($right)) {
+            return false;
+        }
+        return self::normalizeMediaStateForCompare($left) === self::normalizeMediaStateForCompare($right);
+    }
+
+    /**
+     * Forme canonique d'un état décodé pour la comparaison : clés des objets triées (récursivement), listes laissées dans leur ordre.
+     *
+     * @param mixed $value Valeur décodée
+     * @return mixed
+     * @since 2.6.11
+     */
+    private static function normalizeMediaStateForCompare($value)
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+        $isList = $value === array() || array_keys($value) === range(0, count($value) - 1);
+        foreach ($value as $key => $child) {
+            $value[$key] = self::normalizeMediaStateForCompare($child);
+        }
+        if (!$isList) {
+            ksort($value);
+        }
+        return $value;
+    }
+
+    /**
+     * Valeur brute de `shopify_media_ids` de la ligne de CETTE boutique (même lecture que le cycle), pour comparer à ce qui vient d'être écrit.
+     *
+     * @param int $dolibarrProductId Ligne porteuse
+     * @return string|null|false false = lecture impossible ; null = ligne absente ou colonne vide
+     * @since 2.6.11
+     */
+    private function readStoredMediaIdsRawForCompare($dolibarrProductId)
+    {
+        try {
+            $result = SqlUtils::executeQuery($this->db, $this->buildImagesProductMappingSelectSql(), "reading stored media ids to confirm a write", false, [(int) $dolibarrProductId]);
+            if (!$result) {
+                return false;
+            }
+            $row = $this->db->fetch_object($result);
+            $this->db->free($result);
+            return (is_object($row) && isset($row->shopify_media_ids)) ? (string) $row->shopify_media_ids : null;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Clé `variant_media_restore` (restaurations d'image dues) lue sur la ligne, à recopier par TOUT écrivain direct de `shopify_media_ids` qui reconstruit le JSON (création ou adoption d'un
+     * lot d'images) : sans elle, l'UPDATE efface la seule mémoire d'une variante recréée sans image (R2, Edge H1). Lue ICI, dans l'écrivain, et non à chaque site d'appel : le corps de
+     * syncProductAllImages() est gelé (StockPushOffSaleGuardTest) et tout futur écrivain est couvert. Les entrées remises en file par le cycle sont fusionnées après coup
+     * (writeVariantMediaStatePatch()), donc une clé retirée en file reste retirée. Jamais d'exception. Pas de ligne, ou ligne sans état : tableau vide. Lecture IMPOSSIBLE (base qui refuse, exception) :
+     * null et LOG_ERR nominatif (R3, Blind M4). Portage 2.6.11 (review R2, Gap MEDIUM-2) : l'appelant (saveKnownModuleMediaIds()) écrit alors les `ids` du lot sous une garde SQL (la ligne n'est réécrite que si elle ne porte pas la clé) : jamais d'effacement de la clé, jamais d'abandon silencieux.
+     *
+     * @param int $dolibarrProductId Ligne porteuse
+     * @return array<string,mixed>|null Au plus la clé `variant_media_restore` ; null = lecture impossible
+     * @since 2.7.0
+     */
+    private function readStoredVariantMediaRestoreKey($dolibarrProductId)
+    {
+        try {
+            $result = SqlUtils::executeQuery($this->db, $this->buildImagesProductMappingSelectSql(), "reading stored variant media restore", false, [(int) $dolibarrProductId]);
+            if (!$result) {
+                $this->log("ImportProducts::readStoredVariantMediaRestoreKey - produit Dolibarr " . (int) $dolibarrProductId . " : lecture de l'état de restauration des variantes REFUSÉE par la base : "
+                    . "les `ids` du lot seront écrits sous garde SQL (jamais d'effacement des restaurations d'image dues)", LOG_ERR);
+                return null;
+            }
+            $row = $this->db->fetch_object($result);
+            $this->db->free($result);
+            if (!is_object($row) || empty($row->shopify_media_ids)) {
+                return array();
+            }
+            $provenance = $this->decodeKnownModuleMediaIds($row->shopify_media_ids);
+            return array_intersect_key($this->variantMediaStateKeysFromProvenance($provenance), array(self::VARIANT_MEDIA_RESTORE_KEY => 1));
+        } catch (\Throwable $e) {
+            $this->log("ImportProducts::readStoredVariantMediaRestoreKey - produit Dolibarr " . (int) $dolibarrProductId . " : lecture de l'état de restauration des variantes impossible (" . get_class($e) . ") : "
+                . "les `ids` du lot seront écrits sous garde SQL (jamais d'effacement des restaurations d'image dues)", LOG_ERR);
+            return null;
+        }
+    }
+
+    /**
+     * Clés brutes de la famille 2.6.9 reconstruites depuis une provenance décodée (inverse de decodeKnownModuleMediaIds()) : ce que doit
+     * recopier tout écrivain de 2.7.0 qui conserve le lot. Une clé à valeur neutre est omise.
+     *
+     * @param array    $provenance Retour de decodeKnownModuleMediaIds()
+     * @param string[] $except     Clés (brutes) que le chemin retire EXPLICITEMENT
+     * @return array<string,mixed>
+     * @since 2.7.0
+     */
+    private function variantMediaStateKeysFromProvenance(array $provenance, array $except = array())
+    {
+        $keys = array();
+        if (!empty($provenance['media_fp']) && is_array($provenance['media_fp'])) {
+            // Les empreintes seulement DÉRIVÉES de `order` (deriveFingerprintsFromOrder()) ne sont pas écrites : `order` les porte déjà.
+            $storedFingerprints = array_diff_key($provenance['media_fp'], array_flip(isset($provenance['media_fp_derived']) && is_array($provenance['media_fp_derived']) ? $provenance['media_fp_derived'] : array()));
+            if (!empty($storedFingerprints)) {
+                $keys['media_fp'] = $this->bareFingerprintMap($storedFingerprints);
+            }
+        }
+        if (!empty($provenance['linked_hash'])) {
+            $keys['variants_linked_hash'] = (string) $provenance['linked_hash'];
+        }
+        if (is_array($provenance['attempts'] ?? null)) {
+            $keys['variants_link_attempts'] = $provenance['attempts'];
+        }
+        if (!empty($provenance['pending_delete'])) {
+            $keys['media_pending_delete'] = array_map(array($this, 'toMediaIdBare'), $provenance['pending_delete']);
+        }
+        if (!empty($provenance['pending_cycles'])) {
+            $keys['media_pending_cycles'] = (int) $provenance['pending_cycles'];
+        }
+        if (!empty($provenance['adopt_attempts'])) {
+            $keys['fp_adopt_attempts'] = (int) $provenance['adopt_attempts'];
+        }
+        if (!empty($provenance['adopt_deferrals'])) {
+            $keys['fp_adopt_deferrals'] = (int) $provenance['adopt_deferrals'];
+        }
+        if (!empty($provenance['absent'])) {
+            $keys['fp_absent'] = array_map(array($this, 'toMediaIdBare'), $provenance['absent']);
+        }
+        if (!empty($provenance['absent_pending'])) {
+            $keys['fp_absent_pending'] = array_map(array($this, 'toMediaIdBare'), $provenance['absent_pending']);
+        }
+        if (!empty($provenance['fail']) && is_array($provenance['fail'])) {
+            $failures = array();
+            foreach ($provenance['fail'] as $failGid => $failCount) {
+                $failures[$this->toMediaIdBare($failGid)] = (int) $failCount;
+            }
+            $keys['fp_fail'] = $failures;
+        }
+        if (!empty($provenance['resend_done'])) {
+            $keys['resend_done'] = true;
+        }
+        if (!empty($provenance['resend_attempts'])) {
+            $keys['resend_attempts'] = (int) $provenance['resend_attempts'];
+        }
+        if (!empty($provenance['resend_partial'])) {
+            $keys['resend_partial'] = true;
+        }
+        if (!empty($provenance['force_resend'])) {
+            $keys['force_resend'] = true;
+        }
+        if (!empty($provenance['budget_deferrals'])) {
+            $keys['fp_budget_deferrals'] = (int) $provenance['budget_deferrals'];
+        }
+        if (!empty($provenance['variant_media_restore'])) {
+            // Story variante-image-p8 : restaurations d'image dues. NON liée au lot (VARIANT_MEDIA_LOT_BOUND_KEYS) : une création de lot ne les rend pas périmées.
+            $keys[self::VARIANT_MEDIA_RESTORE_KEY] = array_values($provenance['variant_media_restore']);
+        }
+        if (!empty($provenance['sweep_refusal']) && is_array($provenance['sweep_refusal'])) {
+            $keys[self::OBSOLETE_SWEEP_REFUSAL_KEY] = $provenance['sweep_refusal'];
+        }
+        if (!empty($provenance['partial_deferrals'])) {
+            // Portage 2.6.11 (review R2 ; ADAPTE) : compteur de reports pour lecture tronquée, NON lié au lot (il décrit la lecture Shopify, pas le contenu du lot)
+            $keys['partial_read_deferrals'] = (int) $provenance['partial_deferrals'];
+        }
+        if (!empty($provenance['throttled_deferrals'])) {
+            $keys['partial_read_throttled'] = (int) $provenance['throttled_deferrals'];
+        }
+        if (!empty($provenance['absent_deferrals'])) {
+            $keys['product_absent_deferrals'] = (int) $provenance['absent_deferrals'];
+        }
+        foreach ($except as $exceptKey) {
+            unset($keys[$exceptKey]);
+        }
+        return $keys;
+    }
+
+    /**
+     * Mêmes clés que variantMediaStateKeysFromProvenance(), lues sur un JSON BRUT déjà décodé (écrivain qui relit la ligne en base).
+     *
+     * @param string|null $rawJson   Valeur brute de la colonne
+     * @param string[]    $dropKeys  Clés (brutes) à ne pas recopier
+     * @return array<string,mixed>
+     * @since 2.7.0
+     */
+    private function variantMediaStateKeysFromRaw($rawJson, array $dropKeys = array())
+    {
+        return $this->variantMediaStateKeysFromProvenance($this->decodeKnownModuleMediaIds($rawJson), $dropKeys);
+    }
+
+    /**
+     * Le JSON `shopify_media_ids` tient-il dans la borne d'écriture (colonne TEXT = 65535 octets : une troncature silencieuse ferait OUBLIER tout le lot) ?
+     * Borne KNOWN_MEDIA_IDS_MAX_JSON_BYTES de 2.6.9, appliquée aussi aux écrivains de 2.7.0 (amendement A2). Journalise le refus.
+     *
+     * @param string|false $json    JSON encodé
+     * @param string       $context Origine de l'écriture (journal)
+     * @return bool
+     * @since 2.7.0
+     */
+    private function knownMediaJsonFitsBound($json, $context)
+    {
+        if ($json !== false && strlen($json) <= self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES) {
+            return true;
+        }
+        $this->log("ImportProducts::knownMediaJsonFitsBound - " . $context . " : état des médias trop volumineux (> " . self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES
+            . " octets) ou illisible : écriture refusée (une troncature ferait oublier tout le lot)", LOG_WARNING);
+        return false;
+    }
+
+    /**
+     * Encode une charge utile `shopify_media_ids` de 2.7.0 en gardant la borne : si les clés de la famille 2.6.9 recopiées la font dépasser, elles
+     * sont retirées UNE À UNE (clés dérivables : `media_fp` de `order`, le reste se reconstruit). `variant_media_restore` (seule mémoire d'une variante recréée sans image, NON
+     * reconstructible) n'est JAMAIS retirée (R4, Blind M2) : si la charge dépasse encore la borne, null (écriture refusée, LOG_ERR nominatif, état conservé).
+     *
+     * @param array  $payload   Charge utile
+     * @param array  $carryKeys Clés 2.6.9 recopiées (déjà dans $payload)
+     * @param string $context   Origine (journal)
+     * @return string|null JSON à écrire, ou null si même sans la famille 2.6.9 il dépasse la borne
+     * @since 2.7.0
+     */
+    private function encodeKnownMediaPayloadBounded(array $payload, array $carryKeys, $context)
+    {
+        $json = json_encode($payload);
+        if ($json !== false && strlen($json) <= self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES) {
+            return $json;
+        }
+        if (!empty($carryKeys)) {
+            // R4 (Blind M2) : seules les clés DÉRIVABLES sont retirées, une à une, arrêt dès que la charge tient. `variant_media_restore` (seule mémoire, NON reconstructible, d'une
+            // variante recréée sans image) n'est JAMAIS retirée : si la charge dépasse encore la borne avec elle, l'écriture est REFUSÉE (null, état conservé, réessai au cycle
+            // suivant), comme pour la lecture impossible de la clé (saveKnownModuleMediaIds()).
+            $removalOrder = array_values(array_diff(array_keys($carryKeys), array(self::VARIANT_MEDIA_RESTORE_KEY)));
+            foreach ($removalOrder as $carryKey) {
+                unset($payload[$carryKey]);
+                $json = json_encode($payload);
+                if ($json !== false && strlen($json) <= self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES) {
+                    $this->log("ImportProducts::encodeKnownMediaPayloadBounded - " . $context . " : clés de réconciliation des variantes retirées (état trop volumineux), reconstruites au prochain cycle", LOG_WARNING);
+                    return $json;
+                }
+            }
+            if (array_key_exists(self::VARIANT_MEDIA_RESTORE_KEY, $carryKeys)) {
+                $this->log("ImportProducts::encodeKnownMediaPayloadBounded - " . $context . " : l'état de RESTAURATION D'IMAGE des variantes (variant_media_restore, NON reconstructible) fait dépasser la borne "
+                    . "(" . self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES . " octets) même sans les clés dérivables : écriture REFUSÉE, état conservé tel quel en base, réessayée au cycle suivant (une variante recréée sans image "
+                    . "reste à rétablir ; si l'état ne diminue pas, le rétablir à la main)", LOG_ERR);
+                return null;
+            }
+        }
+        $this->knownMediaJsonFitsBound(false, $context);
+        return null;
+    }
+
+    /**
+     * A13 : correspondance ordonnée DÉRIVÉE des empreintes connues (`media_fp`, adoption par contenu comprise) quand `order` est absent (lot de 2.6.x) :
+     * si CHAQUE empreinte canonique a un média connu, `order` est construit sans téléchargement ni renvoi, `order_applied` = false (le cycle vérifie la
+     * position réelle et réordonne SEUL au besoin). Sinon rien n'est dérivé (jamais une séquence partielle).
+     *
+     * @param array    $provenance      Provenance décodée (modifiée)
+     * @param string[] $canonicalHashes Empreintes uniques dans l'ordre canonique
+     * @return bool true si `order` a été dérivé
+     * @since 2.7.0
+     */
+    private function deriveOrderFromFingerprints(array &$provenance, array $canonicalHashes)
+    {
+        if (empty($canonicalHashes) || empty($provenance['media_fp']) || !is_array($provenance['media_fp'])) {
+            return false;
+        }
+        $mediaByFingerprint = array();
+        foreach ($provenance['media_fp'] as $mediaGid => $fingerprint) {
+            if (!isset($mediaByFingerprint[$fingerprint])) {
+                $mediaByFingerprint[$fingerprint] = $mediaGid;
+            }
+        }
+        $pairs = array();
+        foreach (array_values(array_unique($canonicalHashes)) as $canonicalHash) {
+            if (!isset($mediaByFingerprint[$canonicalHash])) {
+                return false;
+            }
+            $pairs[] = array('h' => $canonicalHash, 'm' => $mediaByFingerprint[$canonicalHash]);
+        }
+        $provenance['order'] = $pairs;
+        $provenance['order_applied'] = false;
+        return true;
+    }
+
+    /**
+     * R1 (HIGH) : adoption par contenu AVANT tout renvoi, AU PLUS UNE FOIS par cycle et par produit (le résultat est mémorisé dans la provenance transitoire :
+     * `adoption_done`), commune au chemin « images inchangées » et au chemin de création. Rend :
+     *  - 'none'  : rien à adopter (pas de candidat, interrupteur `resend`, renvoi forcé) : la décision de renvoi ne dépend pas de l'adoption ;
+     *  - 'done'  : adoption terminée (réussie, ou échec RÉEL : rien de reconnu, le renvoi reste permis) ;
+     *  - 'defer' : adoption REPORTÉE (budget du cycle, panne de transport, liste illisible, report mixte), chronique ou non : l'appelant REPORTE le produit (commit,
+     *              aucune suppression, jamais de renvoi des images connues ; priorité au cycle suivant sauf report chronique). Seules les images forcément
+     *              NOUVELLES (taille distincte de tout candidat) sont envoyées en ajout (décision D2). Un report n'est pas « rien de reconnaissable » ;
+     *  - 'inflight' : seuls des médias pas encore READY : l'attente de 2.7.0 (lot en vol, 24 h) s'applique, jamais un renvoi immédiat ;
+     *  Un report, même chronique (IMAGE_ADOPTION_MAX_DEFERRALS), reste un 'defer' : JAMAIS un renvoi (décision A13).
+     *
+     * @param object $dolParentProduct          Produit parent
+     * @param string $shopifyProductId          Produit Shopify
+     * @param int    $carrierId                 Ligne où l'état est lu et écrit
+     * @param array  $provenance                Provenance décodée (modifiée : `media_fp`, compteurs, `adoption_done`)
+     * @param array  $knownIds                  Médias connus du module (gid)
+     * @param int    $priorityRequeueProductId  Ligne PARENT pour la priorité du cycle suivant
+     * @return string 'none' | 'done' | 'defer' | 'inflight'
+     * @since 2.7.0
+     */
+    private function adoptBeforeResend($dolParentProduct, $shopifyProductId, $carrierId, array &$provenance, array $knownIds, $priorityRequeueProductId)
+    {
+        if (isset($provenance['adoption_done'])) {
+            return $provenance['adoption_done'];
+        }
+        $provenance['adoption_done'] = 'none';
+        if (!empty($provenance['force_resend']) || empty($knownIds) || $this->getImageAdoptionStrategy() === 'resend'
+            || empty($this->adoptionCandidates($provenance, $knownIds))) {
+            return 'none';
+        }
+        $adoption = $this->adoptLotFingerprints($dolParentProduct, $shopifyProductId, $carrierId, $provenance, $knownIds);
+        $ref = isset($dolParentProduct->ref) ? (string) $dolParentProduct->ref : '?';
+        if ($adoption['deferred'] > 0) {
+            if ((int) $adoption['notReady'] === (int) $adoption['deferred']) {
+                // Seuls des médias PAS ENCORE READY : l'attente (borne de 24 h, horodatage, compteurs de lot en vol) est celle de 2.7.0 ; jamais un renvoi
+                // immédiat. Les deux chemins la portent (hash inchangé : bloc de contournement ; création : report `deferInFlightAndCommit`).
+                $provenance['adoption_done'] = 'inflight';
+            } else {
+                // Décision A13 (orchestrateur, 24/11) : un report d'adoption, MÊME chronique, ne déclenche JAMAIS de renvoi. Au-delà de
+                // IMAGE_ADOPTION_MAX_DEFERRALS reports imputables au produit, il reste en report (plus de priorité) avec une alerte visible ; les reports dus
+                // au budget sont comptés à part (WARNING au-delà d'un seuil), sans jamais autoriser de renvoi. Le renvoi complet ne vient que de
+                // « Forcer le renvoi complet » ou d'une adoption terminée sans rien reconnaître.
+                $provenance['adoption_done'] = 'defer';
+                if (!empty($adoption['chronic'])) {
+                    $this->imagesAdoptionChronicCount++;
+                    if (count($this->imagesAdoptionChronicRefs) < 20) {
+                        $this->imagesAdoptionChronicRefs[] = $ref;
+                    }
+                } elseif ($adoption['priority'] > 0) {
+                    $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+                }
+            }
+        } else {
+            $provenance['adoption_done'] = 'done';
+            if (!empty($adoption['recheck'])) {
+                $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+            }
+        }
+        return $provenance['adoption_done'];
+    }
+
+    /**
+     * Décision D2 (mainteneur, 24/11) : pendant un report d'adoption (panne de transport, budget, report mixte, chronique), une image Dolibarr dont la TAILLE EN
+     * OCTETS ne correspond à aucun média du module non encore reconnu (`originalSource.fileSize`, lue SANS téléchargement) est forcément NOUVELLE : elle peut
+     * partir seule, en ajout. Une image dont la taille correspond à l'un de ces médias attend (c'est peut-être lui). Re-review 3 :
+     *  - lecture PARESSEUSE : la liste des médias Shopify n'est lue que si une image Dolibarr inconnue, de taille connue, existe (jamais sur « images
+     *    inchangées », jamais quand rien ne peut partir) ;
+     *  - les tailles bloquantes sont celles de TOUS les médias du module (`ids`) non empreintés, y compris ceux exclus des candidats (`fp_fail` au plafond) ;
+     *  - liste illisible, taille d'un média du module inconnue (absente ou 0 : média en cours de traitement) ou taille Dolibarr inconnue : rien ne part
+     *    pour l'image concernée (liste illisible ou taille bloquante inconnue : rien du tout) ;
+     *  - un média du module absent de la liste Shopify ne bloque PAS par sa taille (inconnue), mais compte dans la cardinalité (garde ci-dessous : prudence,
+     *    jusqu'à purge de son id) ; chaque envoi est journalisé avec sa taille ;
+     *  - garde de cardinalité (re-review 4, M2), évalué AVANT toute lecture : n'envoie que si les images Dolibarr non reconnues sont STRICTEMENT plus nombreuses
+     *    que les médias du module non reconnus (ids DISTINCTS, formes gid et nue confondues), et au plus la différence. À égalité (ex. une image retirée +
+     *    une ajoutée) rien ne part : l'image attend l'adoption, aucune variante n'est privée d'image.
+     * Limite : l'égalité taille Dolibarr = `originalSource.fileSize` est SUPPOSÉE (le module envoie `$image['size']` tel quel au téléversement) ; à confirmer en T0.
+     *
+     * @param string $shopifyProductId  Produit Shopify
+     * @param array  $provenance        Provenance (après adoption : `media_fp`)
+     * @param array  $moduleMediaIds    Médias connus du module (`ids`)
+     * @param array  $uniqueImages      Images uniques Dolibarr (`image` => `size` en octets)
+     * @param array  $individualHashes  Empreintes des images uniques (même index)
+     * @param array  $knownHashToMedia  Empreintes déjà connues (média présent)
+     * @return int[] Index des images uniques à envoyer
+     * @since 2.7.0
+     */
+    protected function unknownImageIndexesBySize($shopifyProductId, array $provenance, array $moduleMediaIds, array $uniqueImages, array $individualHashes, array $knownHashToMedia)
+    {
+        $unknownSizes = array();
+        foreach ($uniqueImages as $index => $imageInfo) {
+            if (isset($knownHashToMedia[$individualHashes[$index]])) {
+                continue;
+            }
+            $dolibarrSize = (isset($imageInfo['image']['size']) && is_numeric($imageInfo['image']['size'])) ? (int) $imageInfo['image']['size'] : 0;
+            if ($dolibarrSize <= 0) {
+                continue;   // taille Dolibarr inconnue : attend
+            }
+            $unknownSizes[$index] = $dolibarrSize;
+        }
+        if (empty($unknownSizes)) {
+            return array();   // rien ne peut partir : aucun appel Shopify
+        }
+        // Garde de cardinalité (re-review 4, M2) : évalué AVANT toute lecture. Sans elle, une égalité taille Dolibarr = `fileSize` fausse renverrait toutes
+        // les images d'un lot reporté. N'envoyer que si les images Dolibarr non reconnues sont STRICTEMENT plus nombreuses que les médias du module non
+        // reconnus (sinon chacune a sa contrepartie possible), et au plus la différence.
+        $unrecognizedImageCount = 0;
+        foreach ($uniqueImages as $index => $imageInfo) {
+            if (!isset($knownHashToMedia[$individualHashes[$index]])) {
+                $unrecognizedImageCount++;
+            }
+        }
+        $fingerprintedBare = isset($provenance['media_fp']) && is_array($provenance['media_fp']) ? array_map(array($this, 'toMediaIdBare'), array_keys($provenance['media_fp'])) : array();
+        $unrecognizedModuleMediaCount = count(array_diff(array_unique(array_map(array($this, 'toMediaIdBare'), $moduleMediaIds)), $fingerprintedBare));
+        $maxSendable = $unrecognizedImageCount - $unrecognizedModuleMediaCount;
+        if ($maxSendable <= 0) {
+            $this->log("ImportProducts::unknownImageIndexesBySize - garde de cardinalité : " . $unrecognizedImageCount . " image(s) Dolibarr non reconnue(s) pour "
+                . $unrecognizedModuleMediaCount . " média(s) du module non reconnu(s) : aucune image envoyée ce cycle (chacune peut avoir sa contrepartie)", LOG_INFO);
+            return array();
+        }
+        try {
+            $mediaList = $this->shopifyApi->getProductImagesChecked($shopifyProductId, true);
+        } catch (\Throwable $listException) {
+            $mediaList = null;
+        }
+        if (!is_array($mediaList)) {
+            $this->log("ImportProducts::unknownImageIndexesBySize - liste des médias illisible pour le produit Shopify " . $shopifyProductId . " : aucune image envoyée ce cycle (prudence)", LOG_WARNING);
+            return array();
+        }
+        $fingerprinted = isset($provenance['media_fp']) && is_array($provenance['media_fp']) ? array_map(array($this, 'toMediaIdBare'), array_keys($provenance['media_fp'])) : array();
+        $moduleBare = array_map(array($this, 'toMediaIdBare'), $moduleMediaIds);
+        $blockingSizes = array();
+        foreach ($mediaList as $mediaNode) {
+            $mediaBare = isset($mediaNode->id) ? $this->toMediaIdBare($mediaNode->id) : '';
+            if ($mediaBare === '' || !in_array($mediaBare, $moduleBare, true) || in_array($mediaBare, $fingerprinted, true)) {
+                continue;   // média étranger au module, ou déjà reconnu (empreinte connue) : il ne bloque rien
+            }
+            $mediaSize = (isset($mediaNode->originalSource) && is_object($mediaNode->originalSource) && isset($mediaNode->originalSource->fileSize)
+                && is_numeric($mediaNode->originalSource->fileSize) && (float) $mediaNode->originalSource->fileSize > 0) ? (int) $mediaNode->originalSource->fileSize : 0;
+            if ($mediaSize <= 0) {
+                $this->log("ImportProducts::unknownImageIndexesBySize - média " . $mediaBare . " du module sans taille lisible : aucune image envoyée ce cycle (prudence)", LOG_INFO);
+                return array();
+            }
+            $blockingSizes[$mediaSize] = true;
+        }
+        $sendable = array();
+        foreach ($unknownSizes as $index => $dolibarrSize) {
+            if (isset($blockingSizes[$dolibarrSize])) {
+                continue;   // attend : même taille qu'un média du module non reconnu
+            }
+            if (count($sendable) >= $maxSendable) {
+                $this->log("ImportProducts::unknownImageIndexesBySize - garde de cardinalité : au plus " . $maxSendable . " image(s) envoyée(s), image d'index " . (int) $index . " attend", LOG_INFO);
+                continue;
+            }
+            $this->log("ImportProducts::unknownImageIndexesBySize - image Dolibarr (index " . (int) $index . ", " . $dolibarrSize . " octets) forcément nouvelle : envoyée seule (D2)", LOG_INFO);
+            $sendable[] = $index;
+        }
+        return $sendable;
+    }
+
+    /**
+     * Report d'adoption : association SEULE des variantes sur les médias READY déjà connus (comme un lot en vol) avant le commit ; jamais de détachement ni de
+     * suppression.
+     *
+     * @param array $provenance Provenance après adoption (empreintes adoptées incluses)
+     * @return void
+     * @since 2.7.0
+     */
+    private function associateKnownMediaWhileAdoptionDeferred(array $provenance)
+    {
+        if (is_array($this->imagesReconcileContext)) {
+            $this->imagesReconcileContext['provenance'] = $provenance;
+        }
+        $this->reconcileReadyMediaWhileDeferred();
+    }
+
+    /**
+     * A13 : médias Shopify DÉJÀ PRÉSENTS dont le contenu (SHA-256) est connu (`media_fp`, adoption, `order`, lot candidat) pour les empreintes voulues :
+     * ils ne sont jamais renvoyés. Un média n'est retenu que s'il est connu du module (`ids`), présent dans le snapshot et READY (statut absent = lu comme tel).
+     *
+     * @param array    $provenance     Provenance décodée (après deriveFingerprintsFromOrder())
+     * @param array    $snapshotMedia  Médias Shopify du snapshot avant envoi
+     * @param string[] $wantedHashes   Empreintes uniques voulues
+     * @return array<string,string> empreinte => gid du média connu
+     * @since 2.7.0
+     */
+    protected function collectKnownHashMedia(array $provenance, array $snapshotMedia, array $wantedHashes)
+    {
+        $present = array();
+        foreach ($snapshotMedia as $snapshotItem) {
+            if (is_object($snapshotItem) && isset($snapshotItem->id)) {
+                $status = isset($snapshotItem->status) ? (string) $snapshotItem->status : 'READY';
+                $present[(string) $snapshotItem->id] = $status;
+            }
+        }
+        $wanted = array_flip($wantedHashes);
+        $moduleIds = array_flip(array_map(array($this, 'toMediaGid'), isset($provenance['ids']) ? $provenance['ids'] : array()));
+        $known = array();
+        $preferred = (isset($provenance['order_media_by_fp']) && is_array($provenance['order_media_by_fp'])) ? $provenance['order_media_by_fp'] : array();
+        foreach ((isset($provenance['media_fp']) && is_array($provenance['media_fp'])) ? $provenance['media_fp'] : array() as $mediaGid => $fingerprint) {
+            if (!isset($wanted[$fingerprint]) || !isset($present[$mediaGid]) || $present[$mediaGid] !== 'READY' || !isset($moduleIds[$mediaGid])) {
+                continue;
+            }
+            if (!isset($known[$fingerprint]) || (isset($preferred[$fingerprint]) && $preferred[$fingerprint] === $mediaGid)) {
+                $known[$fingerprint] = $mediaGid;
+            }
+        }
+        return $known;
+    }
+
+    /**
+     * Rend la correspondance « empreinte -> média » de `order` (et d'un lot candidat de même hash) disponible à la réconciliation des variantes
+     * (amendement A3) : (1) `media_fp` est COMPLÉTÉ depuis `order` / `order_candidate.pairs` quand il manque (lot créé par 2.7.0), sans téléchargement
+     * ni adoption ; (2) `order_media_by_fp` (clé transitoire, jamais écrite) donne le média VOULU de chaque empreinte, indépendamment de la position
+     * (le réordonnancement la change juste avant). Un `media_fp` déjà connu n'est jamais remplacé.
+     *
+     * @param array       $provenance    Provenance décodée (modifiée)
+     * @param string|null $compositeHash Hash composite courant (un lot candidat n'est lu que s'il lui correspond)
+     * @return void
+     * @since 2.7.0
+     */
+    private function deriveFingerprintsFromOrder(array &$provenance, $compositeHash)
+    {
+        $pairs = array();
+        if (!empty($provenance['order']) && is_array($provenance['order'])) {
+            $pairs = $provenance['order'];
+        } elseif (is_array($provenance['order_candidate'] ?? null) && ($provenance['order_candidate']['hash'] ?? null) === $compositeHash && !empty($provenance['order_candidate']['pairs'])) {
+            $pairs = $provenance['order_candidate']['pairs'];
+        }
+        $byFingerprint = array();
+        $derived = isset($provenance['media_fp_derived']) && is_array($provenance['media_fp_derived']) ? $provenance['media_fp_derived'] : array();
+        foreach ($pairs as $pair) {
+            if (!isset($pair['h'], $pair['m']) || !is_string($pair['h']) || !is_string($pair['m']) || preg_match('/^[0-9a-f]{64}$/', $pair['h']) !== 1) {
+                continue;
+            }
+            $mediaGid = $this->toMediaGid($pair['m']);
+            $byFingerprint[$pair['h']] = $mediaGid;
+            if (!isset($provenance['media_fp'][$mediaGid])) {
+                $provenance['media_fp'][$mediaGid] = $pair['h'];
+                $derived[] = $mediaGid;
+            }
+        }
+        // Clés transitoires (jamais écrites) : empreintes DÉRIVÉES de `order` (variantMediaStateKeysFromProvenance() ne les recopie pas : `order` les porte déjà)
+        // et média voulu de chaque empreinte.
+        $provenance['media_fp_derived'] = array_values(array_unique($derived));
+        $provenance['order_media_by_fp'] = $byFingerprint;
+    }
+
+    /**
+     * Charge utile UNIQUE du JSON `shopify_media_ids` (re-review 3) : saveKnownModuleMediaIds() et persistInFlightSince() passent toutes
+     * deux par elle, pour qu'aucune clé (compteurs compris) ne puisse être perdue par l'une d'elles. Une clé à valeur neutre est omise.
+     *
+     * @param string[]    $mediaIds            Identifiants connus (déjà dédoublonnés, triés)
+     * @param string|null $compositeHash       Hash composite
+     * @param array|null  $order               Correspondance ordonnée, ou null (omise)
+     * @param bool        $orderApplied        Réordonnancement accepté (ignoré sans `$order`)
+     * @param array|null  $orderCandidate      Paires {h, m} du lot candidat (ignorées si `$order` est écrit)
+     * @param int         $orderResendAttempts Renvois pour l'ordre sans succès
+     * @param int         $creationAttempts    Créations sans succès intégral pour ce hash
+     * @param int|null    $inFlightSince       Horodatage du premier report, ou null (omis)
+     * @param int|null    $partialReadSince    Horodatage du premier report pour lecture partielle, ou null (omis)
+     * @param int|null    $creationAttemptAt   Horodatage de la dernière tentative de création (omis si null ou sans compteur)
+     * @param int         $creationAttemptsTotal Cumul des tentatives de création pour ce hash (re-review 5) ; 0 = clé omise
+     * @param string|null $writeToken          Jeton de l'écriture de création (re-review 11) : identifiant unique du cycle ; null ou vide = clé omise
+     * @param array       $carryKeys           Clés brutes de la famille 2.6.9 (variantMediaStateKeysFromProvenance()) à recopier ; jamais une clé déjà posée par 2.7.0
+     * @return array
+     * @since 2.7.0
+     */
+    private function buildKnownMediaPayload(array $mediaIds, $compositeHash, $order, $orderApplied, $orderCandidate, $orderResendAttempts, $creationAttempts, $inFlightSince, $partialReadSince, $creationAttemptAt = null, $creationAttemptsTotal = 0, $writeToken = null, array $carryKeys = array())
+    {
+        $payload = ['hash' => $compositeHash, 'ids' => array_values($mediaIds)];
+        if ((int) $orderResendAttempts > 0) {
+            $payload['order_resend_attempts'] = (int) $orderResendAttempts;
+        }
+        if ((int) $creationAttempts > 0) {
+            $payload['creation_attempts'] = (int) $creationAttempts;
+            if ($creationAttemptAt !== null && (int) $creationAttemptAt > 0) {
+                $payload['creation_attempt_at'] = (int) $creationAttemptAt;
+            }
+        }
+        if ((int) $creationAttemptsTotal > 0) {
+            $payload['creation_attempts_total'] = (int) $creationAttemptsTotal;
+        }
+        if (is_string($writeToken) && $writeToken !== '') {
+            $payload['write_token'] = $writeToken;
+        }
+        if (is_array($order) && !empty($order)) {
+            $payload['order'] = array_values($order);
+            $payload['order_applied'] = (bool) $orderApplied;
+        } elseif (is_array($orderCandidate) && !empty($orderCandidate) && is_string($compositeHash) && $compositeHash !== '') {
+            $payload['order_candidate'] = ['hash' => $compositeHash, 'pairs' => array_values($orderCandidate)];
+        }
+        if ($inFlightSince !== null && (int) $inFlightSince > 0) {
+            $payload['inflight_since'] = (int) $inFlightSince;
+        }
+        if ($partialReadSince !== null && (int) $partialReadSince > 0) {
+            $payload['partial_read_since'] = (int) $partialReadSince;
+        }
+        // Protocole d'état unique (report 2.6.9, A2) : clés de la famille 2.6.9 recopiées telles quelles (jamais écraser une clé 2.7.0).
+        foreach ($carryKeys as $carryKey => $carryValue) {
+            if (!array_key_exists($carryKey, $payload) && in_array($carryKey, self::VARIANT_MEDIA_STATE_KEYS, true)) {
+                $payload[$carryKey] = $carryValue;
+            }
+        }
+        return $payload;
+    }
+
+    /**
+     * Horodate (une seule fois) le premier report d'un produit dont un média déjà créé n'est ni READY ni FAILED (2.7.0, re-review),
+     * en RÉÉCRIVANT fidèlement les autres clés du JSON `shopify_media_ids` (hash, ids, order, order_applied, order_candidate, compteur
+     * de renvois) : aucune n'est modifiée, `inflight_since` s'y ajoute. Effacé par toute écriture ultérieure de saveKnownModuleMediaIds()
+     * (création, adoption du lot) et par resetStoredImageCorrespondence().
+     *
+     * @param int   $dolibarrProductId Ligne de mapping portant `shopify_media_ids`
+     * @param array $provenance        Retour de decodeKnownModuleMediaIds()
+     * @param int   $since             Horodatage Unix du premier report
+     * @param bool  $partialRead       true : horodate `partial_read_since` (lecture partielle) au lieu de `inflight_since`
+     * @return bool true si l'UPDATE a réussi ; false (journalisé en WARNING) sinon : la borne ne court pas
+     * @since 2.7.0
+     */
+    private function persistInFlightSince($dolibarrProductId, array $provenance, $since, $partialRead = false)
+    {
+        $updated = $this->rewriteProvenanceStamps(
+            $dolibarrProductId,
+            $provenance,
+            $partialRead ? $provenance['inflight_since'] : $since,
+            $partialRead ? $since : $provenance['partial_read_since'],
+            "stamping first in-flight deferral of module media"
+        );
+        if ($updated === false) {
+            $this->log("ImportProducts::persistInFlightSince - horodatage du premier report NON écrit pour fk_product=" . (int) $dolibarrProductId
+                . " (UPDATE en échec) : la borne de " . (int) (self::IMAGE_INFLIGHT_MAX_SECONDS / 3600) . " h ne court pas encore.", LOG_WARNING);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Réécrit le JSON `shopify_media_ids` à l'identique SAUF les deux horodatages de report (re-review 4) : point d'écriture UNIQUE des
+     * horodatages, pour les poser (persistInFlightSince()) comme pour les EFFACER (clearStaleFlightStamps()). Toutes les autres clés
+     * (hash, ids, order, order_applied, order_candidate, compteurs) sont recopiées sans modification.
+     *
+     * @param int      $dolibarrProductId Ligne de mapping portant `shopify_media_ids`
+     * @param array    $provenance        Retour de decodeKnownModuleMediaIds()
+     * @param int|null $inFlightSince     Valeur écrite de `inflight_since` (null : clé omise)
+     * @param int|null $partialReadSince  Valeur écrite de `partial_read_since` (null : clé omise)
+     * @param string   $queryLabel        Libellé de la requête (journal SQL)
+     * @return mixed Retour de SqlUtils::executeQuery() (false = échec)
+     * @since 2.7.0
+     */
+    private function rewriteProvenanceStamps($dolibarrProductId, array $provenance, $inFlightSince, $partialReadSince, $queryLabel)
+    {
+        // Protocole d'état unique (A2) : le lot ne change pas, TOUTES les clés de la famille 2.6.9 sont recopiées.
+        $carryKeys = $this->variantMediaStateKeysFromProvenance($provenance);
+        $payload = $this->buildKnownMediaPayload(
+            array_values($provenance['ids']),
+            $provenance['hash'],
+            $provenance['order'],
+            $provenance['order_applied'],
+            null,   // `order_candidate` recopié tel quel juste après (sa forme décodée {hash, pairs} n'est pas celle que le constructeur attend)
+            $provenance['order_resend_attempts'],
+            $provenance['creation_attempts'],
+            $inFlightSince,
+            $partialReadSince,
+            $provenance['creation_attempt_at'],
+            $provenance['creation_attempts_total'],
+            $provenance['write_token'],
+            $carryKeys
+        );
+        if (is_array($provenance['order_candidate'])) {
+            $payload['order_candidate'] = $provenance['order_candidate'];
+        }
+        $json = $this->encodeKnownMediaPayloadBounded($payload, $carryKeys, 'rewriteProvenanceStamps fk_product=' . (int) $dolibarrProductId);
+        if ($json === null) {
+            return false;
+        }
+        return SqlUtils::executeQuery($this->db, $this->buildKnownMediaIdsUpdateSql($dolibarrProductId, (int) $this->entity), $queryLabel, false, [
+            $json,
+            (int) $dolibarrProductId,
+            (int) $this->entity
+        ]);
+    }
+
+    /**
+     * Efface les horodatages de report PÉRIMÉS (re-review 4) : dès que la condition qui les a posés a disparu (lecture des médias Shopify
+     * complète, statuts de tous les médias en vol lus et plus aucun en vol), sur TOUS les chemins, y compris ceux qui n'écrivent rien d'autre
+     * (saut, plafond). Sans cela, un produit resté 23 h en report puis redevenu sain gardait son horloge, et un report ultérieur sans rapport
+     * expirait aussitôt. N'écrit que si l'horodatage visé est présent ; met aussi la provenance EN MÉMOIRE à jour (les écritures suivantes du
+     * cycle la recopient).
+     *
+     * @param int    $dolibarrProductId Ligne de mapping portant `shopify_media_ids`
+     * @param array  $provenance        Provenance décodée, passée par référence et mise à jour
+     * @param bool   $clearInFlight     Effacer `inflight_since`
+     * @param bool   $clearPartialRead  Effacer `partial_read_since`
+     * @return void
+     * @since 2.7.0
+     */
+    private function clearStaleFlightStamps($dolibarrProductId, array &$provenance, $clearInFlight, $clearPartialRead)
+    {
+        $newInFlight = ($clearInFlight || $provenance['inflight_since'] === null) ? null : $provenance['inflight_since'];
+        $newPartial = ($clearPartialRead || $provenance['partial_read_since'] === null) ? null : $provenance['partial_read_since'];
+        if ($newInFlight === $provenance['inflight_since'] && $newPartial === $provenance['partial_read_since']) {
+            return;   // rien de périmé à effacer : aucune écriture
+        }
+        if ($this->rewriteProvenanceStamps($dolibarrProductId, $provenance, $newInFlight, $newPartial, "clearing stale deferral stamps of module media") === false) {
+            $this->log("ImportProducts::clearStaleFlightStamps - horodatage périmé NON effacé pour fk_product=" . (int) $dolibarrProductId . " (UPDATE en échec).", LOG_WARNING);
+            return;
+        }
+        $provenance['inflight_since'] = $newInFlight;
+        $provenance['partial_read_since'] = $newPartial;
+    }
+
+    /**
+     * Que faire d'un produit dont des médias déjà créés par le module ne sont ni READY ni FAILED (2.7.0, re-review) ? Sans borne, un média
+     * qui ne devient jamais READY ni FAILED ferait reporter le produit à chaque cycle, sans alerte, en tête de file.
+     *
+     * Premier report : horodaté dans le JSON (`inflight_since`), verdict 'wait'. Au-delà de IMAGE_INFLIGHT_MAX_SECONDS ET seulement si le
+     * statut a été LU (`$statusReadable`) : 'expired' (LOG_WARNING, compteur de résumé). L'appelant crée alors un nouveau lot SANS rien
+     * supprimer avant : les anciens médias (connus du module) ne sont supprimés qu'APRÈS le succès intégral de la création (re-review 3,
+     * HIGH 1 : un statut illisible traité comme périmé supprimait des médias READY avant toute création, produit sans photo).
+     * Un statut illisible ne fait donc que PROLONGER le report (alerte WARNING), sans jamais rien détruire. Horloge : nowForBudget().
+     *
+     * @param int    $dolibarrProductId Ligne de mapping portant `shopify_media_ids`
+     * @param array  $provenance        Retour de decodeKnownModuleMediaIds()
+     * @param object $dolParentProduct  Produit Dolibarr parent (journal)
+     * @param bool   $statusReadable    Le statut de TOUS les médias en vol a-t-il été lu (chaîne non vide) ? Sinon : jamais 'expired'
+     * @return string 'wait' | 'expired'
+     * @since 2.7.0
+     */
+    private function classifyInFlightMedia($dolibarrProductId, array $provenance, $dolParentProduct, $statusReadable = true)
+    {
+        $now = (int) $this->nowForBudget();
+        $since = $provenance['inflight_since'];
+        if ($since === null || $since > $now) {
+            $this->persistInFlightSince($dolibarrProductId, $provenance, $now);
+            return 'wait';
+        }
+        if (($now - $since) > self::IMAGE_INFLIGHT_MAX_SECONDS) {
+            if (!$statusReadable) {
+                $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : statut des médias créés par le module ILLISIBLE depuis plus de "
+                    . (int) (self::IMAGE_INFLIGHT_MAX_SECONDS / 3600) . " h (premier report : " . gmdate('Y-m-d H:i:s', $since)
+                    . " UTC) : report prolongé, aucune suppression ni création sur un statut qu'on ne sait pas lire.", LOG_WARNING);
+                return 'wait';
+            }
+            $this->imagesInFlightExpiredCount++;
+            if (count($this->imagesInFlightExpiredRefs) < 20) {
+                $this->imagesInFlightExpiredRefs[] = (string) $dolParentProduct->ref;
+            }
+            $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : des médias créés par le module ne sont ni READY ni FAILED"
+                . " depuis plus de " . (int) (self::IMAGE_INFLIGHT_MAX_SECONDS / 3600) . " h (premier report : " . gmdate('Y-m-d H:i:s', $since)
+                . " UTC, statut lu) : nouvelle création, anciens médias conservés jusqu'à son succès intégral.", LOG_WARNING);
+            return 'expired';
+        }
+        return 'wait';
+    }
+
+    /**
+     * Lot « candidat » complet et présent chez Shopify (2.7.0, review 4 couches).
+     *
+     * Une création incomplète (polling expiré, un média pas encore READY) n'écrit pas `order` (D3), mais persiste les paires
+     * (empreinte -> média) des médias QU'ELLE a créés sous `order_candidate`, liées au hash composite. Quand ces paires couvrent
+     * EXACTEMENT les images uniques du hash courant et que tous leurs médias sont toujours présents chez Shopify, le lot est
+     * complet : un cycle ultérieur l'adopte (une fois READY) au lieu d'en recréer un autre.
+     *
+     * @param array    $provenance      Retour de decodeKnownModuleMediaIds()
+     * @param string   $compositeHash   Hash composite courant
+     * @param string[] $canonicalHashes Empreintes uniques dans l'ordre canonique courant
+     * @param string[] $shopifyMediaIds Médias image présents chez Shopify
+     * @return array<string,string>|null empreinte => média, ou null (aucun candidat, hash différent, ensemble différent, média absent)
+     * @since 2.7.0
+     */
+    private function resolveOrderCandidateBatch(array $provenance, $compositeHash, array $canonicalHashes, array $shopifyMediaIds)
+    {
+        $candidate = isset($provenance['order_candidate']) ? $provenance['order_candidate'] : null;
+        if ($candidate === null || $candidate['hash'] !== $compositeHash) {
+            return null;
+        }
+        $candidateHashes = array_map(function ($pair) {
+            return $pair['h'];
+        }, $candidate['pairs']);
+        $expectedHashes = array_values(array_unique($canonicalHashes));
+        sort($candidateHashes);
+        sort($expectedHashes);
+        if ($candidateHashes !== $expectedHashes) {
+            return null;
+        }
+        $hashToMediaId = [];
+        foreach ($candidate['pairs'] as $pair) {
+            if (!in_array($pair['m'], $shopifyMediaIds, true)) {
+                return null;
+            }
+            $hashToMediaId[$pair['h']] = $pair['m'];
+        }
+        return $hashToMediaId;
+    }
+
+    /**
+     * Reporte le produit au prochain cycle parce qu'un lot de médias déjà créé est encore en cours de traitement chez Shopify :
+     * jamais une seconde création par-dessus (même comportement que la protection 1c). Ne commit pas : l'appelant le fait.
+     *
+     * @param object $dolParentProduct          Produit Dolibarr parent (journal, référence)
+     * @param int    $priorityRequeueProductId  Ligne PARENT à remettre en priorité
+     * @param string $why                       Contexte pour le journal
+     * @return void
+     * @since 2.7.0
+     */
+    private function deferProductForInFlightMedia($dolParentProduct, $priorityRequeueProductId, $why)
+    {
+        $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+        $this->log("ImportProducts::syncProductAllImages - " . $why . " pour le produit " . $dolParentProduct->ref
+            . " : REPORTÉ sans créer de lot supplémentaire, priorité au prochain cycle.", LOG_INFO);
+    }
+
+    /**
+     * Report d'un produit (lot en vol, lecture incomplète) PUIS commit, dont le retour est LU (règle commune, CommitReturnReadGuardTest) :
+     * la priorité au prochain cycle (et l'horodatage éventuel) doivent être persistés. Un seul point de commit pour tous les reports « lot en vol ».
+     * Les compteurs de résumé (`imagesDeferredInFlightCount` et références) ne sont incrémentés QU'APRÈS un commit réussi : un report non
+     * persisté ne doit pas être annoncé au résumé du cycle (re-review 3).
+     *
+     * @param object $dolParentProduct         Produit Dolibarr parent
+     * @param int    $priorityRequeueProductId Ligne PARENT à remettre en priorité
+     * @param string $why                      Contexte pour le journal
+     * @param bool   $requeueWithPriority      Faux : report SANS priorité au prochain cycle (lecture partielle durable, re-review 3)
+     * @return bool true si le report est persisté
+     * @since 2.7.0
+     */
+    private function deferInFlightAndCommit($dolParentProduct, $priorityRequeueProductId, $why, $requeueWithPriority = true)
+    {
+        // Report 2.6.9 (A9) : un report « lot en vol » ne laisse pas les variantes sans image jusqu'à l'expiration de 24 h : les médias déjà READY
+        // connus par `order` sont associés (association SEULE : aucun détachement, aucune suppression, le reste au cycle suivant).
+        $this->reconcileReadyMediaWhileDeferred();
+        if ($requeueWithPriority) {
+            $this->deferProductForInFlightMedia($dolParentProduct, $priorityRequeueProductId, $why);
+        } else {
+            $this->log("ImportProducts::syncProductAllImages - " . $why . " pour le produit " . $dolParentProduct->ref
+                . " : REPORTÉ sans priorité au prochain cycle.", LOG_INFO);
+        }
+        if ($this->db->commit() <= 0) {
+            $this->db->rollback();
+            $this->log("ImportProducts::syncProductAllImages - Report du produit " . $dolParentProduct->ref . " NON persisté (commit en échec).", LOG_ERR);
+            return false;
+        }
+        // Compteur DISTINCT du budget de polling (re-review 2.7.0) : le résumé ne doit pas dire « budget » pour un lot en vol.
+        $this->imagesDeferredInFlightCount++;
+        if (count($this->imagesDeferredInFlightRefs) < 20) {
+            $this->imagesDeferredInFlightRefs[] = (string) $dolParentProduct->ref;
+        }
+        return true;
+    }
+
+    /**
+     * Report « lot en vol » (A9, report 2.6.9) : réconcilie les variantes sur les médias DÉJÀ READY et connus par `order` / lot candidat, en
+     * ASSOCIATION SEULE (`allowDetach` = false : une variante déjà liée à un autre média du module est conservée), sans marqueur ni compteur
+     * (l'association complète est refaite par le chemin normal au cycle où le lot est confirmé). Aucune suppression, jamais d'exception.
+     *
+     * @return void
+     * @since 2.7.0
+     */
+    private function reconcileReadyMediaWhileDeferred()
+    {
+        $context = $this->imagesReconcileContext;
+        if (!is_array($context) || empty($context['provenance']['media_fp']) || empty($context['shopifyProductId'])) {
+            return;
+        }
+        try {
+            $desired = $this->buildDesiredVariantFingerprints($context['allImages'], $context['indexHashes'], $context['dolParentProduct'], $context['dolVariants'], $context['allVariantShopifyIds']);
+            if (empty($desired)) {
+                return;
+            }
+            $orderMediaByFp = (isset($context['provenance']['order_media_by_fp']) && is_array($context['provenance']['order_media_by_fp'])) ? $context['provenance']['order_media_by_fp'] : array();
+            $this->reconcileVariantMedia($context['shopifyProductId'], $context['dolParentProduct'], $desired, $context['provenance']['media_fp'], array(),
+                $context['provenance']['ids'], false, array(), true, $orderMediaByFp);
+        } catch (\Throwable $e) {
+            $this->log("ImportProducts::reconcileReadyMediaWhileDeferred - " . $e->getMessage() . " (aucune suppression, reste au cycle suivant)", LOG_WARNING);
+        }
+    }
+
+    /**
+     * Commit de fin de chemin de syncProductAllImages() dont le retour est LU (re-review 4, règle commune CommitReturnReadGuardTest) : un commit
+     * en échec annule la transaction, est journalisé en LOG_ERR et fait retourner false, au lieu d'annoncer un succès non persisté.
+     *
+     * @param object $dolParentProduct Produit Dolibarr parent (journal)
+     * @param string $what             Ce qui n'a pas été persisté (journal)
+     * @return bool true si le commit a réussi
+     * @since 2.7.0
+     */
+    private function commitImageSyncOrFail($dolParentProduct, $what)
+    {
+        if ($this->db->commit() <= 0) {
+            $this->db->rollback();
+            $this->log("ImportProducts::syncProductAllImages - " . $what . " NON persisté pour le produit " . $dolParentProduct->ref . " (commit en échec).", LOG_ERR);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Persiste les médias qu'un `productCreateMedia` vient de créer, malgré un cycle interrompu (re-review 4, HIGH A ; re-review 5, M2).
+     * Toute exception levée entre la création et l'écriture unique du lot (statut, réordonnancement, association de variante :
+     * `executeGraphQL` lève sur budget réseau épuisé, HTTP non suivi, Guzzle) passait par le rollback du catch : ni les `ids` ni
+     * `creation_attempts` n'étaient écrits, les médias créés restaient inconnus du module (jamais supprimés) et le plafond de création
+     * était contourné (produit neuf de 3 images : 3, 6, 9, 12, 15, 18 médias en 6 cycles, `shopify_media_ids` toujours nul).
+     *
+     * ⚠️ Re-review 5 (M2) : « hors transaction » n'était vrai que pour un appel direct. En production, syncProductAllImages() est TOUJOURS
+     * imbriquée dans la transaction d'importProducts() / importProductsManual() : begin/commit/rollback ne font alors que modifier un
+     * compteur (`DoliDB::$transaction_opened`, cœur 18/23/24, `core/db/DoliDB.class.php` begin/commit/rollback), le rollback du catch
+     * n'annule RIEN, et une écriture « de secours » faite à ce moment-là appartient à la transaction englobante, qu'un rollback externe
+     * (une exception plus tard dans le cycle) emporte avec elle. Quand une transaction est ouverte, la persistance est donc EMPILÉE et
+     * exécutée par drainDeferredCreatedBatchPersists() APRÈS le commit/rollback englobant (même mécanisme que les nettoyages « produit
+     * Shopify supprimé », 2.6.3) ; sinon (appel direct, aucune transaction) elle est écrite tout de suite.
+     *
+     * Ne lève JAMAIS : appelée depuis un `catch`.
+     *
+     * @param array  $state            Photo prise juste après la création : rowId, mediaIds, hash, candidate, resendAttempts, creationAttempts, creationAttemptsTotal, attemptAt
+     * @param object $dolParentProduct Produit Dolibarr parent (journal)
+     * @param bool   $afterSuccess     true : cycle RÉUSSI dont l'écriture directe est dans la transaction englobante (empilé par précaution, LOG_DEBUG)
+     * @return bool true si la persistance a réussi ou a été empilée ; false si l'écriture immédiate a échoué
+     * @since 2.7.0
+     */
+    private function persistCreatedBatchOutsideCycleTransaction(array $state, $dolParentProduct, $afterSuccess = false)
+    {
+        if ($this->getDbTransactionDepth() > 0) {
+            $queueKey = (int) $state['rowId'] . ':' . (int) $this->entity;
+            // Re-review 6 (M3) : une seconde entrée pour la MÊME ligne (le produit repasse dans le même cycle) FUSIONNE avec la première au lieu de l'écraser :
+            // les médias de la première ne seraient plus jamais connus du module.
+            if (isset($this->deferredCreatedBatchPersists[$queueKey])) {
+                $state = $this->mergeCreatedBatchStates($this->deferredCreatedBatchPersists[$queueKey]['state'], $state);
+            }
+            $this->deferredCreatedBatchPersists[$queueKey] = ['state' => $state, 'ref' => (string) $dolParentProduct->ref];
+            $this->log("ImportProducts::syncProductAllImages - " . count(array_unique($state['mediaIds'])) . " média(s) créé(s) par Shopify pour le produit "
+                . $dolParentProduct->ref . " : persistance REPORTÉE après la transaction englobante (profondeur " . $this->getDbTransactionDepth()
+                . ($afterSuccess ? ", cycle réussi : filet contre un rollback englobant" : "") . ") : un rollback externe n'annule plus la persistance de secours.",
+                $afterSuccess ? LOG_DEBUG : LOG_WARNING);
+            return true;
+        }
+        return $this->writeCreatedBatchState($state, (string) $dolParentProduct->ref);
+    }
+
+    /**
+     * Exécute les persistances empilées par persistCreatedBatchOutsideCycleTransaction(). À appeler APRÈS le commit (ou le rollback) de la
+     * transaction englobante : refuse de tourner si une transaction est encore ouverte (l'écriture appartiendrait à cette transaction).
+     * Jamais d'exception.
+     *
+     * @return void
+     * @since 2.7.0
+     */
+    private function drainDeferredCreatedBatchPersists()
+    {
+        if (empty($this->deferredCreatedBatchPersists)) {
+            return;
+        }
+        if ($this->getDbTransactionDepth() > 0) {
+            $this->log("ImportProducts::drainDeferredCreatedBatchPersists - transaction encore ouverte (profondeur " . $this->getDbTransactionDepth() . "), "
+                . count($this->deferredCreatedBatchPersists) . " persistance(s) de médias créés NON exécutée(s) : médias inconnus du module, doublons possibles.", LOG_ERR);
+            return;
+        }
+        $queue = $this->deferredCreatedBatchPersists;
+        $this->deferredCreatedBatchPersists = array();
+        foreach ($queue as $entry) {
+            try {
+                // Re-review 7 : aucune photo n'est jamais écartée ; writeCreatedBatchState() la FUSIONNE avec la ligne en base (monotone, idempotent).
+                $this->writeCreatedBatchState($entry['state'], $entry['ref']);
+            } catch (\Throwable $e) {
+                $this->log("ImportProducts::drainDeferredCreatedBatchPersists - erreur inattendue : " . $e->getMessage(), LOG_ERR);
+            }
+        }
+    }
+
+    /**
+     * Début de cycle (re-review 6, M2 ; re-review 7) : une file résiduelle (drainage refusé parce qu'une transaction était encore ouverte) est
+     * drainée si la profondeur vaut 0 ; sinon elle est CONSERVÉE (LOG_WARNING) : l'écriture par fusion est monotone, un drainage tardif ne peut
+     * plus écraser un état plus récent, donc jeter la file ne ferait que perdre des ids de médias créés.
+     *
+     * @return void
+     * @since 2.7.0
+     */
+    private function settleDeferredCreatedBatchPersistsAtCycleStart()
+    {
+        if (empty($this->deferredCreatedBatchPersists)) {
+            return;
+        }
+        if ($this->getDbTransactionDepth() === 0) {
+            $this->log("ImportProducts::settleDeferredCreatedBatchPersistsAtCycleStart - " . count($this->deferredCreatedBatchPersists)
+                . " persistance(s) de médias créés restée(s) en file : drainée(s) avant le nouveau cycle.", LOG_WARNING);
+            $this->drainDeferredCreatedBatchPersists();
+            return;
+        }
+        $this->log("ImportProducts::settleDeferredCreatedBatchPersistsAtCycleStart - " . count($this->deferredCreatedBatchPersists)
+            . " persistance(s) de médias créés restée(s) en file avec une transaction ouverte (profondeur " . $this->getDbTransactionDepth()
+            . ") : CONSERVÉE(S) pour le prochain drainage à profondeur 0 (écriture par fusion, sans écrasement possible).", LOG_WARNING);
+    }
+
+    /**
+     * Complète une photo de médias créés des clés que les écrivains attendent (re-review 7). Une photo construite sans `createdIds` (ancien format,
+     * tests) est lue comme « tous ses `mediaIds` ont été créés » : le défaut ne peut que CONSERVER des ids, jamais en retirer.
+     *
+     * @param array $state Photo (voir persistCreatedBatchOutsideCycleTransaction())
+     * @return array
+     * @since 2.7.0
+     */
+    private function normalizeCreatedBatchState(array $state)
+    {
+        $state['mediaIds'] = isset($state['mediaIds']) ? array_values(array_unique($state['mediaIds'])) : array();
+        // Re-review 8 : une photo sans `hash` est lue comme « contenu inconnu » (jamais un accès à une clé absente).
+        $state['hash'] = (isset($state['hash']) && is_string($state['hash']) && $state['hash'] !== '') ? $state['hash'] : null;
+        $state['createdIds'] = isset($state['createdIds']) ? array_values(array_unique($state['createdIds'])) : $state['mediaIds'];
+        $state['deletedIds'] = isset($state['deletedIds']) ? array_values(array_unique($state['deletedIds'])) : array();
+        $state['candidate'] = (isset($state['candidate']) && is_array($state['candidate']) && !empty($state['candidate'])) ? array_values($state['candidate']) : null;
+        $state['resendAttempts'] = (int) (isset($state['resendAttempts']) ? $state['resendAttempts'] : 0);
+        $state['creationAttempts'] = (int) (isset($state['creationAttempts']) ? $state['creationAttempts'] : 0);
+        $state['creationAttemptsTotal'] = (int) (isset($state['creationAttemptsTotal']) ? $state['creationAttemptsTotal'] : 0);
+        $state['creationAttemptsBefore'] = (int) (isset($state['creationAttemptsBefore']) ? $state['creationAttemptsBefore'] : max(0, $state['creationAttempts'] - 1));
+        $state['creationAttemptsTotalBefore'] = (int) (isset($state['creationAttemptsTotalBefore']) ? $state['creationAttemptsTotalBefore'] : max(0, $state['creationAttemptsTotal'] - 1));
+        // Re-review 9 : une photo `succeeded` ne compte AUCUN cycle raté (le succès remet les compteurs à zéro).
+        $state['succeeded'] = !empty($state['succeeded']);
+        // Re-review 6 : une photo `noAttempt` (envoi D2) ne compte AUCUN cycle raté non plus.
+        $state['noAttempt'] = !empty($state['noAttempt']);
+        // Re-review 8 : un envoi D2 en ÉCHEC (`d2Failed`) compte un cycle raté, tout en restant « ids seuls » (voir computeMergedCreatedBatchPayload()).
+        $state['d2Failed'] = (!empty($state['d2Failed']) && $state['noAttempt']);
+        $state['cycles'] = ($state['succeeded'] || ($state['noAttempt'] && !$state['d2Failed'])) ? 0 : max(1, (int) (isset($state['cycles']) ? $state['cycles'] : 1));
+        $state['attemptAt'] = (int) (isset($state['attemptAt']) ? $state['attemptAt'] : 0);
+        // Re-review 11 : jetons d'écriture (voir computeMergedCreatedBatchPayload()). Une photo sans jeton (ancien format) en porte null.
+        $state['writeToken'] = (isset($state['writeToken']) && is_string($state['writeToken']) && $state['writeToken'] !== '') ? $state['writeToken'] : null;
+        if (array_key_exists('priorWriteToken', $state)) {
+            $state['priorWriteToken'] = (is_string($state['priorWriteToken']) && $state['priorWriteToken'] !== '') ? $state['priorWriteToken'] : null;
+        }
+        $state['resetBeforeCount'] = !empty($state['resetBeforeCount']);
+        // Re-review 7 (Edge MEDIUM-1) : migration depuis une ligne de repli (envoi D2) : clés d'état à recopier sur la porteuse si elle est vide, et
+        // clés à retirer de la repli une fois la porteuse écrite (jamais avant : un rollback englobant annule l'écriture directe).
+        $state['carryKeys'] = (isset($state['carryKeys']) && is_array($state['carryKeys'])) ? $state['carryKeys'] : array();
+        $state['fallbackUnsetKeys'] = (isset($state['fallbackUnsetKeys']) && is_array($state['fallbackUnsetKeys'])) ? array_values($state['fallbackUnsetKeys']) : array();
+        $state['fallbackRowId'] = isset($state['fallbackRowId']) ? (int) $state['fallbackRowId'] : 0;
+        $state['shopifyProductId'] = isset($state['shopifyProductId']) ? (string) $state['shopifyProductId'] : '';
+        // Re-review 9 (Blind LOW-1) : lot REMPLACÉ dans la même file (D2 mêlée à une photo normale d'un autre hash) : les clés liées au lot de la repli
+        // sont alors périmées même si le JSON écrit ne les porte plus (l'écriture directe normale les avait déjà retirées de la porteuse).
+        $state['fallbackLotReplaced'] = !empty($state['fallbackLotReplaced']);
+        return $state;
+    }
+
+    /**
+     * Fusionne deux listes de paires {h, m} de candidats : celles de `$first` d'abord, puis celles de `$second` dont l'empreinte ET le média sont
+     * encore libres (decodeOrderPairs() invalide toute liste dont une empreinte ou un média est en double).
+     *
+     * @param array|null $first  Paires prioritaires
+     * @param array|null $second Paires ajoutées si libres
+     * @return array|null null si aucune paire
+     * @since 2.7.0
+     */
+    private function mergeCandidatePairs($first, $second)
+    {
+        $pairs = array();
+        $seenHashes = array();
+        $seenMedia = array();
+        foreach (array(is_array($first) ? $first : array(), is_array($second) ? $second : array()) as $list) {
+            foreach ($list as $pair) {
+                if (!is_array($pair) || !isset($pair['h'], $pair['m']) || isset($seenHashes[$pair['h']]) || isset($seenMedia[$pair['m']])) {
+                    continue;
+                }
+                $seenHashes[$pair['h']] = true;
+                $seenMedia[$pair['m']] = true;
+                $pairs[] = array('h' => $pair['h'], 'm' => $pair['m']);
+            }
+        }
+        return empty($pairs) ? null : $pairs;
+    }
+
+    /**
+     * Fusionne deux photos de médias créés pour la MÊME ligne de mapping, en file (re-review 6 M3, re-review 7). Règle MONOTONE : union des
+     * `createdIds` et des `deletedIds` (jamais un id créé de moins), candidats fusionnés (celui de la première photo n'est plus perdu quand la
+     * seconde n'en a pas ; hash différents : le candidat de la plus récente seulement, un candidat est lié à son hash), horodatage le plus récent.
+     *
+     * Compteurs : chaque photo a compté SA tentative sur le compteur lu en base (`creationAttemptsBefore`) ; tant qu'elles sont en file, rien n'a
+     * été écrit, donc les deux ont lu la même valeur. `max` seul sous-compterait (deux cycles réels, un seul compté) ; `max + 1` sur-compterait si
+     * la seconde avait relu un compteur déjà incrémenté. `min(avant) + somme(cycles)` est exact dans les deux cas (test dédié).
+     *
+     * @param array $older Photo déjà en file
+     * @param array $newer Photo qui arrive
+     * @return array
+     * @since 2.7.0
+     */
+    private function mergeCreatedBatchStates(array $older, array $newer)
+    {
+        $older = $this->normalizeCreatedBatchState($older);
+        $newer = $this->normalizeCreatedBatchState($newer);
+        $merged = $newer;
+        // Re-review 7 (Accept LOW-1) : une photo D2 (`noAttempt`, ids seuls) ne doit JAMAIS écraser une photo normale d'un autre hash (le +1 raté
+        // et le candidat seraient perdus). La photo normale fait foi pour hash/compteurs/candidat/jetons ; la D2 n'apporte que ses ids. Les clés de
+        // migration depuis une ligne de repli sont alors abandonnées (le lot a changé), seul le retrait de la repli (clés présentes dans le JSON écrit) est gardé.
+        $mixedD2 = ($older['hash'] !== $newer['hash'] && ($older['noAttempt'] xor $newer['noAttempt']));
+        if ($mixedD2) {
+            $merged = $newer['noAttempt'] ? $older : $newer;
+            // Re-review 8 (Edge LOW-1 / Accept LOW-1) : pas de MIGRATION (carryKeys vides : le lot a changé), mais le retrait sur la repli de la photo D2
+            // est gardé ; il ne retire que les clés réellement présentes dans le JSON écrit, donc sans risque. Cas commit : plus de compteurs fantômes.
+            $mixedD2Photo = $newer['noAttempt'] ? $newer : $older;
+            $merged['carryKeys'] = array();
+            $merged['fallbackUnsetKeys'] = $mixedD2Photo['fallbackUnsetKeys'];
+            $merged['fallbackRowId'] = $mixedD2Photo['fallbackRowId'];
+            $merged['shopifyProductId'] = $mixedD2Photo['shopifyProductId'];
+            $merged['fallbackLotReplaced'] = true;
+        }
+        $merged['mediaIds'] = array_values(array_unique(array_merge($older['mediaIds'], $newer['mediaIds'])));
+        $merged['createdIds'] = array_values(array_unique(array_merge($older['createdIds'], $newer['createdIds'])));
+        $merged['deletedIds'] = array_values(array_unique(array_merge($older['deletedIds'], $newer['deletedIds'])));
+        $sameHash = ($older['hash'] === $newer['hash']);
+        if ($sameHash) {
+            // Même contenu : les deux cycles ont tenté de créer le MÊME lot, leurs tentatives s'additionnent. Re-review 9 : seuls comptent les cycles
+            // RATÉS postérieurs au dernier succès (une photo succeeded porte 0 cycle ; un succès plus récent remet tout à zéro ; un échec postérieur
+            // à un succès compte pour 1, pas pour la somme).
+            $merged['cycles'] = $newer['succeeded'] ? 0 : $older['cycles'] + $newer['cycles'];
+            $merged['creationAttemptsBefore'] = min($older['creationAttemptsBefore'], $newer['creationAttemptsBefore']);
+            $merged['creationAttemptsTotalBefore'] = min($older['creationAttemptsTotalBefore'], $newer['creationAttemptsTotalBefore']);
+            $merged['resetBeforeCount'] = ($older['resetBeforeCount'] || $newer['resetBeforeCount']);
+            if ($older['succeeded'] || $newer['succeeded']) {
+                // Re-review 10 : un succès remet les compteurs à zéro ; la part postérieure au succès repart de 0 (jamais du compteur lu avant lui).
+                // Re-review 11 : la photo fusionnée doit aussi REMETTRE la base antérieure à zéro avant de compter l'échec postérieur au succès
+                // (si la transaction est annulée, la base est celle d'avant les deux cycles, avec ses compteurs d'avant le succès).
+                $merged['creationAttemptsBefore'] = 0;
+                $merged['creationAttemptsTotalBefore'] = 0;
+                $merged['resetBeforeCount'] = true;
+            }
+            $merged['creationAttempts'] = $merged['creationAttemptsBefore'] + $merged['cycles'];
+            $merged['creationAttemptsTotal'] = $merged['creationAttemptsTotalBefore'] + $merged['cycles'];
+            // Re-review 11 : un succès plus ancien a remis les renvois à zéro, ceux de la plus récente seuls comptent (max les ressusciterait).
+            $merged['resendAttempts'] = $older['succeeded'] ? $newer['resendAttempts'] : max($older['resendAttempts'], $newer['resendAttempts']);
+        }
+        // Re-review 8 : hash différents (le contenu a changé entre les deux cycles) : les compteurs d'un hash ne se reportent pas sur un autre,
+        // on garde ceux de la plus récente seule (`$merged = $newer` les porte déjà : cycles, avant, tentatives, renvois).
+        $merged['attemptAt'] = max($older['attemptAt'], $newer['attemptAt']);
+        $mixedBase = $mixedD2 ? ($newer['noAttempt'] ? $older : $newer) : $newer;   // photo qui fait foi (la plus récente, sauf D2 mêlée à une photo normale)
+        $merged['candidate'] = $sameHash ? $this->mergeCandidatePairs($older['candidate'], $newer['candidate']) : $mixedBase['candidate'];
+        $merged['succeeded'] = !empty($mixedBase['succeeded']);   // celui de la plus récente
+        $merged['noAttempt'] = ($older['noAttempt'] && $newer['noAttempt']);   // un cycle raté dans l'une des deux photos compte
+        $merged['d2Failed'] = ($merged['noAttempt'] && ($older['d2Failed'] || $newer['d2Failed']));
+        if (!$mixedD2) {
+            // Migration depuis une ligne de repli : clés de la plus récente d'abord, celles de l'autre photo complètent ; retraits réunis.
+            $merged['carryKeys'] = $newer['carryKeys'] + $older['carryKeys'];
+            $merged['fallbackUnsetKeys'] = array_values(array_unique(array_merge($older['fallbackUnsetKeys'], $newer['fallbackUnsetKeys'])));
+            $merged['fallbackRowId'] = $newer['fallbackRowId'] > 0 ? $newer['fallbackRowId'] : $older['fallbackRowId'];
+            $merged['shopifyProductId'] = $newer['shopifyProductId'] !== '' ? $newer['shopifyProductId'] : $older['shopifyProductId'];
+            $merged['fallbackLotReplaced'] = ($older['fallbackLotReplaced'] || $newer['fallbackLotReplaced']);
+        }
+        $merged['priorHash'] = array_key_exists('priorHash', $older) ? $older['priorHash'] : (isset($newer['priorHash']) ? $newer['priorHash'] : null);
+        // Re-review 11 : jetons. L'écriture la plus récente fait foi pour `writeToken` (`$merged = $newer` le porte déjà) ; l'état LU au début de la
+        // séquence est celui de la plus ancienne photo (`priorWriteToken`), comme `priorHash`.
+        $merged['writeToken'] = $mixedBase['writeToken'];
+        $merged['priorWriteToken'] = array_key_exists('priorWriteToken', $older) ? $older['priorWriteToken'] : (array_key_exists('priorWriteToken', $newer) ? $newer['priorWriteToken'] : null);
+        return $merged;
+    }
+
+    /**
+     * Ne garde des paires {h, m} que celles dont le média est dans `$ids` (re-review 8 : un `order` ou un candidat ne doit pas désigner un média
+     * supprimé chez Shopify).
+     *
+     * @param array|null $pairs Paires {h, m} ou null
+     * @param string[]   $ids   Identifiants de médias conservés
+     * @return array|null null si aucune paire ne reste
+     * @since 2.7.0
+     */
+    private function filterPairsByMediaIds($pairs, array $ids)
+    {
+        if (!is_array($pairs)) {
+            return null;
+        }
+        $kept = array();
+        foreach ($pairs as $pair) {
+            if (is_array($pair) && isset($pair['m']) && in_array($pair['m'], $ids, true)) {
+                $kept[] = $pair;
+            }
+        }
+        return empty($kept) ? null : $kept;
+    }
+
+    /**
+     * Jeton d'écriture NEUF (re-review 12). Création : 16 hex ; écriture sans création (réordonnancement seul, adoption, « Forcer ») : `r` + 16 hex.
+     * Repli si random_bytes() lève (entropie) : uniqid + mt_rand, jamais d'exception.
+     *
+     * @param bool $nonCreation true pour une écriture qui remet les compteurs à zéro sans créer de lot
+     * @return string
+     * @since 2.7.0
+     */
+    private function newWriteToken($nonCreation = false)
+    {
+        try {
+            $token = bin2hex(random_bytes(8));
+        } catch (\Throwable $e) {
+            $token = substr(md5(uniqid('', true) . mt_rand()), 0, 16);
+        }
+        return $nonCreation ? 'r' . $token : $token;
+    }
+
+    /**
+     * @param string|null $token Jeton lu en base
+     * @return bool true si le jeton vient d'une écriture sans création (`r…`)
+     * @since 2.7.0
+     */
+    private function isNonCreationWriteToken($token)
+    {
+        return is_string($token) && strlen($token) === 17 && $token[0] === 'r';
+    }
+
+    /**
+     * Calcule le JSON `shopify_media_ids` à écrire quand une photo de médias créés rejoint la ligne TELLE QU'ELLE EST EN BASE (re-review 7).
+     * Fonction pure. Remplace tout « écarter la photo si elle semble périmée » (indices d'horodatage, de hash, d'ids : prouvés contournables)
+     * par une FUSION monotone et sans perte :
+     *   - `ids` = (ids en base ∪ `createdIds`) \ `deletedIds` : un id créé n'est JAMAIS retiré, un id supprimé chez Shopify ne revient pas ;
+     *   - base déjà plus aboutie (même hash que la photo ET `order` présent, appliqué ou non) : on n'écrit que l'union des ids, tout le reste est conservé ;
+     *   - base d'un autre contenu que la photo ET que celui d'avant le cycle (un cycle ultérieur l'a changé) : union des ids seulement ;
+     *   - même hash sans ordre appliqué : compteurs = max(base, photo), horodatage = max, candidats fusionnés (ceux de la base d'abord) ;
+     *   - base inchangée depuis le début du cycle (hash d'avant le cycle, ou aucun) : la photo s'applique (hash, candidat, compteurs).
+     * Idempotente : rejouer la même photo sur le résultat redonne le même JSON.
+     *
+     * @param array       $state     Photo normalisée
+     * @param string|null $rawStored `shopify_media_ids` brut de la ligne (null / vide : aucune provenance enregistrée)
+     * @return array{json: ?string, payload: array, ids: string[], mode: string} json = null : écriture refusée (état trop volumineux même sans les clés de réconciliation)
+     * @since 2.7.0
+     */
+    private function computeMergedCreatedBatchPayload(array $state, $rawStored)
+    {
+        $stored = $this->decodeKnownModuleMediaIds($rawStored);
+        $ids = array_values(array_diff(array_unique(array_merge($stored['ids'], $state['createdIds'])), $state['deletedIds']));
+        sort($ids);
+        $priorHash = array_key_exists('priorHash', $state) ? $state['priorHash'] : $stored['hash'];
+        $sameContent = ($stored['hash'] !== null && $stored['hash'] === $state['hash']);
+        $unchangedSinceCycle = ($stored['hash'] === null || $stored['hash'] === $priorHash);
+        $storedCandidatePairs = ($stored['order_candidate'] !== null && $stored['order_candidate']['hash'] === $stored['hash']) ? $stored['order_candidate']['pairs'] : null;
+        // Re-review 11 : la base porte-t-elle une écriture de création POSTÉRIEURE à la photo ? Décidé par JETON d'écriture, jamais par horodatage
+        // (en secondes : égalité de seconde, rejeu après commit, horloge qui recule, toutes les comparaisons étaient contournables). Non postérieure :
+        //  - base sans jeton (JSON d'avant ce lot : traité comme non postérieur, comportement antérieur) ;
+        //  - base.write_token = photo.writeToken : c'est l'écriture de CE cycle (rejeu après son propre commit) ;
+        //  - base.write_token = photo.priorWriteToken : la base est exactement l'état lu au début du cycle (rollback externe).
+        // Tout autre jeton = écriture d'un AUTRE cycle, postérieure : max(base, photo), jamais de remise à zéro.
+        $priorWriteToken = array_key_exists('priorWriteToken', $state) ? $state['priorWriteToken'] : null;
+        $baseNotLaterThanPhoto = ($stored['write_token'] === null
+            || ($state['writeToken'] !== null && $stored['write_token'] === $state['writeToken'])
+            || ($priorWriteToken !== null && $stored['write_token'] === $priorWriteToken));
+        // Re-review 12 : « le jeton en base désigne TOUJOURS le dernier écrivain des compteurs ». Une photo qui écrit des compteurs (échec : max avec
+        // la base ; succès sur base non postérieure : remise à zéro) pose SON jeton, que la base soit postérieure ou non : une photo succeeded périmée
+        // ne peut plus se prendre pour « son propre commit » en retrouvant le jeton d'une base qui n'est plus la sienne. Une photo qui n'écrit AUCUN
+        // compteur (ids seuls, succès sur base postérieure) laisse le jeton de la base.
+        $photoToken = $state['writeToken'] !== null ? $state['writeToken'] : $stored['write_token'];
+        // Base postérieure écrite par un réordonnancement seul / une adoption / un « Forcer » (jeton de type `r…`, voir newWriteToken()) : ces
+        // écritures ont remis les compteurs à zéro APRÈS l'échec de la photo, qui ne les ressuscite pas (ids et candidat sont seuls fusionnés).
+        $laterReset = (!$baseNotLaterThanPhoto && $this->isNonCreationWriteToken($stored['write_token']));
+
+        // Re-review 8 : même hash ET `order` présent (appliqué OU non : un `order` à `order_applied = false` est un état plus abouti qu'une photo
+        // qui n'en porte pas) : la photo n'apporte que ses ids. Les paires d'`order` / de candidat qui désignent un média supprimé sont retirées.
+        // Re-review 12 : base POSTÉRIEURE (autre jeton) et hash différent : la photo n'apporte que ses ids, même si le hash d'avant le cycle
+        // concorde (sinon hash/compteurs de la photo seraient mélangés au jeton de la base).
+        // Re-review 7 (Gap MEDIUM-1 / Edge LOW-1 / Blind LOW-1) : une photo `noAttempt` (envoi D2) n'apporte QUE ses ids, QUEL QUE SOIT le hash stocké
+        // (y compris nul : `sameContent` exige un hash non nul, et une photo D2 sur un état sans hash passait en « photo appliquée » qui retire les clés
+        // liées au lot). Elle ne remplace jamais le hash, les compteurs ni l'état du lot.
+        $photoIdsOnly = !empty($state['noAttempt']);
+        // Re-review 7 (Edge MEDIUM-1) : migration depuis une ligne de repli. La photo D2 porte alors les clés d'état lues sur la repli (`carryKeys`) ;
+        // si la porteuse n'a aucun contenu en base (écriture directe annulée par un rollback englobant), elles migrent ICI, comme l'écriture directe.
+        $migrate = ($photoIdsOnly && $state['fallbackRowId'] > 0 && $stored['hash'] === null);
+        $idsOnly = ($photoIdsOnly || ($sameContent && $stored['order'] !== null) || (!$sameContent && (!$unchangedSinceCycle || !$baseNotLaterThanPhoto)));
+        $storedOrder = $idsOnly ? $this->filterPairsByMediaIds($stored['order'], $ids) : null;
+        if ($idsOnly && !$photoIdsOnly && $sameContent && $storedOrder === null && !empty($state['succeeded'])) {
+            // Re-review 9 : le filtre a vidé tout l'`order` de la base ET la photo est un cycle réussi : plus rien d'« abouti » à préserver,
+            // on retombe sur « photo appliquée » (le candidat de la photo est conservé).
+            $idsOnly = false;
+        }
+        if ($idsOnly) {
+            $resend = $stored['order_resend_attempts'];
+            $attempts = $stored['creation_attempts'];
+            $total = $stored['creation_attempts_total'];
+            $attemptAt = $stored['creation_attempt_at'];
+            $idsOnlyCandidatePairs = $storedCandidatePairs;
+            $idsOnlyToken = $stored['write_token'];
+            $idsOnlyHash = $stored['hash'];
+            if ($migrate) {
+                // Même contenu que l'écriture directe annulée : hash et compteurs de la repli (max avec la base), jeton de l'écriture directe.
+                $idsOnlyHash = $state['hash'];
+                $resend = max($resend, $state['resendAttempts']);
+                $attempts = max($attempts, $state['creationAttempts']);
+                $total = max($total, $state['creationAttemptsTotal']);
+                $attemptAt = max((int) $attemptAt, $state['attemptAt']);
+                $idsOnlyToken = $stored['write_token'] !== null ? $stored['write_token'] : $state['writeToken'];
+            } elseif ($sameContent && empty($state['succeeded']) && $laterReset) {
+                // Re-review 12 : base remise à zéro APRÈS l'échec de cette photo : compteurs de la base conservés, candidat fusionné.
+                $idsOnlyCandidatePairs = $this->mergeCandidatePairs($storedCandidatePairs, $state['candidate']);
+            } elseif ($sameContent && empty($state['succeeded'])) {
+                $idsOnlyToken = $photoToken;
+                // Re-review 9 : `order`, `order_applied` et hash restent ceux de la base, mais les compteurs de la photo ne sont pas perdus
+                // (plafond de création contourné si l'exception se répétait) : max(base, photo), sauf cycle réussi.
+                $resend = max($resend, $state['resendAttempts']);
+                $attempts = max($attempts, $state['creationAttempts']);
+                $total = max($total, $state['creationAttemptsTotal']);
+                $attemptAt = max((int) $attemptAt, $state['attemptAt']);
+                // Re-review 10 : le candidat de la photo (même hash) n'est pas perdu non plus (adoption), filtré sur les ids restants plus bas.
+                $idsOnlyCandidatePairs = $this->mergeCandidatePairs($storedCandidatePairs, $state['candidate']);
+            } elseif ($sameContent && !empty($state['succeeded']) && $baseNotLaterThanPhoto) {
+                // Re-review 10 : photo d'un cycle RÉUSSI (même règle que « photo appliquée ») : remise à zéro des compteurs, sauf si la base
+                // porte un échec POSTÉRIEUR à la photo (ses compteurs sont alors conservés).
+                $resend = 0;
+                $attempts = 0;
+                $total = 0;
+                $idsOnlyToken = $photoToken;
+            }
+            // Protocole d'état unique (A2) : le contenu de la base est conservé, donc TOUTES ses clés 2.6.9 aussi (media_fp restreint aux ids restants).
+            $idsOnlyCarry = $this->variantMediaStateKeysFromRaw($rawStored);
+            if ($migrate) {
+                $idsOnlyCarry = $idsOnlyCarry + (is_array($state['carryKeys']) ? $state['carryKeys'] : array());   // les clés de la base priment
+            }
+            if (isset($idsOnlyCarry['media_fp'])) {
+                $idsOnlyCarry['media_fp'] = array_intersect_key($idsOnlyCarry['media_fp'], array_flip(array_map(array($this, 'toMediaIdBare'), $ids)));
+                if (empty($idsOnlyCarry['media_fp'])) {
+                    unset($idsOnlyCarry['media_fp']);
+                }
+            }
+            $payload = $this->buildKnownMediaPayload($ids, $idsOnlyHash, $storedOrder, $stored['order_applied'], $this->filterPairsByMediaIds($idsOnlyCandidatePairs, $ids), $resend,
+                $attempts, $stored['inflight_since'], $stored['partial_read_since'], $attemptAt, $total, $idsOnlyToken, $idsOnlyCarry);
+            $carryForBound = $idsOnlyCarry;
+            $mode = $sameContent ? 'ids seuls : état plus abouti en base' : 'ids seuls : contenu modifié depuis';
+        } else {
+            $attempts = $state['creationAttempts'];
+            $total = $state['creationAttemptsTotal'];
+            $resend = $state['resendAttempts'];
+            $attemptAt = $state['attemptAt'];
+            $candidate = $state['candidate'];
+            if (!empty($state['succeeded'])) {
+                // Cycle RÉUSSI dont l'écriture a été annulée par un rollback englobant : aucune tentative ratée à compter.
+                // Re-review 11 : un succès ne compte pas comme un échec, même si la base porte un échec POSTÉRIEUR : max(base, 0) ci-dessous.
+                $attempts = 0;
+                $total = 0;
+                $resend = 0;
+            }
+            if ($sameContent) {
+                if ($laterReset) {
+                    // Re-review 12 : compteurs de la base remise à zéro après la photo, conservés tels quels.
+                    $attempts = $stored['creation_attempts'];
+                    $total = $stored['creation_attempts_total'];
+                    $resend = $stored['order_resend_attempts'];
+                } elseif (!$baseNotLaterThanPhoto || (empty($state['succeeded']) && !$state['resetBeforeCount'])) {
+                    // Re-review 9 : un cycle réussi remet les compteurs (tentatives, cumul, renvois) à zéro, la base ne les relève pas.
+                    // Re-review 11 : base postérieure = max(base, photo) toujours ; photo fusionnée « succès puis échec » (`resetBeforeCount`) sur la
+                    // base d'avant ses cycles = on repart de zéro avant de compter l'échec, la base antérieure ne le relève pas.
+                    $attempts = max($attempts, $stored['creation_attempts']);
+                    $total = max($total, $stored['creation_attempts_total']);
+                    $resend = max($resend, $stored['order_resend_attempts']);
+                }
+                $attemptAt = $laterReset ? (int) $stored['creation_attempt_at'] : max($attemptAt, (int) $stored['creation_attempt_at']);
+                $candidate = $this->mergeCandidatePairs($storedCandidatePairs, $candidate);
+            }
+            // Jeton : la photo qui écrit des compteurs pose le sien ; succès sur base postérieure ou base remise à zéro après la photo : celui de la base.
+            $writtenToken = ((empty($state['succeeded']) && !$laterReset) || $baseNotLaterThanPhoto) ? $photoToken : $stored['write_token'];
+            // Protocole d'état unique (A2) : même contenu que la base -> toutes ses clés 2.6.9 ; contenu différent (photo appliquée = nouveau lot) ->
+            // celles qui décrivent le lot (empreintes, marqueur, adoption) sont périmées et retirées, les médias gardés en attente et les compteurs de
+            // renvoi survivent (ils ne dépendent pas du contenu du lot).
+            $appliedCarry = $this->variantMediaStateKeysFromRaw($rawStored, $sameContent ? array() : self::VARIANT_MEDIA_LOT_BOUND_KEYS);
+            if (isset($appliedCarry['media_fp'])) {
+                $appliedCarry['media_fp'] = array_intersect_key($appliedCarry['media_fp'], array_flip(array_map(array($this, 'toMediaIdBare'), $ids)));
+                if (empty($appliedCarry['media_fp'])) {
+                    unset($appliedCarry['media_fp']);
+                }
+            }
+            $payload = $this->buildKnownMediaPayload($ids, $state['hash'], null, false, $this->filterPairsByMediaIds($candidate, $ids), $resend, $attempts, null, null, $attemptAt, $total, $writtenToken, $appliedCarry);
+            $carryForBound = $appliedCarry;
+            $mode = $sameContent ? 'fusion, même contenu' : 'photo appliquée';
+        }
+        // Borne d'écriture appliquée aussi à cette écriture de secours (A2) ; null = refus (journalisé), jamais un JSON tronqué.
+        return array('json' => $this->encodeKnownMediaPayloadBounded($payload, $carryForBound, 'persistance de secours des médias créés'), 'payload' => $payload, 'ids' => $ids, 'mode' => $mode);
+    }
+
+    /**
+     * Écriture effective de la persistance de secours, dans SA PROPRE transaction (profondeur 0 attendue), par FUSION avec la ligne en base
+     * (re-review 7, voir computeMergedCreatedBatchPayload()) : la ligne est relue `FOR UPDATE` dans la même transaction, jamais une photo
+     * n'écrase l'état courant. Tout le corps est dans le `try` (re-review 5, M3) : un `begin()`/`commit()` qui LÈVE est un échec journalisé,
+     * jamais une exception qui sortirait du `catch` de l'appelant ; le rollback est lui aussi protégé.
+     *
+     * Idempotente : un contenu déjà identique n'émet AUCUN UPDATE (MySQL compte 0 ligne modifiée, ce qui n'est pas une erreur) ; en revanche un
+     * UPDATE d'un contenu DIFFÉRENT qui ne touche aucune ligne reste un échec (ligne absente, boutique non concordante). Ne touche jamais
+     * `order` d'un état plus abouti.
+     *
+     * @param array  $state      Photo des médias créés (voir persistCreatedBatchOutsideCycleTransaction())
+     * @param string $productRef Référence du produit (journal)
+     * @return bool true si la ligne contient (désormais) la fusion
+     * @since 2.7.0
+     */
+    private function writeCreatedBatchState(array $state, $productRef)
+    {
+        $state = $this->normalizeCreatedBatchState($state);
+        $written = false;
+        $failure = '';
+        $merge = null;
+        $unchanged = false;
+        $rowMissing = false;
+        try {
+            $this->db->begin();
+            $result = SqlUtils::executeQuery($this->db, $this->buildImagesProductMappingSelectSql() . " FOR UPDATE", "reading stored media state before the rescue write", false, [(int) $state['rowId']]);
+            $row = ($result !== false && $result !== null) ? $this->db->fetch_object($result) : null;
+            if (!$row) {
+                $failure = ' (ligne de mapping introuvable ou illisible)';
+                $rowMissing = true;
+            } else {
+                $rawStored = isset($row->shopify_media_ids) ? $row->shopify_media_ids : null;
+                $merge = $this->computeMergedCreatedBatchPayload($state, $rawStored);
+                $updated = true;
+                if ($merge['json'] === null) {
+                    $failure = ' (état des médias trop volumineux : écriture refusée)';
+                    $updated = false;
+                } elseif ($rawStored === $merge['json']) {
+                    $unchanged = true;   // idempotence : déjà écrit, rien à faire (affected_rows vaudrait 0 sans que ce soit une erreur)
+                } else {
+                    $updated = SqlUtils::executeQuery($this->db, $this->buildKnownMediaIdsUpdateSql($state['rowId'], (int) $this->entity), "persisting created media after an aborted cycle", false, [
+                        $merge['json'],
+                        (int) $state['rowId'],
+                        (int) $this->entity
+                    ]);
+                    if ($updated !== false) {
+                        $affected = $this->db->affected_rows($updated);
+                        if (is_int($affected) && $affected === 0) {
+                            $failure = ' (UPDATE sans effet : 0 ligne modifiée alors que le contenu diffère, ligne de mapping introuvable)';
+                            $updated = false;
+                        }
+                    }
+                }
+                $written = ($updated !== false && $this->db->commit() > 0);
+            }
+        } catch (\Throwable $e) {
+            $failure = ' (' . $e->getMessage() . ')';
+        }
+        if (!$written) {
+            try {
+                $this->db->rollback();
+            } catch (\Throwable $rollbackError) {
+                // un rollback qui lève ne doit rien masquer : l'ERR ci-dessous est journalisé dans tous les cas
+            }
+            // Re-review 9 : photo d'un cycle RÉUSSI dont la ligne a disparu (produit nettoyé dans le même cycle) : rien à perdre, simple avertissement.
+            $this->log("ImportProducts::syncProductAllImages - médias créés NON persistés pour le produit " . $productRef . " après un cycle interrompu"
+                . " (écriture en échec" . $failure . ") : ils resteront inconnus du module, doublons possibles.",
+                (!empty($state['succeeded']) && $rowMissing) ? LOG_WARNING : LOG_ERR);
+            return false;
+        }
+        // Review R3 : une écriture d'état réussie (création comprise) remet à zéro le compteur d'échecs consécutifs de la ligne porteuse.
+        $this->clearImageStateWriteFailures((int) $state['rowId'], true);
+        // Re-review 7 (Edge MEDIUM-1) : retrait des clés migrées sur la ligne de repli, SEULEMENT maintenant que la porteuse est écrite et COMMITÉE, et
+        // seulement pour les clés réellement présentes sur la porteuse (jamais un compteur retiré sans qu'il existe ailleurs).
+        if (!empty($state['fallbackUnsetKeys']) && $state['fallbackRowId'] > 0 && $state['fallbackRowId'] !== (int) $state['rowId'] && $state['shopifyProductId'] !== '' && isset($merge['payload'])) {
+            // Re-review 8 (Blind LOW-1) : filtré sur le JSON RÉELLEMENT écrit (la borne de taille peut avoir retiré des clés du payload).
+            $writtenState = is_string($merge['json']) ? json_decode($merge['json'], true) : null;
+            $writtenState = is_array($writtenState) ? $writtenState : array();
+            $migratedKeys = array_values(array_filter($state['fallbackUnsetKeys'], function ($key) use ($writtenState) {
+                return array_key_exists($key, $writtenState);
+            }));
+            if (!empty($state['fallbackLotReplaced'])) {
+                // Re-review 9 (Blind LOW-1) : lot remplacé : les clés LIÉES AU LOT de la repli sont périmées (compteur fantôme, alerte de santé périmée).
+                $migratedKeys = array_values(array_unique(array_merge($migratedKeys, array_intersect($state['fallbackUnsetKeys'], self::VARIANT_MEDIA_LOT_BOUND_KEYS))));
+            }
+            if (!empty($migratedKeys)) {
+                $this->queueVariantMediaStatePatch($state['fallbackRowId'], $state['shopifyProductId'], array(), $migratedKeys);
+            }
+        }
+        if ($unchanged) {
+            $this->log("ImportProducts::syncProductAllImages - " . count($merge['ids']) . " média(s) créé(s) déjà persistés pour le produit " . $productRef . " (écriture idempotente, aucun UPDATE).", LOG_DEBUG);
+            return true;
+        }
+        $this->log("ImportProducts::syncProductAllImages - " . count($merge['ids']) . " média(s) connu(s) persistés malgré l'interruption du cycle pour le produit "
+            . $productRef . " (" . $merge['mode'] . " ; tentative de création " . (int) (isset($merge['payload']['creation_attempts']) ? $merge['payload']['creation_attempts'] : 0) . "/" . self::IMAGE_CREATION_MAX_ATTEMPTS
+            . ", cumul " . (int) (isset($merge['payload']['creation_attempts_total']) ? $merge['payload']['creation_attempts_total'] : 0) . "/" . self::IMAGE_CREATION_TOTAL_MAX_ATTEMPTS . ").", LOG_WARNING);
+        return true;
+    }
+
+    /**
+     * Review R3 (Blind H1, Edge R3-E1 / R3-E2), révisée en R4 (Edge E3, Blind L3) : l'écriture de l'état de ce produit est-elle CERTAINE d'être refusée ? Appelée AVANT toute mutation.
+     * La charge est construite comme celle de l'écriture réelle (saveKnownModuleMediaIds() : même buildKnownMediaPayload(), `variant_media_restore` lue en base si la provenance ne la porte pas,
+     * jeton de même forme), SANS effet de bord (aucun jeton réel n'est créé) et sans le moindre journal (measureKnownMediaPayloadFit()). `order_applied` est pris à `true` : c'est la borne BASSE
+     * (`false` pèse 1 octet de plus, connu seulement après la mutation) : un refus annoncé est donc certain, jamais un faux positif.
+     * Causes : (a) aucune ligne de mapping modifiable dans la portée de la boutique : BLOQUÉ, sauf ligne provisoire `TEMP_LOCK_*` d'un autre processus : REPORTÉ ; (b) la charge dépasse
+     * KNOWN_MEDIA_IDS_MAX_JSON_BYTES même sans les clés dérivables : BLOQUÉ. Une lecture impossible n'est PAS une cause (null : on ne prouve rien).
+     *
+     * @param int    $dolibarrProductId Ligne porteuse écrite
+     * @param array  $provenance        Retour de decodeKnownModuleMediaIds() (ids conservés)
+     * @param string $compositeHash     Hash composite à écrire
+     * @param array  $orderState        Verdict `reorder` (clé `order`)
+     * @return array{kind:string,reason:string,advise_force:bool}|null `kind` = `blocked` (action requise) ou `deferred` (verrou d'un autre processus, repris seul) ; `advise_force` faux quand « Forcer » ne peut rien
+     *                                                                (la clé `variant_media_restore` n'est jamais retirée par « Forcer ») ; null si rien ne prouve un refus
+     * @since 2.6.11
+     */
+    private function detectDeterministicStateWriteRefusal($dolibarrProductId, array $provenance, $compositeHash, array $orderState)
+    {
+        $rowState = $this->probeMappingRowForStateWrite($dolibarrProductId);
+        if ($rowState === 'locked') {
+            return array('kind' => 'deferred', 'reason' => "ligne de mapping verrouillée par un autre processus (ligne provisoire en cours de création), l'écriture sera possible quand il aura fini", 'advise_force' => false);
+        }
+        if ($rowState === 'absent') {
+            return array('kind' => 'blocked', 'reason' => "aucune ligne de mapping modifiable pour cette boutique (absente ou hors de la portée de la boutique)", 'advise_force' => true);
+        }
+        $mediaIds = array_values(array_unique(isset($provenance['ids']) && is_array($provenance['ids']) ? $provenance['ids'] : array()));
+        sort($mediaIds);
+        $carryKeys = $this->variantMediaStateKeysFromProvenance($provenance);
+        if (!array_key_exists(self::VARIANT_MEDIA_RESTORE_KEY, $carryKeys)) {
+            // Comme saveKnownModuleMediaIds() : la clé de restauration est relue en base (lecture impossible : elle n'est pas comptée, aucune preuve).
+            $storedRestoreKey = $this->readStoredVariantMediaRestoreKey($dolibarrProductId);
+            if (is_array($storedRestoreKey)) {
+                $carryKeys += $storedRestoreKey;
+            }
+        }
+        $payload = $this->buildKnownMediaPayload($mediaIds, $compositeHash, isset($orderState['order']) ? $orderState['order'] : null, true, null, 0, 0, null, null, null, 0, 'r' . str_repeat('0', 16), $carryKeys);
+        $fit = $this->measureKnownMediaPayloadFit($payload, $carryKeys);
+        if (!$fit['fits']) {
+            return array('kind' => 'blocked', 'reason' => "état des médias au-delà de la borne de " . self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES . " octets, même sans les clés dérivables"
+                . ($fit['cause'] === 'restore' ? " (la clé `variant_media_restore`, jamais retirée, le fait dépasser)" : ""), 'advise_force' => ($fit['cause'] !== 'restore'));
+        }
+        return null;
+    }
+
+    /**
+     * Review R4 (Edge E3) : la charge `shopify_media_ids` tient-elle dans la borne ? MÊME algorithme que encodeKnownMediaPayloadBounded() (retrait une à une des clés dérivables, jamais de
+     * `variant_media_restore`), sans aucun journal. Un test d'équivalence fige la parité des deux.
+     *
+     * @param array $payload   Charge utile
+     * @param array $carryKeys Clés 2.6.9 recopiées
+     * @return array{fits:bool,cause:string|null} `cause` = `restore` si seule la clé de restauration fait dépasser la borne, `size` sinon, null quand la charge tient
+     * @since 2.6.11
+     */
+    private function measureKnownMediaPayloadFit(array $payload, array $carryKeys)
+    {
+        $fits = function (array $candidate) {
+            $json = json_encode($candidate);
+            return $json !== false && strlen($json) <= self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES;
+        };
+        if ($fits($payload)) {
+            return array('fits' => true, 'cause' => null);
+        }
+        foreach (array_values(array_diff(array_keys($carryKeys), array(self::VARIANT_MEDIA_RESTORE_KEY))) as $carryKey) {
+            unset($payload[$carryKey]);
+            if ($fits($payload)) {
+                return array('fits' => true, 'cause' => null);
+            }
+        }
+        $cause = 'size';
+        if (array_key_exists(self::VARIANT_MEDIA_RESTORE_KEY, $carryKeys)) {
+            $withoutRestore = $payload;
+            unset($withoutRestore[self::VARIANT_MEDIA_RESTORE_KEY]);
+            if ($fits($withoutRestore)) {
+                $cause = 'restore';
+            }
+        }
+        return array('fits' => false, 'cause' => $cause);
+    }
+
+    /**
+     * Review R3, révisée en R4 (Edge E3, Blind L3) : état de la ligne de mapping pour l'écriture d'état, dans la même portée que l'UPDATE de buildKnownMediaIdsUpdateSql() (entité, boutique,
+     * ligne provisoire exclue). Aucune colonne lue (existence seule : `shopify_media_ids`, jusqu'à 60 Ko, n'est jamais chargée ici).
+     *
+     * @param int $dolibarrProductId Ligne porteuse
+     * @return string|null `writable` | `locked` (seule une ligne provisoire `TEMP_LOCK_*` d'un autre processus existe : l'UPDATE l'exclut, elle se libérera) | `absent` | null = lecture impossible (aucune preuve)
+     * @since 2.6.11
+     */
+    private function probeMappingRowForStateWrite($dolibarrProductId)
+    {
+        try {
+            $base = "fk_product = " . (int) $dolibarrProductId . " AND entity = " . (int) $this->entity;
+            $writableWhere = $base . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'";
+            $result = SqlUtils::executeQuery($this->db, "SELECT 1 AS found FROM " . MAIN_DB_PREFIX . $this->table_element . " WHERE " . $writableWhere . $this->resolveMappingStoreWriteScope($writableWhere) . " LIMIT 1",
+                "probing the media state row before any mutation", false, []);
+            if (!$result) {
+                return null;
+            }
+            $found = is_object($this->db->fetch_object($result));
+            $this->db->free($result);
+            if ($found) {
+                return 'writable';
+            }
+            $lockedWhere = $base . " AND shopifyProductId LIKE 'TEMP\\_LOCK\\_%'";
+            $result = SqlUtils::executeQuery($this->db, "SELECT 1 AS found FROM " . MAIN_DB_PREFIX . $this->table_element . " WHERE " . $lockedWhere . $this->resolveMappingStoreWriteScope($lockedWhere) . " LIMIT 1",
+                "probing a placeholder media state row", false, []);
+            if (!$result) {
+                return null;
+            }
+            $locked = is_object($this->db->fetch_object($result));
+            $this->db->free($result);
+            return $locked ? 'locked' : 'absent';
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Review R3 : un produit dont l'état des médias n'est pas écrit pour une cause DÉTERMINISTE est exposé comme BLOQUÉ (action requise), jamais comme « reporté ».
+     *
+     * @param object $dolParentProduct Produit Dolibarr (référence)
+     * @param bool   $adviseForce      « Forcer le renvoi complet » règle la cause (faux : correction manuelle, R5)
+     * @return void
+     * @since 2.6.11
+     */
+    private function markImageStateWriteStuck($dolParentProduct, $adviseForce = true)
+    {
+        $this->imagesStateWriteStuckCount++;
+        if (!$adviseForce) {
+            $this->imagesStateWriteStuckManualCount++;
+        }
+        if (count($this->imagesStateWriteStuckRefs) < 20) {
+            $this->imagesStateWriteStuckRefs[] = (string) $dolParentProduct->ref;
+        }
+    }
+
+    /**
+     * Review R4 (Blind L2, Accept LOW-2) : un produit au PLAFOND d'échecs transitoires d'écriture d'état n'est pas « bloqué » : plus aucune mutation ni envoi chez Shopify, mais l'écriture d'état
+     * est retentée à chaque cycle et la synchronisation reprend d'elle-même dès qu'elle réussit. Famille d'exposition propre.
+     *
+     * @param object $dolParentProduct Produit Dolibarr (référence)
+     * @return void
+     * @since 2.6.11
+     */
+    private function markImageStateWriteRetried($dolParentProduct)
+    {
+        $this->imagesStateWriteRetriedCount++;
+        if (count($this->imagesStateWriteRetriedRefs) < 20) {
+            $this->imagesStateWriteRetriedRefs[] = (string) $dolParentProduct->ref;
+        }
+    }
+
+    /**
+     * Clé de la carte des échecs d'écriture d'état : `<boutique de mapping>:<ligne porteuse>`.
+     *
+     * Limite connue (review R4, Blind L6) : si une installation mono-boutique passe de `fk_store = 0` (chemin historique) à une boutique par défaut `> 0`, la clé change : les compteurs
+     * en cours repartent de zéro (un produit au plafond refait au plus 5 cycles de mutations) et les anciennes entrées sont évincées par la borne de la carte. Sans autre conséquence ; à traiter avec la
+     * forme définitive du compteur (story 2.7.0).
+     *
+     * @param int $carrierId Ligne porteuse
+     * @return string
+     * @since 2.6.11
+     */
+    private function imageStateFailureKey($carrierId)
+    {
+        return (int) $this->getMappingStoreId() . ':' . (int) $carrierId;
+    }
+
+    /**
+     * Carte {clé => échecs consécutifs} lue (une fois par cycle, filtrée par entité) dans la constante IMAGE_STATE_FAILURE_COUNTERS_CONST. Lecture refusée par la base : carte VIDE pour décider ce cycle (aucun plafond connu), mémorisée comme illisible (`false`), jamais réécrite par ce cycle. Valeur lue mais indécodable (R5) : carte VIDE pour décider, remplacée par le flush.
+     *
+     * @return array<string,int>
+     * @since 2.6.11
+     */
+    private function loadImageStateFailureCounters()
+    {
+        if ($this->imageStateFailureCounters === null) {
+            $unreadableValue = false;
+            $map = doli2shopImageStateFailuresRead($this->db, (int) $this->entity, $unreadableValue);
+            if ($map === null) {
+                $this->log("ImportProducts::loadImageStateFailureCounters - lecture de la carte des échecs d'écriture d'état refusée par la base : plafond non connu ce cycle, la carte ne sera pas modifiée", LOG_WARNING);
+                $this->imageStateFailureCounters = false;
+            } else {
+                if ($unreadableValue) {
+                    $this->log("ImportProducts::loadImageStateFailureCounters - la valeur de la carte des échecs d'écriture d'état est illisible (tronquée ou modifiée) : plafond non connu ce cycle, elle sera REMPLACÉE par la carte du cycle au prochain échec compté", LOG_WARNING);
+                }
+                $this->imageStateFailureCounters = $map;
+            }
+        }
+        return is_array($this->imageStateFailureCounters) ? $this->imageStateFailureCounters : array();
+    }
+
+    /**
+     * @param int $carrierId Ligne porteuse
+     * @return int Échecs consécutifs d'écriture d'état (0 = aucun) : carte lue + changements en attente de ce processus
+     * @since 2.6.11
+     */
+    private function getImageStateWriteFailures($carrierId)
+    {
+        $map = $this->loadImageStateFailureCounters();
+        $key = $this->imageStateFailureKey($carrierId);
+        $value = isset($map[$key]) ? (int) $map[$key] : 0;
+        if (isset($this->imageStateFailurePending[$key])) {
+            $change = $this->imageStateFailurePending[$key];
+            if (!empty($change['reset'])) {
+                $value = 0;
+            }
+            $value = min(self::IMAGE_STATE_WRITE_MAX_FAILURES, $value + (int) $change['inc']);
+        }
+        return $value;
+    }
+
+    /**
+     * Ajoute des échecs (changement RELATIF, appliqué sur la carte relue à l'écriture) : persisté même si le cycle est annulé (le refus d'écriture a bien eu lieu).
+     *
+     * @param int $carrierId Ligne porteuse
+     * @param int $amount    Échecs à ajouter
+     * @return void
+     * @since 2.6.11
+     */
+    private function stageImageStateFailureIncrement($carrierId, $amount = 1)
+    {
+        $key = $this->imageStateFailureKey($carrierId);
+        $change = isset($this->imageStateFailurePending[$key]) ? $this->imageStateFailurePending[$key] : array('reset' => false, 'uncommitted' => false, 'inc' => 0);
+        $change['inc'] += max(1, (int) $amount);
+        $this->imageStateFailurePending[$key] = $change;
+    }
+
+    /**
+     * Une écriture d'état réussie remet le compteur à zéro. La remise à zéro est un changement relatif qui n'existe que si une valeur est connue (carte lue, au plus UNE requête par cycle, au premier succès
+     * d'écriture d'état ; un cycle sans écriture d'état ne lit rien). `$durable` faux (défaut) : posée dans la transaction du cycle, ABANDONNÉE si le cycle est annulé (discardImageStateResetsOfRolledBackCycle()) ;
+     * vrai : l'écriture d'état est déjà COMMITÉE (persistance de secours, « Forcer »).
+     *
+     * @param int  $carrierId Ligne porteuse
+     * @param bool $durable   L'écriture d'état qui motive la remise à zéro est déjà commitée
+     * @return void
+     * @since 2.6.11
+     */
+    private function clearImageStateWriteFailures($carrierId, $durable = false)
+    {
+        if ($this->getImageStateWriteFailures($carrierId) > 0) {
+            $this->imageStateFailurePending[$this->imageStateFailureKey($carrierId)] = array('reset' => true, 'uncommitted' => !$durable, 'inc' => 0);
+        }
+    }
+
+    /**
+     * COMMIT du cycle réussi (R5, Edge E4 / Gap L1) : les remises à zéro posées dans sa transaction sont désormais DURABLES (un ROLLBACK ultérieur du même objet ne doit plus les abandonner).
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    private function markImageStateResetsCommitted()
+    {
+        foreach ($this->imageStateFailurePending as $key => $change) {
+            if (!empty($change['uncommitted'])) {
+                $this->imageStateFailurePending[$key]['uncommitted'] = false;
+            }
+        }
+    }
+
+    /**
+     * Cycle annulé (ROLLBACK) : les remises à zéro posées dans sa transaction ne correspondent à aucun état écrit, elles ne sont PAS persistées. Les échecs comptés (`inc`) le sont.
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    private function discardImageStateResetsOfRolledBackCycle()
+    {
+        foreach ($this->imageStateFailurePending as $key => $change) {
+            if (!empty($change['reset']) && !empty($change['uncommitted'])) {
+                $change['reset'] = false;
+                $change['uncommitted'] = false;
+                if ((int) $change['inc'] > 0) {
+                    $this->imageStateFailurePending[$key] = $change;
+                } else {
+                    unset($this->imageStateFailurePending[$key]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Écrit les changements en attente de la carte (hors transaction : appelée par persistVariantMediaState() et par « Forcer »). Écriture ATOMIQUE sur la carte RELUE (doli2shopImageStateFailuresUpdate() :
+     * ligne verrouillée, attente de verrou bornée, dolibarr_set_const / dolibarr_del_const, entité explicite). Jusqu'à `$attempts` tentatives rapprochées (interblocage, attente brève : R5, Edge R5-E1) ;
+     * si toutes échouent, rien n'est écrit, les changements restent en file DANS CET OBJET et une fonction d'arrêt les rejoue une dernière fois à la fin du processus. Au-delà, ils sont perdus
+     * (le CRON crée un ImportProducts par boutique et par passe : pas de reprise « au cycle suivant »). Jamais d'exception.
+     *
+     * @param int $attempts Tentatives au plus (1 = une seule, pour la fonction d'arrêt)
+     * @return void
+     * @since 2.6.11
+     */
+    private function flushImageStateFailureCounters($attempts = self::IMAGE_STATE_FLUSH_ATTEMPTS)
+    {
+        if (empty($this->imageStateFailurePending)) {
+            return;
+        }
+        if ($this->getDbTransactionDepth() > 0) {
+            $this->armImageStateFailureShutdownFlush();
+            $this->log('ImportProducts::flushImageStateFailureCounters - transaction encore ouverte (profondeur ' . $this->getDbTransactionDepth() . '), écriture de la carte des échecs reportée : '
+                . count($this->imageStateFailurePending) . ' changement(s) rejoué(s) à la fin du processus s\'il n\'y a pas d\'autre flush', LOG_WARNING);
+            return;
+        }
+        $pending = $this->imageStateFailurePending;
+        $written = false;
+        $attempts = max(1, (int) $attempts);
+        for ($attempt = 1; $attempt <= $attempts && !$written; $attempt++) {
+            try {
+                $written = doli2shopImageStateFailuresUpdate($this->db, (int) $this->entity, function (array $map) use ($pending) {
+                    return doli2shopImageStateFailuresApply($map, $pending, self::IMAGE_STATE_FAILURE_COUNTERS_MAX_ENTRIES, self::IMAGE_STATE_WRITE_MAX_FAILURES);
+                });
+            } catch (\Throwable $e) {
+                $written = false;
+            }
+            if (!$written && $attempt < $attempts) {
+                $backoff = self::IMAGE_STATE_FLUSH_BACKOFF_MICROSECONDS;
+                usleep((int) $backoff[min($attempt - 1, count($backoff) - 1)]);
+            }
+        }
+        $this->imageStateFailureCounters = null;   // relue au prochain besoin
+        if ($written) {
+            $this->imageStateFailurePending = array();
+            return;
+        }
+        if ($this->imageStateInShutdownFlush) {
+            return;   // la fonction d'arrêt journalise elle-même la perte
+        }
+        $this->armImageStateFailureShutdownFlush();
+        $this->log("ImportProducts::flushImageStateFailureCounters - écriture de la carte des échecs d'écriture d'état impossible après " . $attempts . " tentative(s) (lecture ou écriture refusée) : " . count($pending)
+            . " changement(s) gardé(s) en mémoire pour CE processus seulement, un dernier essai a lieu à sa fin ; s'il échoue, ils sont PERDUS (aucun autre processus ne les reprend) et la carte en base n'est pas modifiée", LOG_WARNING);
+    }
+
+    /**
+     * Enregistre (une seule fois par objet) la fonction d'arrêt qui rejoue le flush de la carte des échecs (R5, Edge R5-E1). Jamais d'exception.
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    private function armImageStateFailureShutdownFlush()
+    {
+        if ($this->imageStateShutdownFlushArmed) {
+            return;
+        }
+        $this->imageStateShutdownFlushArmed = true;
+        try {
+            $this->registerImageStateShutdownFlush();
+        } catch (\Throwable $e) {
+            // jamais bloquant
+        }
+    }
+
+    /**
+     * Enregistrement de la fonction d'arrêt (couture de TEST : la suite la remplace pour ne rien enregistrer pour de vrai).
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    protected function registerImageStateShutdownFlush()
+    {
+        register_shutdown_function(array($this, 'flushImageStateFailureCountersAtShutdown'));
+    }
+
+    /**
+     * Fonction d'arrêt (publique pour register_shutdown_function) : rejoue UNE fois le flush de la carte des échecs si des changements sont encore en file. Idempotente (file vide = rien), sans exception ;
+     * un échec est journalisé sans promettre de reprise.
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    public function flushImageStateFailureCountersAtShutdown()
+    {
+        try {
+            if (empty($this->imageStateFailurePending)) {
+                return;
+            }
+            $this->imageStateInShutdownFlush = true;
+            $this->flushImageStateFailureCounters(1);
+            if (!empty($this->imageStateFailurePending)) {
+                $this->log("ImportProducts::flushImageStateFailureCountersAtShutdown - " . count($this->imageStateFailurePending) . " changement(s) de la carte des échecs d'écriture d'état PERDUS à la fin du processus (base indisponible ou transaction ouverte)", LOG_ERR);
+            }
+        } catch (\Throwable $e) {
+            // jamais bloquant, jamais d'exception à l'arrêt
+        }
+    }
+
+    /**
+     * Réordonnancement SEUL (2.7.0, Q1 = aucun renvoi d'image) : même contenu, autre séquence (ou réordonnancement
+     * resté en attente). Une seule mutation productReorderMedia sur les médias déjà présents — aucun
+     * stagedUploadsCreate, aucun productCreateMedia, aucune suppression. La correspondance `order` est réécrite avec
+     * `order_applied` = succès de la mutation (D4) : sur échec elle l'est avec false, et le cycle suivant ne refera QUE
+     * le réordonnancement (une mutation), jamais un renvoi.
+     *
+     * @param string $shopifyProductId  Produit Shopify
+     * @param object $dolParentProduct  Produit Dolibarr parent (journal)
+     * @param int    $dolibarrProductId Ligne de mapping portant `shopify_media_ids`
+     * @param array  $provenance        Retour de decodeKnownModuleMediaIds() (ids conservés)
+     * @param string $compositeHash     Hash composite courant (identique au hash enregistré)
+     * @param array  $orderState        Verdict 'reorder' de evaluateImageOrderState()
+     * @param array  $allImages         Images collectées (report 2.6.9, A3) : nourrissent la réconciliation des variantes ; vide = aucune réconciliation
+     * @param array  $indexHashes       Empreintes par index d'image lue
+     * @param array  $allVariantShopifyIds [id Dolibarr => id variante Shopify]
+     * @param array  $dolVariants       Déclinaisons Dolibarr
+     * @param int    $priorityRequeueProductId Ligne PARENT pour la priorité du cycle suivant
+     * @param int    $stateRowId       Ligne où l'état a été LU par le cycle ; 0 = `$dolibarrProductId`
+     * @return bool true si la correspondance ordonnée est écrite (un échec de la mutation est consigné, jamais bloquant pour le cycle) ; false si l'état N'EST PAS écrit : écriture refusée
+     *              (review R1, Blind M4) cause déterministe détectée avant toute mutation, ou plafond d'échecs transitoires atteint avec écriture toujours refusée (review R3 : alors AUCUNE mutation ni réconciliation). Contrat des deux appelants de syncProductAllImages()
+     *              (verdict `reorder`, et « toutes les images déjà chez Shopify ») : un `false` n'est jamais suivi d'un retrait de média ; le cycle COMMIT avant de rendre `false` (profondeur
+     *              de transaction rééquilibrée), il n'y a ni rollback ni boucle de reprise immédiate. Sur `false`, les variantes ne sont NI liées NI détachées (review R2, Blind M1).
+     * @since 2.7.0
+     */
+    private function reorderExistingMediaOnly($shopifyProductId, $dolParentProduct, $dolibarrProductId, array $provenance, $compositeHash, array $orderState,
+        array $allImages = array(), array $indexHashes = array(), array $allVariantShopifyIds = array(), array $dolVariants = array(), $priorityRequeueProductId = 0, $stateRowId = 0)
+    {
+        $stateRowId = (int) $stateRowId > 0 ? (int) $stateRowId : (int) $dolibarrProductId;
+        // Review R3 (Blind H1, Edge R3-E1 / R3-E2 ; refonte de R2-E3), révisée en R4 : les causes DÉTERMINISTES d'un refus d'écriture (JSON au-delà de la borne, ligne hors de la portée de la boutique)
+        // sont détectées AVANT toute mutation : rien n'est muté (ni Shopify, ni réconciliation de variantes). Journal : UNE ligne LOG_ERR au franchissement (première fois que le produit est vu bloqué,
+        // l'entrée est posée au plafond dans la carte des échecs), puis LOG_DEBUG et le compteur de cycle ; l'entrée disparaît à la première écriture d'état réussie ou par « Forcer » (R4, Edge E6).
+        // Une ligne provisoire d'un autre processus n'est pas un blocage : REPORT (le verrou se libère seul).
+        $stateWriteRefusal = $this->detectDeterministicStateWriteRefusal($dolibarrProductId, $provenance, $compositeHash, $orderState);
+        if ($stateWriteRefusal !== null) {
+            if ($stateWriteRefusal['kind'] === 'deferred') {
+                $this->imagesDeferredInFlightCount++;
+                if (count($this->imagesDeferredInFlightRefs) < 20) {
+                    $this->imagesDeferredInFlightRefs[] = (string) $dolParentProduct->ref;
+                }
+                $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : réordonnancement REPORTÉ au prochain cycle (" . $stateWriteRefusal['reason'] . ") : aucune mutation Shopify ce cycle.", LOG_INFO);
+                return false;
+            }
+            $alreadyKnownStuck = ($this->getImageStateWriteFailures($dolibarrProductId) >= self::IMAGE_STATE_WRITE_MAX_FAILURES);
+            $this->markImageStateWriteStuck($dolParentProduct, !empty($stateWriteRefusal['advise_force']));
+            if ($alreadyKnownStuck) {
+                $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : état des médias toujours non écrivable (" . $stateWriteRefusal['reason'] . "), déjà signalé : aucune mutation ce cycle.", LOG_DEBUG);
+            } else {
+                $this->stageImageStateFailureIncrement($dolibarrProductId, self::IMAGE_STATE_WRITE_MAX_FAILURES);
+                $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : l'état des médias ne PEUT PAS être écrit (cause déterministe : " . $stateWriteRefusal['reason']
+                    . ") : AUCUNE mutation Shopify, AUCUNE réconciliation de variantes, aucun média retiré tant que la cause n'est pas corrigée"
+                    . ($stateWriteRefusal['advise_force'] ? ", puis « Forcer le renvoi complet des images »" : " (« Forcer » ne retire pas cette clé : la rétablir à la main)")
+                    . ". Signalé une seule fois, puis au niveau debug et dans le résumé de cycle.", LOG_ERR);
+            }
+            return false;
+        }
+        // Échecs TRANSITOIRES consécutifs (compteur hors du JSON d'état : IMAGE_STATE_FAILURE_COUNTERS_CONST). Au plafond : aucune mutation, mais l'écriture d'état seule est retentée à chaque
+        // cycle (Edge R3-E1) : réussie, le compteur repart de zéro et la synchronisation reprend d'elle-même ; refusée, le produit reste exposé comme « écriture retentée » (jamais « bloqué »).
+        $stateWriteFailures = $this->getImageStateWriteFailures($dolibarrProductId);
+        $atFailureCap = ($stateWriteFailures >= self::IMAGE_STATE_WRITE_MAX_FAILURES);
+        $mediaIds = $orderState['mediaIds'];
+        $mutationNeeded = (empty($orderState['alreadyInOrder']) && count($mediaIds) > 1);
+        if ($atFailureCap) {
+            $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : l'état des médias n'a pas pu être écrit " . $stateWriteFailures . " fois de suite (plafond de "
+                . self::IMAGE_STATE_WRITE_MAX_FAILURES . ") : AUCUNE mutation Shopify ce cycle, écriture de l'état SEULE retentée (réordonnancement reporté, `order_applied` = faux).", LOG_DEBUG);
+        } else {
+            $this->log("ImportProducts::syncProductAllImages - ordre des images modifié, réordonnancement de " . count($mediaIds)
+                . " médias pour le produit " . $dolParentProduct->ref . " (" . $orderState['reason'] . "), aucun renvoi d'image.", LOG_INFO);
+        }
+
+        $orderApplied = true;
+        if ($atFailureCap) {
+            $orderApplied = !$mutationNeeded;
+        } elseif ($mutationNeeded) {
+            $reorderResponse = $this->shopifyApi->reorderProductMedia($shopifyProductId, $mediaIds);
+            $orderApplied = ShopifyApi::isReorderMediaSuccessful($reorderResponse);
+        }
+        if (!$orderApplied && !$atFailureCap) {
+            $this->log("ImportProducts::syncProductAllImages - Réordonnancement REFUSÉ ou sans effet pour le produit " . $dolParentProduct->ref
+                . " (errors/mediaUserErrors/job absent) : nouvelle tentative au prochain cycle, sans renvoi.", LOG_WARNING);
+        }
+
+        // Re-review 12 : toute écriture de `shopify_media_ids` pose un jeton ; ici `r…` (compteurs remis à zéro sans création).
+        $reorderToken = $this->newWriteToken(true);
+        // Protocole d'état unique (A2) : le lot ne change pas, toutes les clés 2.6.9 (media_fp, marqueur, adoption, renvoi...) sont conservées.
+        // Review R1 (Blind M4) : le retour de l'écriture est LU. Refusée (borne du JSON, échec SQL), la correspondance ordonnée n'est pas persistée : LOG_ERR, et l'appelant ne retire
+        // aucun média sur la foi d'un état qui n'existe pas. Review R3 : une écriture réussie remet le compteur d'échecs à zéro (saveKnownModuleMediaIds()).
+        $stateSaved = $this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $provenance['ids'], $compositeHash, $orderState['order'], $orderApplied, null, 0, 0, null, 0, $reorderToken,
+            $this->variantMediaStateKeysFromProvenance($provenance));
+        if (!$stateSaved) {
+            if ($atFailureCap) {
+                // Plafond déjà signalé en LOG_ERR au franchissement : ici LOG_DEBUG et le compteur de cycle (famille « écriture retentée »).
+                $this->markImageStateWriteRetried($dolParentProduct);
+                $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : écriture de l'état toujours REFUSÉE au plafond (" . $stateWriteFailures
+                    . " échecs consécutifs) : AUCUNE mutation Shopify, aucune réconciliation, aucun média retiré ; retentée à chaque cycle.", LOG_DEBUG);
+                return false;
+            }
+            // Review R3 : l'échec TRANSITOIRE est compté hors du JSON d'état (changement relatif, écrit après le cycle, même annulé) ; au plafond, plus aucune mutation.
+            $this->stageImageStateFailureIncrement($dolibarrProductId);
+            $crossing = ($stateWriteFailures + 1 >= self::IMAGE_STATE_WRITE_MAX_FAILURES);
+            $this->log("ImportProducts::syncProductAllImages - Correspondance ordonnée des images NON écrite pour le produit " . $dolParentProduct->ref
+                . " (écriture refusée ou en échec, " . ($stateWriteFailures + 1) . "/" . self::IMAGE_STATE_WRITE_MAX_FAILURES . ") : le réordonnancement sera refait au prochain cycle, aucun média ne sera retiré sur cet état, les variantes ne sont ni liées ni détachées."
+                . ($crossing ? " PLAFOND ATTEINT : plus aucune mutation Shopify pour ce produit, l'écriture de l'état est retentée à chaque cycle (signalé une seule fois, puis au niveau debug)." : ""), LOG_ERR);
+            return false;
+        }
+
+        // Report 2.6.9 (A1/A3) : une variante sans son image la retrouve au cycle où SEUL l'ordre change. Le média voulu vient de `order`
+        // (empreinte -> média, `$provenance['order_media_by_fp']`), jamais de la position que le réordonnancement vient de changer. L'état de
+        // réconciliation s'écrit sur la ligne porteuse, qui vient de recevoir l'état complet ci-dessus.
+        if (!empty($allImages)) {
+            $reorderProvenance = $provenance;
+            $reorderProvenance['order'] = $orderState['order'];
+            $this->deriveFingerprintsFromOrder($reorderProvenance, $compositeHash);
+            $this->reconcileExistingLotVariantMedia($dolParentProduct, $dolVariants, $shopifyProductId, $dolibarrProductId, (int) $priorityRequeueProductId,
+                $reorderProvenance, $reorderProvenance['ids'], $allImages, $indexHashes, $allVariantShopifyIds);
+        }
+        return true;
+    }
+
+    /**
+     * Rend le « Forcer le renvoi complet des images » réellement forçant (2.7.0, D6).
+     *
+     * Effacer seulement la ligne `doli2shop_image_hashes` ne suffisait pas : le JSON `shopify_media_ids` gardait son
+     * `hash`, et le cycle immédiat passait par le chemin « lot réutilisé » (médias repris tels quels, aucun renvoi,
+     * ordre inchangé) tout en affichant le message de succès. Cette méthode met à `null` le `hash` et retire `order` /
+     * `order_applied` de la ligne de mapping lue par syncProductAllImages(), en CONSERVANT `ids` (preuve de provenance
+     * qui permet de supprimer les anciens médias du module une fois les nouveaux créés). Écriture bornée comme
+     * saveKnownModuleMediaIds() (buildKnownMediaIdsUpdateSql()).
+     *
+     * La ligne visée est celle de syncProductAllImages() : le produit lui-même s'il est simple, sinon sa déclinaison de
+     * plus petit rowid (D2).
+     *
+     * Portage 2.6.11 (review R1, ADAPTE) : la remise à zéro ne dépend plus de l'existence d'un mapping sur la ligne porteuse. Toutes les lignes d'état du
+     * produit (porteuse, replis, parent) sont lues PUIS remises à zéro ; une porteuse sans mapping ne laisse donc plus la ligne du parent intacte
+     * (comportement de admin/setup.php en 2.6.9/2.6.10). Trois issues distinctes (l'appelant ne doit pas les confondre) : `true`, `null`, `false`.
+     *
+     * @param int $dolibarrParentProductId Produit parent/simple Dolibarr
+     * @return bool|null true : lignes remises à zéro ; null : aucune ligne d'état à remettre à zéro (aucun mapping : rien d'erreur, importProductsManual() le dira), OU aucune ligne lue par la synchronisation n'a d'état (`force_resend` inerte, review R2 Edge L1) ; false : échec SQL (lecture ou UPDATE), JSON illisible ou non encodable (review R2 : jamais un succès annoncé sans remise à zéro), état possiblement conservé
+     * @since 2.7.0
+     */
+    public function resetStoredImageCorrespondence($dolibarrParentProductId)
+    {
+        $dolibarrParentProductId = (int) $dolibarrParentProductId;
+        $rowProductId = $dolibarrParentProductId;
+        $variants = $this->getProductVariants($dolibarrParentProductId);
+        $variantIds = array();
+        if (!empty($variants)) {
+            $variantIds = array_map(function ($variant) {
+                return (int) $variant->id;
+            }, $variants);
+            $rowProductId = min($variantIds);
+        }
+
+        // Report 2.6.9 (A6) : TOUTES les lignes du produit et de ses déclinaisons (ligne porteuse, lignes de repli de lecture, ligne du parent), de la
+        // boutique COURANTE seulement, passent par la même fonction pure qui retire l'union des clés (hash, famille 2.6.9, famille 2.7.0). Avant, la
+        // ligne min-variante seule était traitée : l'état d'une ligne de repli (resend_done, fp_fail, media_fp) survivait au « Forcer ».
+        $rowsSql = doli2shopBuildForcedResendMediaRowsSql(MAIN_DB_PREFIX, (int) $this->entity, $dolibarrParentProductId, $this->getMappingStoreId(), $this->isMappingDefaultStore(), $variantIds);
+        $rowsResult = SqlUtils::executeQuery($this->db, $rowsSql, "reading every media state row to reset", false, []);
+        if (!$rowsResult) {
+            return false;
+        }
+        $rowsToReset = array();
+        while ($row = $this->db->fetch_object($rowsResult)) {
+            $rowsToReset[] = $row;
+        }
+        $this->db->free($rowsResult);
+        if (empty($rowsToReset)) {
+            // Review R1 (Blind M2) : « aucun mapping » ne se juge qu'APRÈS la lecture de TOUTES les lignes (porteuse, replis, parent), jamais sur la seule porteuse.
+            $this->log("ImportProducts::resetStoredImageCorrespondence - aucune ligne d'état de médias pour le produit " . $dolibarrParentProductId . " (boutique " . $this->getMappingStoreId() . ")", LOG_WARNING);
+            return null;
+        }
+
+        $forceToken = $this->newWriteToken(true);
+        // Re-review R1 : `force_resend` est posé sur la ligne que lira la synchronisation : la porteuse si elle a un état ; sinon la première ligne de repli
+        // (celle que readFallbackKnownMediaIdsJson() rendra : plus petit fk_product parmi les AUTRES déclinaisons). Les autres lignes sont remises à zéro sans lui.
+        // Re-review 2 : le prédicat est CELUI de la lecture (syncProductAllImages : la porteuse n'est lue que si elle a des `ids` non vides OU un `hash` non
+        // nul, sinon la première ligne de repli). Une porteuse qui ne porte que des clés techniques ({"ids":[],"hash":null,...}) n'est donc PAS la ligne lue.
+        $carrierHasState = false;
+        $firstFallbackFk = null;
+        foreach ($rowsToReset as $candidateRow) {
+            if ((int) $candidateRow->fk_product === $rowProductId) {
+                // Re-review 3 (L1) : prédicat sur le JSON DÉCODÉ par la lecture (ids = chaînes non vides, hash = chaîne non vide), pas sur le JSON brut.
+                $carrierState = $this->decodeKnownModuleMediaIds((string) $candidateRow->shopify_media_ids);
+                if (!empty($carrierState['ids']) || $carrierState['hash'] !== null) {
+                    $carrierHasState = true;
+                }
+            } elseif (in_array((int) $candidateRow->fk_product, $variantIds, true) && ($firstFallbackFk === null || (int) $candidateRow->fk_product < $firstFallbackFk)) {
+                $firstFallbackFk = (int) $candidateRow->fk_product;
+            }
+        }
+        $forceRowFk = $carrierHasState ? $rowProductId : ($firstFallbackFk !== null ? $firstFallbackFk : $rowProductId);
+        $allUpdated = true;
+        foreach ($rowsToReset as $rowToReset) {
+            $mediaState = json_decode((string) $rowToReset->shopify_media_ids, true);
+            if (!is_array($mediaState)) {
+                // JSON illisible : jamais réécrit (la lecture le traite comme vide) MAIS pas remis à zéro non plus : review R2 (Blind M3 / Edge L1 / Gap LOW-3) = ÉCHEC (false),
+                // jamais un succès annoncé sans que rien n'ait été remis à zéro ni `force_resend` posé.
+                $this->log("ImportProducts::resetStoredImageCorrespondence - ligne #" . (int) $rowToReset->id . " (produit " . (int) $rowToReset->fk_product . ") : état des médias ILLISIBLE, remise à zéro impossible", LOG_ERR);
+                $allUpdated = false;
+                continue;
+            }
+            // R1 (Blind LOW) : le marqueur `force_resend` n'est posé que sur la ligne que lit syncProductAllImages() (porteuse = plus petit rowid de
+            // déclinaison, ou produit simple) ; les autres lignes (repli, parent) sont remises à zéro sans lui.
+            $resetState = doli2shopResetMediaStateForForcedResend($mediaState, $forceToken, $forceRowFk !== null && (int) $rowToReset->fk_product === $forceRowFk);
+            $json = json_encode($resetState);
+            if ($json === false) {
+                $this->log("ImportProducts::resetStoredImageCorrespondence - ligne #" . (int) $rowToReset->id . " (produit " . (int) $rowToReset->fk_product . ") : encodage JSON de l'état remis à zéro impossible", LOG_ERR);
+                $allUpdated = false;
+                continue;
+            }
+            if ($resetState === $mediaState) {
+                continue;
+            }
+            $updated = SqlUtils::executeQuery($this->db, "UPDATE " . MAIN_DB_PREFIX . $this->table_element . " SET shopify_media_ids = ? WHERE id = ? AND entity = ?",
+                "resetting media state of one row for forced resync", false, [$json, (int) $rowToReset->id, (int) $this->entity]);
+            if ($updated === false) {
+                $allUpdated = false;
+            }
+        }
+        if ($allUpdated) {
+            // Review R3 : « Forcer » remet aussi à zéro les échecs consécutifs d'écriture d'état de chaque ligne du produit (carte hors JSON, voir IMAGE_STATE_WRITE_MAX_FAILURES).
+            foreach ($rowsToReset as $counterRow) {
+                $this->clearImageStateWriteFailures((int) $counterRow->fk_product, true);
+            }
+            $this->flushImageStateFailureCounters();
+        }
+        if ($allUpdated && !$carrierHasState && $firstFallbackFk === null) {
+            // Review R2 (Edge L1, 2e partie) : ni la porteuse ni une ligne de repli ne porte d'état : la synchronisation ne lit QUE ces lignes, `force_resend` serait posé sur une ligne
+            // qu'elle ne lit pas (inerte). Issue explicite (null) plutôt qu'un succès : les autres lignes (parent) sont remises à zéro, mais rien n'a été « forcé » sur la ligne lue.
+            $this->log("ImportProducts::resetStoredImageCorrespondence - produit " . $dolibarrParentProductId . " : aucune ligne d'état lue par la synchronisation (porteuse et replis sans état), "
+                . "`force_resend` non posé (inerte) ; les autres lignes d'état ont été remises à zéro", LOG_WARNING);
+            return null;
+        }
+        return $allUpdated;
+    }
+
+    /**
+     * Action « Forcer le renvoi complet des images » d'UN produit (2.7.0, D6) : remise à zéro du hash et de l'ordre du lot
+     * (resetStoredImageCorrespondence()), PUIS renvoi immédiat (importProductsManual()). Corps extrait de admin/setup.php pour être
+     * exécuté et testé (un simple scan du texte laissait passer un `if (false && ...)`).
+     *
+     * Portage 2.6.11 : version SIMPLIFIÉE, sans la redirection vers le parent d'une déclinaison liée (resolveManualSyncTarget() n'existe pas
+     * en 2.6.x) : la remise à zéro vise le produit demandé, comme en 2.6.9. Limite documentée : forcer le renvoi sur une déclinaison dont
+     * le parent porte l'empreinte ne remet pas à zéro le parent (le renvoi se fait par le produit sélectionné).
+     *
+     * Review R1 (Blind M1, Edge M2 ; ADAPTE) : un ÉCHEC de la remise à zéro (`false`) arrête l'action AVANT tout renvoi (-1, `$this->error` posé, LOG_ERR) :
+     * l'ancien code de admin/setup.php faisait rollback et affichait l'erreur (2.6.9), et un hash conservé ferait passer le cycle par « lot réutilisé »
+     * (rien renvoyé) sous un message de réussite. « Aucun mapping » (`null`) ne bloque pas : importProductsManual() le dira lui-même.
+     *
+     * @param int $dolibarrProductId Produit Dolibarr (parent ou simple)
+     * @return int Nombre de produits resynchronisés (retour d'importProductsManual() : 0 rien, -1 erreur ; -1 aussi si la remise à zéro a échoué)
+     * @since 2.7.0
+     */
+    public function forceFullImageResync($dolibarrProductId)
+    {
+        $dolibarrProductId = (int) $dolibarrProductId;
+        $resetOutcome = $this->resetStoredImageCorrespondence($dolibarrProductId);
+        $this->lastForceResetOutcome = $resetOutcome;
+        if ($resetOutcome === false) {
+            $this->error = 'remise à zéro de la provenance des médias en échec pour fk_product=' . $dolibarrProductId;
+            $this->log("ImportProducts::forceFullImageResync - " . $this->error . " : aucun renvoi lancé (état des médias possiblement conservé)", LOG_ERR);
+            return -1;
+        }
+        if ($resetOutcome === null) {
+            $this->log("ImportProducts::forceFullImageResync - aucune ligne d'état de médias à forcer pour fk_product=" . $dolibarrProductId . " (aucune ligne d'état de médias pour cette boutique, ou ligne lue par la synchronisation sans état : la synchronisation repart d'un état vide)", LOG_WARNING);
+        }
+        $numResynced = $this->importProductsManual([$dolibarrProductId]);
+        if ($this->lastManualImagesDeferred > 0 || $this->lastManualImagesBlocked > 0 || $this->lastManualImagesStateRetried > 0) {
+            // Review R1 (Edge E7), R3 puis R4 : le renvoi demandé n'est PARTI pour aucune image. REPORTÉ (lecture tronquée, produit absent, budget, lot en cours) : le marqueur `force_resend` reste posé,
+            // reprise au prochain cycle. BLOQUÉ (lecture tronquée vide au-delà de la borne, cause déterministe d'état non écrivable) : action requise. ÉCRITURE RETENTÉE (plafond d'échecs transitoires) : rien
+            // n'est renvoyé chez Shopify, l'écriture d'état est retentée à chaque cycle. Jamais présenté comme un renvoi réussi.
+            $this->log("ImportProducts::forceFullImageResync - fk_product=" . $dolibarrProductId . " : renvoi des images " . ($this->lastManualImagesBlocked > 0 ? "BLOQUÉ (" . (int) $this->lastManualImagesBlocked
+                . " produit(s) : action requise, rien ne reprend seul)" : ($this->lastManualImagesStateRetried > 0 ? "EN ATTENTE de l'écriture de l'état (" . (int) $this->lastManualImagesStateRetried
+                . " produit(s) au plafond d'échecs d'écriture : écriture retentée à chaque cycle, aucun renvoi chez Shopify tant qu'elle échoue)"
+                : "REPORTÉ (" . (int) $this->lastManualImagesDeferred . " report(s) pour lecture tronquée, produit absent, budget ou lot en cours, reprise au prochain cycle)"))
+                . ", aucune image envoyée ce passage ; le marqueur de renvoi forcé reste posé.", LOG_WARNING);
+        }
+        return $numResynced;
     }
 
     /**
@@ -9792,20 +13546,38 @@ class ImportProducts extends CommonObject
      */
     public function resetVariantMediaCycleState()
     {
+        $this->imageStateFailureCounters = null;   // carte des échecs d'écriture d'état relue au besoin (llx_const), jamais périmée d'un cycle à l'autre
         if (!empty($this->variantMediaPendingState)) {
+            // R2 (Accept L-2) : la file n'est PAS reprise au cycle suivant (seule la fonction d'arrêt du même processus la rejoue) : elle est abandonnée, NOMMÉMENT pour les restaurations d'image.
             $this->log('ImportProducts::resetVariantMediaCycleState - ' . count($this->variantMediaPendingState)
-                . " écriture(s) d'état de réconciliation des variantes en attente ABANDONNÉE(S) (écriture manquée) : reprises au prochain cycle", LOG_WARNING);
+                . " écriture(s) d'état de réconciliation des variantes en attente ABANDONNÉE(S) (écriture manquée, file remise à zéro au début du cycle)", LOG_WARNING);
         }
         $this->variantMediaPendingState = array();
         $this->variantMediaProductsThisCycle = 0;
         $this->variantMediaVariantsThisCycle = 0;
+        $this->variantMediaRepairProductsThisCycle = 0;
+        $this->variantMediaRepairsThisCycle = 0;
+        $this->variantMediaThrottledThisCycle = false;
+        $this->variantMediaPauseSecondsUsed = 0.0;
+        $this->variantMediaUnreadableProductsThisCycle = 0;
+        $this->variantMediaRereadsThisCycle = 0;
+        $this->variantMediaTransportFailuresThisCycle = 0;
+        $this->variantMediaNotedExceptions = null;
         $this->variantMediaNoFingerprintWarnings = 0;
         $this->variantMediaPendingWarnings = 0;
         $this->imagesVariantLinkFailedCount = 0;
         $this->imagesVariantLinkFailedRefs = [];
+        $this->imagesVariantObsoleteIdCount = 0;
+        $this->imagesVariantObsoleteIdRefs = [];
+        $this->variantSnapshotDeferredCount = 0;
+        $this->variantSnapshotDeferredRefs = [];
         $this->imagesFingerprintAdoptedCount = 0;
         $this->imagesFingerprintFailedCount = 0;
         $this->imagesFingerprintDeferredCount = 0;
+        $this->imagesAdoptionChronicCount = 0;
+        $this->imagesAdoptionChronicRefs = [];
+        $this->imagesAdoptionBudgetStuckCount = 0;
+        $this->imagesAdoptionBudgetStuckRefs = [];
         $this->imagesResendCount = 0;
         $this->adoptionDownloadSecondsUsed = 0.0;
         $this->imageResendProductsThisCycle = 0;
@@ -10023,50 +13795,107 @@ class ImportProducts extends CommonObject
      * @param bool   $allowDetach        Autorise le détachement d'un média du module différent du voulu
      * @param array  $replaceableIds     Identifiants (gid) remplaçables même sur une variante héritière
      * @param bool   $missingMediaIsDeferred Un média absent pour une empreinte est un REPORT (création partielle) et non un échec
+     * @param array  $orderMediaByFp     [empreinte => gid du média] tiré de la correspondance ordonnée `order` de 2.7.0 (report 2.6.9, A3) : le média VOULU d'une empreinte
+     *                                   vient de là, jamais de la position (le réordonnancement la change juste avant) ; vide = premier dans l'ordre Shopify (2.6.9)
+     * @param bool   $repairOnly         2.7.0 : mode RÉPARATION (plafond de tentatives atteint) : ne lie QUE les variantes sans aucun média (jamais de détachement),
+     *                                   budget propre (VARIANT_MEDIA_REPAIR_MAX_*), arrêt au premier THROTTLED
+     *
      * Règle du mainteneur (22/11) : UNE VARIANTE QUI AVAIT UNE IMAGE N'EN EST JAMAIS PRIVÉE PAR LA SYNCHRO. Le résultat porte donc
      * `hold` (médias encore liés à une variante dont l'association voulue n'est PAS confirmée : l'appelant ne doit pas les supprimer)
      * et `holdAll` (la lecture de l'état des variantes n'a pas eu lieu : l'appelant ne doit supprimer AUCUN média remplaçable). Un
      * détachement réussi suivi d'une association en échec ou reportée est défait aussitôt (ré-association de l'ancien média).
      *
-     * @return array{failed:int,deferred:int,done:bool,linked:int,detached:int,hold:string[],holdAll:bool}
+     * Voie B (2.7.0, story variante-image-restauration-echouee-sans-image) : un détachement n'a lieu que si l'ancien média est READY (restaurable) ou FAILED
+     * (rien à perdre), si aucun THROTTLED n'a été vu ce cycle et si le seau de débit n'est pas presque vide ; l'association voulue est suivie, au besoin,
+     * de l'échelle de restauration (ensureVariantHasMedia()). `emptied` compte les variantes restées SANS image (échelle épuisée) : réparées au cycle suivant.
+     *
+     * Review R1 (2.7.0) : `empty` = variantes voulues restées SANS média à la fin de la passe ; `attempted` = associations réellement émises ; `queued` = report dû à un plafond
+     * de cycle (file d'attente, pas un blocage). Une réponse d'ERREUR au détachement (haut niveau, charge utile absente) passe par le même filet que l'exception.
+     * Seuil de débit (100 points) et pauses (1 s, 2 s sous THROTTLED, 12 s par cycle) : CHOIX du Dev, alignés sur la pause proactive de ShopifyApi (déclenchée sous 100 points), à valider.
+     *
+     * @return array{failed:int,deferred:int,done:bool,linked:int,detached:int,hold:string[],holdAll:bool,emptied:int,empty:int,attempted:int,queued:bool}
      * @since 2.6.9
      */
-    protected function reconcileVariantMedia($shopifyProductId, $dolParentProduct, array $desiredFingerprints, array $mediaFp, array $mediaStatuses, array $knownIds, $allowDetach, array $replaceableIds = array(), $missingMediaIsDeferred = false)
+    protected function reconcileVariantMedia($shopifyProductId, $dolParentProduct, array $desiredFingerprints, array $mediaFp, array $mediaStatuses, array $knownIds, $allowDetach, array $replaceableIds = array(), $missingMediaIsDeferred = false, array $orderMediaByFp = array(), $repairOnly = false)
     {
-        $result = array('failed' => 0, 'deferred' => 0, 'done' => false, 'linked' => 0, 'detached' => 0, 'hold' => array(), 'holdAll' => false, 'variantsRead' => false);
+        // 2.7.0 (review R1) : `empty` = variantes voulues SANS aucun média à la fin de la passe (priorité de repassage) ; `attempted` = associations réellement
+        // émises (une réparation ne consomme un tour que si une tentative a eu lieu) ; `queued` = report dû à un plafond de cycle (file d'attente), pas à un blocage.
+        // Re-review R2 : `unavailable` = aucune association émise parce que l'API n'a pas pu répondre (lecture illisible, exception avant toute tentative) ;
+        // Portage 2.6.11 (review R1 du lot 4, Edge M1 ; ADAPTE) : `cycleBlocked` = produit NON lu parce que le cycle est déjà bloqué (THROTTLED vu, API muette sur plusieurs produits) : aucune passe
+        // prioritaire consommée ; `unavailableDeterministic` = l'exception qui a interrompu la passe est déterministe (\Error, \LogicException : donnée inattendue), pas une panne transitoire ;
+        // `unmatched` = en mode réparation, variantes voulues qui portent déjà un média différent du voulu (non touchées : aucun marqueur ne doit être posé).
+        $result = $this->newVariantMediaResult();
+        $emptySet = array();
+        $wantedByVariant = array();
         $logPrefix = "ImportProducts::reconcileVariantMedia - produit " . (isset($dolParentProduct->ref) ? $dolParentProduct->ref : '?') . " (Shopify " . $shopifyProductId . ") : ";
         $total = count($desiredFingerprints);
         if ($total === 0) {
             $result['done'] = true;
             return $result;
         }
-        if ($this->variantMediaProductsThisCycle >= self::VARIANT_MEDIA_MAX_PRODUCTS_PER_CYCLE) {
+        if ($repairOnly) {
+            // Budget de RÉPARATION distinct (V3) : le produit non traité est repassé en tête au cycle suivant par l'appelant (deferred > 0 : images_priority_requeue).
+            // Review R2 du lot 4 (ADAPTE) : un THROTTLED déjà vu ce cycle n'est plus traité ici mais par le bloc « cycle bloqué » plus bas (cycleBlocked : le produit n'est pas celui qui a vu le THROTTLED, rotation).
+            if ($this->variantMediaRepairProductsThisCycle >= self::VARIANT_MEDIA_REPAIR_MAX_PRODUCTS_PER_CYCLE) {
+                $this->log($logPrefix . "réparation des variantes vides reportée (budget de " . self::VARIANT_MEDIA_REPAIR_MAX_PRODUCTS_PER_CYCLE . " produits atteint) : repassage prioritaire", LOG_INFO);
+                $result['deferred'] = $total;
+                $result['holdAll'] = true;
+                $result['queued'] = ($this->variantMediaRepairProductsThisCycle >= self::VARIANT_MEDIA_REPAIR_MAX_PRODUCTS_PER_CYCLE);
+                return $result;
+            }
+        } elseif ($this->variantMediaProductsThisCycle >= self::VARIANT_MEDIA_MAX_PRODUCTS_PER_CYCLE) {
             $this->log($logPrefix . "plafond de " . self::VARIANT_MEDIA_MAX_PRODUCTS_PER_CYCLE . " produits réconciliés par cycle atteint, reporté au cycle suivant", LOG_INFO);
             $result['deferred'] = $total;
             $result['holdAll'] = true;
+            $result['queued'] = true;
             return $result;
         }
-        $this->variantMediaProductsThisCycle++;
+        // Portage 2.6.11 (review R1 du lot 4, Edge M1/M2 ; ADAPTE) : le créneau de réparation ou de réconciliation n'est consommé qu'APRÈS une lecture réussie (plus bas) : un produit
+        // illisible ne prend plus la place des autres. Cycle déjà bloqué (THROTTLED vu, API muette sur trop de produits) : aucune lecture, report sans passe consommée.
+        // Review R2 (Edge M4 / Blind M2) : le disjoncteur de transport (réseau coupé) bloque aussi le cycle.
+        // Review R3 (Edge M3) : l'échéance de la boutique est contrôlée AVANT les lectures (un appel sans réponse coûte ~127 s) : atteinte, le produit est reporté sans lecture (aucune passe consommée).
+        $deadlineReached = ($this->cronDeadline !== null && $this->nowForBudget() >= $this->cronDeadline);
+        if ($deadlineReached || $this->variantMediaThrottledThisCycle || $this->variantMediaTransportCircuitOpen() || $this->variantMediaUnreadableProductsThisCycle >= self::VARIANT_MEDIA_UNREADABLE_MAX_PRODUCTS_PER_CYCLE) {
+            $this->log($logPrefix . "cycle bloqué (" . ($deadlineReached ? "échéance du cron de la boutique atteinte" : ($this->variantMediaThrottledThisCycle ? "THROTTLED vu" : ($this->variantMediaTransportCircuitOpen() ? "réseau en panne : " . $this->variantMediaTransportFailuresThisCycle . " échecs de transport" : "API muette sur " . $this->variantMediaUnreadableProductsThisCycle . " produits"))) . ") : aucune lecture, produit reporté au cycle suivant", LOG_INFO);
+            $result['deferred'] = $total;
+            $result['holdAll'] = true;
+            $result['unavailable'] = true;
+            $result['cycleBlocked'] = true;
+            return $result;
+        }
 
         $variantKeys = array_map('strval', array_keys($desiredFingerprints));
         sort($variantKeys, SORT_NUMERIC);
         $position = 0;
         $holdByVariant = array();
         $result['holdAll'] = true; // levé dès que l'état réel des variantes est lu
+        $lastVisitedPosition = -1; // review R6 (Edge M1) : dernière variante atteinte par la boucle (les suivantes, lues vides, sont « non visitées » si la boucle sort avant elles)
+        $variantMedia = null;
+        $fpToMedia = array();
         try {
             $mediaList = $this->shopifyApi->getProductImagesChecked($shopifyProductId);
             if ($mediaList === null) {
                 $this->log($logPrefix . "liste des médias illisible, aucune mutation (reporté, aucune tentative comptée)", LOG_WARNING);
+                $this->noteVariantMediaProductUnreadable();
                 $result['deferred'] = $total;
+                $result['unavailable'] = true;
                 return $result;
             }
-            $variantMedia = $this->shopifyApi->getProductVariantsMedia($shopifyProductId);
+            $allLinkedMedia = null;
+            $variantMedia = $this->shopifyApi->getProductVariantsMedia($shopifyProductId, $allLinkedMedia);
             if ($variantMedia === null) {
                 $this->log($logPrefix . "médias des variantes illisibles, aucune mutation (reporté, aucune tentative comptée)", LOG_WARNING);
+                $this->noteVariantMediaProductUnreadable();
                 $result['deferred'] = $total;
+                $result['unavailable'] = true;
                 return $result;
             }
             $result['holdAll'] = false;
+            if ($repairOnly) {
+                $this->variantMediaRepairProductsThisCycle++;
+            } else {
+                $this->variantMediaProductsThisCycle++;
+            }
             // Médias actuellement liés aux variantes voulues : gardés (jamais supprimés par l'appelant) tant que la variante n'est pas
             // confirmée sur son média voulu.
             foreach ($variantKeys as $heldVariantKey) {
@@ -10078,6 +13907,14 @@ class ImportProducts extends CommonObject
             // jamais, le média auquel elles sont liées reste donc lié et DOIT être gardé (règle du mainteneur : une variante qui avait
             // une image n'en est jamais privée). Aucune lecture de plus : l'état des variantes vient d'être lu.
             $result['variantsRead'] = true;
+            // Médias liés EN SECOND (ou plus) à une variante : jamais supprimés par l'appelant (la lecture « premier média » ne les voyait pas).
+            if (is_array($allLinkedMedia)) {
+                foreach ($allLinkedMedia as $extraVariantKey => $linkedList) {
+                    foreach (array_slice(is_array($linkedList) ? $linkedList : array(), 1) as $extraLinkedMedia) {
+                        $holdByVariant['extra:' . $extraVariantKey . ':' . $extraLinkedMedia] = $this->toMediaGid($extraLinkedMedia);
+                    }
+                }
+            }
             foreach ($variantMedia as $otherVariantKey => $otherLinkedMedia) {
                 if (!in_array((string) $otherVariantKey, $variantKeys, true) && $otherLinkedMedia !== null && $otherLinkedMedia !== '') {
                     $holdByVariant['other:' . $otherVariantKey] = $this->toMediaGid($otherLinkedMedia);
@@ -10101,8 +13938,15 @@ class ImportProducts extends CommonObject
                     $fpToMedia[$fpByGid[$mediaGid]] = $mediaGid;
                 }
             }
+            // 2.7.0 (A3) : le média désigné par `order` pour une empreinte l'emporte sur « le premier dans l'ordre Shopify » (présent, non FAILED, de même empreinte).
+            foreach ($orderMediaByFp as $orderFingerprint => $orderMediaGid) {
+                if (isset($statusByGid[$orderMediaGid]) && $statusByGid[$orderMediaGid] !== 'FAILED' && isset($fpByGid[$orderMediaGid]) && $fpByGid[$orderMediaGid] === $orderFingerprint) {
+                    $fpToMedia[$orderFingerprint] = $orderMediaGid;
+                }
+            }
 
             foreach ($variantKeys as $position => $variantKey) {
+                $lastVisitedPosition = $position;
                 $entry = $desiredFingerprints[$variantKey];
                 $fingerprint = isset($entry['fp']) ? $entry['fp'] : null;
                 $inherited = !empty($entry['inherited']);
@@ -10113,17 +13957,37 @@ class ImportProducts extends CommonObject
                     continue;
                 }
                 if (!array_key_exists($variantKey, $variantMedia)) {
-                    $this->log($logPrefix . "variante " . $variantKey . " absente du produit chez Shopify, non réconciliée", LOG_WARNING);
-                    $result['failed']++;
+                    // Story variante-image-p8 (AC9) : une variante VOULUE (id du mapping) absente du produit chez Shopify n'est PAS un échec de liaison : l'id du mapping est
+                    // OBSOLÈTE (variante recréée par productSet). Pas de `failed++` (le plafond de tentatives ne s'épuise pas pour rien) ; marque `obsoleteIds`, lue par
+                    // runVariantMediaReconciliation() (résumé de cycle). Aucun marqueur « association faite » n'est posé (done reste faux) : le cas reste visible.
+                    $this->log($logPrefix . "variante " . $variantKey . " absente du produit chez Shopify : id de mapping obsolète (variante recréée chez Shopify ?), non réconciliée ; corrigé à la prochaine synchronisation du contenu", LOG_WARNING);
+                    $result['obsoleteIds'][] = (string) $variantKey;
+                    continue;
+                }
+                if ($variantMedia[$variantKey] === null) {
+                    $emptySet[$variantKey] = true; // variante voulue SANS média : restera « vide » tant qu'une liaison n'a pas réussi
+                }
+                if ($repairOnly && $variantMedia[$variantKey] !== null) {
+                    // mode réparation : une variante qui a déjà UN média n'est jamais touchée. Elle n'est « conforme » (marqueur possible) que si ce média est
+                    // le voulu ou un doublon de contenu du voulu.
+                    $keptMedia = $this->toMediaGid($variantMedia[$variantKey]);
+                    $keptWanted = isset($fpToMedia[$fingerprint]) ? $fpToMedia[$fingerprint] : null;
+                    if ($keptWanted === null || ($keptMedia !== $keptWanted && !(isset($fpByGid[$keptMedia]) && $fpByGid[$keptMedia] === $fingerprint))) {
+                        $result['unmatched']++;
+                    }
                     continue;
                 }
                 $wantedMedia = isset($fpToMedia[$fingerprint]) ? $fpToMedia[$fingerprint] : null;
+                if ($wantedMedia !== null) {
+                    $wantedByVariant[$variantKey] = $wantedMedia; // review R4 : erreur nominative (variante + image) à l'épuisement de la règle du silence
+                }
                 if ($wantedMedia === null) {
                     if ($missingMediaIsDeferred) {
                         $result['deferred']++;
                     } else {
                         $this->log($logPrefix . "variante " . $variantKey . " : aucun média Shopify d'empreinte " . substr($fingerprint, 0, 12) . " (aucune création par la réconciliation), non réconciliée", LOG_WARNING);
                         $result['failed']++;
+                        unset($emptySet[$variantKey]); // rien à lier : la priorité de repassage n'y changerait rien (la réparation attend un média)
                     }
                     continue;
                 }
@@ -10164,20 +14028,104 @@ class ImportProducts extends CommonObject
                         $this->log($logPrefix . "variante " . $variantKey . " liée à un autre média du module (" . $currentMedia . ") et détachement non autorisé : conservée", LOG_INFO);
                         continue;
                     }
+                    if (isset($this->variantIdsAcquiredThisRun[(string) $variantKey])) {
+                        // 2.7.0 (V3, mapping-id-variante-vide-jamais-renseigne) : l'id de cette variante vient d'être renseigné au mapping par CE process
+                        // (premier cycle) : elle entre pour la première fois dans la réconciliation. RÈGLE STRICTE : une variante qui avait une image n'en est
+                        // jamais privée ; au premier cycle de son id, son média courant n'est ni détaché ni remplacé ni supprimé (il reste GARDÉ : `hold`
+                        // conserve $holdByVariant). Reporté (pas de marqueur « association faite »), repris au cycle suivant comme toute variante à id connu.
+                        $this->log($logPrefix . "variante " . $variantKey . " : id de variante renseigné à l'instant, média courant " . $currentMedia . " conservé (aucun détachement au premier cycle), reporté", LOG_INFO);
+                        $result['deferred']++;
+                        continue;
+                    }
                     $needsDetach = true;
                 }
 
-                if ($this->variantMediaVariantsThisCycle >= self::VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE) {
-                    $this->log($logPrefix . "plafond de " . self::VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE . " variantes réconciliées par cycle atteint, le reste est reporté au cycle suivant", LOG_INFO);
+                // Pré-conditions du détachement (voie B) : jamais détacher sans filet. Une variante non détachée GARDE son image et est reportée.
+                $oldRestorable = false;
+                if ($needsDetach) {
+                    $oldStatus = isset($statusByGid[$currentMedia]) ? $statusByGid[$currentMedia] : null;
+                    if ($oldStatus === null) {
+                        $this->log($logPrefix . "variante " . $variantKey . " : ancien média " . $currentMedia . " absent de la liste des médias du produit : détachement reporté, la variante garde son image", LOG_WARNING);
+                        $result['deferred']++;
+                        continue;
+                    }
+                    if ($oldStatus === 'FAILED') {
+                        $this->log($logPrefix . "variante " . $variantKey . " : ancien média " . $currentMedia . " FAILED (n'affiche aucune image, jamais READY) : détaché sans restauration possible", LOG_INFO);
+                    } elseif ($oldStatus !== 'READY') {
+                        $this->log($logPrefix . "variante " . $variantKey . " : ancien média " . $currentMedia . " " . $oldStatus . " (transitoire) : détachement reporté, aucune tentative comptée", LOG_INFO);
+                        $result['deferred']++;
+                        continue;
+                    } else {
+                        $oldRestorable = true;
+                    }
+                    $throttleAvailable = is_callable(array($this->shopifyApi, 'getLastThrottleAvailable')) ? $this->shopifyApi->getLastThrottleAvailable() : null;
+                    if ($this->variantMediaThrottledThisCycle || (is_int($throttleAvailable) && $throttleAvailable < self::VARIANT_MEDIA_DETACH_MIN_THROTTLE_POINTS)) {
+                        $this->log($logPrefix . "variante " . $variantKey . " : budget de débit Shopify insuffisant (THROTTLED vu ce cycle ou " . (is_int($throttleAvailable) ? $throttleAvailable . " points" : "seau presque vide") . ") : détachement reporté, la variante garde son image", LOG_INFO);
+                        $result['deferred']++;
+                        continue;
+                    }
+                }
+
+                if ($this->variantMediaTransportCircuitOpen()) {
+                    // Review R2 du lot 4 (Edge M4 ; ADAPTE) : disjoncteur ouvert (réseau en panne) : plus aucune mutation, le reste est reporté (la variante déjà vide reste prioritaire : `e`).
+                    $this->log($logPrefix . "réseau en panne (" . $this->variantMediaTransportFailuresThisCycle . " échecs de transport ce cycle) : plus aucune mutation, le reste est reporté au cycle suivant", LOG_WARNING);
                     $result['deferred'] += count($variantKeys) - $position;
                     break;
                 }
-                $this->variantMediaVariantsThisCycle++;
+                if ($this->cronDeadline !== null && $this->nowForBudget() >= $this->cronDeadline) {
+                    // Portage 2.6.11 (review R1 du lot 4, Edge L2 ; ADAPTE) : l'échéance de la boutique dans le cron est atteinte : plus aucune mutation, le reste est reporté (file d'attente, pas un blocage).
+                    $this->log($logPrefix . "échéance du cron de la boutique atteinte : le reste est reporté au cycle suivant", LOG_INFO);
+                    $result['queued'] = true;
+                    $result['deferred'] += count($variantKeys) - $position;
+                    break;
+                }
+                if ($repairOnly) {
+                    if ($this->variantMediaRepairsThisCycle >= self::VARIANT_MEDIA_REPAIR_MAX_VARIANTS_PER_CYCLE) {
+                        $this->log($logPrefix . "budget de réparation de " . self::VARIANT_MEDIA_REPAIR_MAX_VARIANTS_PER_CYCLE . " variantes atteint, le reste est repassé en priorité au cycle suivant", LOG_INFO);
+                        $result['queued'] = true;
+                        $result['deferred'] += count($variantKeys) - $position;
+                        break;
+                    }
+                    $this->variantMediaRepairsThisCycle++;
+                } else {
+                    if ($this->variantMediaVariantsThisCycle >= self::VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE) {
+                        $this->log($logPrefix . "plafond de " . self::VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE . " variantes réconciliées par cycle atteint, le reste est reporté au cycle suivant", LOG_INFO);
+                        $result['queued'] = true;
+                        $result['deferred'] += count($variantKeys) - $position;
+                        break;
+                    }
+                    $this->variantMediaVariantsThisCycle++;
+                }
 
                 if ($needsDetach) {
-                    $detachResponse = $this->shopifyApi->detachImageFromVariant($this->toMediaIdBare($currentMedia), $shopifyProductId, $variantKey);
+                    try {
+                        $detachResponse = $this->shopifyApi->detachImageFromVariant($this->toMediaIdBare($currentMedia), $shopifyProductId, $variantKey);
+                    } catch (\Throwable $detachException) {
+                        $this->noteVariantMediaException($detachException);
+                        // État INCONNU (le détachement a pu aboutir côté Shopify) : on s'assure que la variante porte un média (l'ancien, ALREADY_HAS_MEDIA = satisfait).
+                        $this->log($logPrefix . "variante " . $variantKey . " : exception au détachement (" . $detachException->getMessage() . ") : état inconnu, vérification de l'image de la variante", LOG_WARNING);
+                        if ($oldRestorable) {
+                            $guard = $this->ensureVariantHasMedia($logPrefix, $shopifyProductId, $variantKey, null, $currentMedia, true, array(), 'deferred');
+                            if ($guard['state'] === 'empty') {
+                                $result['emptied']++;
+                                $emptySet[$variantKey] = true;
+                            }
+                        }
+                        throw $detachException;
+                    }
                     $detachErrors = ShopifyApi::extractMediaUserErrors($detachResponse, 'productVariantDetachMedia');
                     $detachSeverity = ShopifyApi::worstMediaErrorSeverity($detachErrors);
+                    // Réponse d'ERREUR (erreur GraphQL de haut niveau, charge utile absente ou illisible, 5xx) : le détachement a pu s'exécuter chez Shopify
+                    // alors que la réponse dit autre chose (review R1, Edge M3) : même filet que pour l'exception, la variante doit porter un média.
+                    if ($oldRestorable && $this->mediaErrorsAreUnknownOutcome($detachErrors)) {
+                        $this->log($logPrefix . "variante " . $variantKey . " : réponse d'erreur au détachement (" . json_encode($detachErrors) . ") : état inconnu, vérification de l'image de la variante", LOG_WARNING);
+                        $guard = $this->ensureVariantHasMedia($logPrefix, $shopifyProductId, $variantKey, null, $currentMedia, true, array(), 'deferred');
+                        if ($guard['state'] === 'empty') {
+                            $result['emptied']++;
+                            $result['deferred']++;
+                            $emptySet[$variantKey] = true;
+                        }
+                    }
                     if ($detachSeverity === 'failure') {
                         $this->log($logPrefix . "variante " . $variantKey . " : détachement du média " . $currentMedia . " en échec : " . json_encode($detachErrors), LOG_WARNING);
                         $result['failed']++;
@@ -10188,6 +14136,7 @@ class ImportProducts extends CommonObject
                         $this->log($logPrefix . "variante " . $variantKey . " : détachement reporté : " . json_encode($detachErrors), LOG_INFO);
                         $result['deferred']++;
                         if ($this->mediaErrorsContainThrottle($detachErrors)) {
+                            $this->variantMediaThrottledThisCycle = true;
                             $this->log($logPrefix . "débit Shopify épuisé (THROTTLED) : arrêt de la réconciliation de ce produit, le reste est reporté", LOG_INFO);
                             $result['deferred'] += count($variantKeys) - $position - 1;
                             break;
@@ -10197,18 +14146,43 @@ class ImportProducts extends CommonObject
                     $result['detached']++;
                 }
 
+                $linkException = null;
+                $linkErrors = array();
+                $result['attempted']++;
                 try {
                     $linkResponse = $this->shopifyApi->linkImageToVariant($this->toMediaIdBare($wantedMedia), $shopifyProductId, $variantKey);
-                } catch (\Throwable $linkException) {
-                    // Exception (réseau, GraphQL) après un détachement RÉUSSI : la variante serait vide ; on la remet sur son ancien média
-                    // avant de laisser l'exception remonter (le reste du produit est reporté).
-                    if ($needsDetach) {
-                        $this->restoreDetachedVariantMedia($logPrefix, $shopifyProductId, $variantKey, $currentMedia, $statusByGid);
+                    $linkErrors = ShopifyApi::extractMediaUserErrors($linkResponse, 'productVariantAppendMedia');
+                    $linkSeverity = ShopifyApi::worstMediaErrorSeverity($linkErrors);
+                } catch (\Throwable $caughtLinkException) {
+                    $this->noteVariantMediaException($caughtLinkException);
+                    if (!$needsDetach) {
+                        throw $caughtLinkException; // variante déjà vide : rien à protéger, le reste du produit est reporté (comportement 2.6.9)
                     }
-                    throw $linkException;
+                    $linkException = $caughtLinkException;
+                    $linkErrors = array(array('code' => null, 'message' => $caughtLinkException->getMessage(), 'field' => null, 'severity' => 'deferred', 'source' => 'exception'));
+                    $linkSeverity = 'deferred';
                 }
-                $linkErrors = ShopifyApi::extractMediaUserErrors($linkResponse, 'productVariantAppendMedia');
-                $linkSeverity = ShopifyApi::worstMediaErrorSeverity($linkErrors);
+
+                $settledThrottled = false;
+                if ($needsDetach && $linkSeverity !== 'none' && $linkSeverity !== 'harmless') {
+                    // Détachement réussi mais association non faite : la variante serait VIDE. Échelle de restauration (voulu re-tenté, puis ancien média).
+                    $settled = $this->ensureVariantHasMedia($logPrefix, $shopifyProductId, $variantKey, $wantedMedia, $currentMedia, $oldRestorable, $linkErrors, $linkSeverity);
+                    $linkSeverity = $settled['severity'];
+                    $linkErrors = $settled['errors'];
+                    // Review R2 du lot 4 (Gap LOW-2) : un THROTTLED vu par l'échelle (relecture refusée par le débit comprise) arrête le produit même si la dernière tentative a échoué pour une autre cause.
+                    $settledThrottled = $settled['throttled'] || $this->variantMediaThrottledThisCycle;
+                    if ($settled['state'] === 'unverified') {
+                        $result['unverified'][(string) $variantKey] = (string) $wantedMedia;
+                    }
+                    if ($settled['state'] === 'empty') {
+                        $result['emptied']++;
+                        $emptySet[$variantKey] = true;
+                        $result['deferred']++; // réparation au cycle suivant : les appelants repassent le produit en priorité (deferred > 0)
+                    }
+                    if ($linkException !== null && $linkSeverity !== 'none') {
+                        throw $linkException; // le reste du produit est reporté (comportement 2.6.9) ; la variante a été protégée ci-dessus
+                    }
+                }
                 if ($linkSeverity === 'failure') {
                     $this->log($logPrefix . "variante " . $variantKey . " : association du média " . $wantedMedia . " en échec : " . json_encode($linkErrors), LOG_WARNING);
                     $result['failed']++;
@@ -10217,29 +14191,165 @@ class ImportProducts extends CommonObject
                     $result['deferred']++;
                 } else {
                     $result['linked']++;
-                    unset($holdByVariant[$variantKey]);
+                    unset($holdByVariant[$variantKey], $emptySet[$variantKey]);
                     $this->log($logPrefix . "variante " . $variantKey . " liée au média " . $wantedMedia, LOG_DEBUG);
                 }
 
-                if (($linkSeverity === 'failure' || $linkSeverity === 'deferred') && $needsDetach) {
-                    // Détachement réussi mais association non faite : la variante serait VIDE. On la remet aussitôt sur son ancien média
-                    // (toujours présent et READY), qui reste gardé (hold) tant que l'association voulue n'est pas confirmée.
-                    $this->restoreDetachedVariantMedia($logPrefix, $shopifyProductId, $variantKey, $currentMedia, $statusByGid);
-                }
-                if ($linkSeverity === 'deferred' && $this->mediaErrorsContainThrottle($linkErrors)) {
+                if ($linkSeverity === 'deferred' && ($settledThrottled || $this->mediaErrorsContainThrottle($linkErrors))) {
+                    $this->variantMediaThrottledThisCycle = true;
                     $this->log($logPrefix . "débit Shopify épuisé (THROTTLED) : arrêt de la réconciliation de ce produit, le reste est reporté", LOG_INFO);
                     $result['deferred'] += count($variantKeys) - $position - 1;
                     break;
                 }
             }
         } catch (\Throwable $e) {
-            $this->log($logPrefix . "erreur pendant la réconciliation (" . $e->getMessage() . ") : reste reporté au cycle suivant", LOG_WARNING);
+            // Portage 2.6.11 (review R1 du lot 4, Edge M1 ; ADAPTE) : une exception DÉTERMINISTE se rejouerait à l'identique à chaque cycle : LOG_ERR et, si AUCUNE variante n'est vide, priorité retirée d'emblée
+            // par l'appelant ; une panne de l'API (autre exception : réseau, 5xx) est transitoire : une passe prioritaire consommée, comme toute passe sans succès.
+            // Review R2 du lot 4 (Blind H1/M1, Edge M3) : classification resserrée (isDeterministicVariantMediaException()), classe journalisée, et l'appelant ne retire JAMAIS la priorité d'un produit dont une variante est vide.
+            $deterministic = self::isDeterministicVariantMediaException($e);
+            $this->noteVariantMediaException($e); // sans effet si cet objet a déjà été compté à son origine (détachement, association)
+            $exceptionKind = self::classifyVariantMediaException($e);
+            $this->log($logPrefix . "erreur pendant la réconciliation (" . ($deterministic ? "DÉTERMINISTE" : "transitoire") . " " . get_class($e) . " : " . $e->getMessage() . ") : reste reporté au cycle suivant", $deterministic ? LOG_ERR : LOG_WARNING);
             $result['deferred'] += max(1, count($variantKeys) - $position);
+            if ($result['attempted'] === 0) {
+                $result['unavailable'] = true; // l'API n'a pas répondu avant toute association : aucune tentative émise
+                $result['unavailableDeterministic'] = $deterministic;
+                // Review R3 (Blind M3, Edge L5) : ne compte parmi les produits MUETS que l'API qui n'a pas répondu autrement que par un THROTTLED ou un échec de transport (déjà comptés par le cycle bloqué /
+                // le disjoncteur : pas de double décompte) ni par une \Error du module (TypeError, ValueError : bug du code ou charge utile mal formée, pas un silence de l'API).
+                if (!$deterministic && $exceptionKind === 'other' && !($e instanceof \Error)) {
+                    $this->variantMediaUnreadableProductsThisCycle++;
+                }
+            }
         }
         $result['hold'] = array_values(array_unique($holdByVariant));
+        if ($result['variantsRead'] && is_array($variantMedia)) {
+            // Review R6 (Edge M1) : variantes voulues LUES vides à ce passage que la boucle n'a pas atteintes (sortie sur échec de transport, THROTTLED, plafond ou exception d'une variante précédente).
+            foreach ($variantKeys as $unvisitedPosition => $unvisitedKey) {
+                if ($unvisitedPosition > $lastVisitedPosition && array_key_exists($unvisitedKey, $variantMedia) && $variantMedia[$unvisitedKey] === null) {
+                    // Review R7 (Blind M3) : mêmes écartements que la boucle principale pour une variante vide : empreinte voulue illisible (`failed`, jamais dans `emptySet`) ; aucun média voulu quand la réconciliation n'en crée pas
+                    // (« rien à lier », `unset($emptySet[...])`). Une telle variante ne produit pas d'erreur nominative « restauration manuelle ». (`inherited` ne joue que pour une variante qui porte déjà un média : sans objet ici.)
+                    $unvisitedFingerprint = isset($desiredFingerprints[$unvisitedKey]['fp']) ? $desiredFingerprints[$unvisitedKey]['fp'] : null;
+                    if ($unvisitedFingerprint === null || (!isset($fpToMedia[$unvisitedFingerprint]) && !$missingMediaIsDeferred)) {
+                        continue;
+                    }
+                    $result['emptyUnvisited'][(string) $unvisitedKey] = isset($fpToMedia[$unvisitedFingerprint]) ? $fpToMedia[$unvisitedFingerprint] : 'inconnue';
+                }
+            }
+        }
+        $result['empty'] = count($emptySet);
+        foreach (array_keys($emptySet) as $emptyKey) {
+            $result['emptyDetail'][(string) $emptyKey] = isset($wantedByVariant[$emptyKey]) ? $wantedByVariant[$emptyKey] : 'inconnue';
+        }
 
-        $result['done'] = ($result['failed'] === 0 && $result['deferred'] === 0);
+        $result['done'] = ($result['failed'] === 0 && $result['deferred'] === 0 && empty($result['obsoleteIds']));
         return $result;
+    }
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge M1/M2 ; ADAPTE) : une lecture de la réconciliation vient d'échouer. Si Shopify répondait THROTTLED, le cycle est bloqué (les produits suivants ne
+     * relisent pas) ; sinon le produit compte parmi les produits muets du cycle (plafond VARIANT_MEDIA_UNREADABLE_MAX_PRODUCTS_PER_CYCLE).
+     *
+     * @return bool true si la lecture a échoué à cause de la limitation de débit
+     * @since 2.6.11
+     */
+    private function noteVariantMediaProductUnreadable()
+    {
+        if (is_callable(array($this->shopifyApi, 'wasLastVariantsMediaReadThrottled')) && $this->shopifyApi->wasLastVariantsMediaReadThrottled()) {
+            $this->variantMediaThrottledThisCycle = true;
+            return true;
+        }
+        $this->variantMediaUnreadableProductsThisCycle++;
+        return false;
+    }
+
+    /**
+     * Portage 2.6.11 (review R2 du lot 4, Blind H1/M1, Edge M3 ; ADAPTE) : une exception est-elle DÉTERMINISTE (rejouée à l'identique à chaque cycle) ? Resserré : uniquement une `\LogicException` de la classe
+     * exacte (état du module jugé impossible, ex. resolvePriceBasis) ou une `\Error` hors TypeError / ValueError / ArithmeticError (une charge utile Shopify mal formée, une config absente ou un
+     * jeton expiré lèvent InvalidArgumentException, TypeError… : TRANSITOIRES, la cause se corrige hors du module). Le doute va vers « transitoire » (une passe consommée, jamais la priorité retirée d'emblée).
+     *
+     * @param \Throwable $e Exception
+     * @return bool
+     * @since 2.6.11
+     */
+    private static function isDeterministicVariantMediaException(\Throwable $e)
+    {
+        if ($e instanceof \Error) {
+            return !($e instanceof \TypeError || $e instanceof \ValueError || $e instanceof \ArithmeticError);
+        }
+        return get_class($e) === 'LogicException';
+    }
+
+    /**
+     * Portage 2.6.11 (review R2 du lot 4, Edge M4 / Blind M2 ; ADAPTE) : classe une exception levée par un appel de lecture ou de mutation de variante. THROTTLED (message « Throttled » levé en exception) : le cycle
+     * est bloqué comme pour un THROTTLED lu dans une réponse. Échec de TRANSPORT (« GraphQL API error », levé par executeGraphQL() après ses reprises) : compté pour le disjoncteur du cycle. Un même objet
+     * relancé n'est compté qu'une fois.
+     *
+     * @param \Throwable $e Exception
+     * @return string `throttle` | `transport` | `other`
+     * @since 2.6.11
+     */
+    private function noteVariantMediaException(\Throwable $e)
+    {
+        if ($this->variantMediaNotedExceptions === null) {
+            $this->variantMediaNotedExceptions = new \SplObjectStorage();
+        }
+        if ($this->variantMediaNotedExceptions->contains($e)) {
+            return 'other';
+        }
+        $this->variantMediaNotedExceptions->attach($e);
+        $kind = self::classifyVariantMediaException($e);
+        if ($kind === 'throttle') {
+            $this->variantMediaThrottledThisCycle = true;
+        } elseif ($kind === 'transport') {
+            $this->variantMediaTransportFailuresThisCycle++;
+        }
+        return $kind;
+    }
+
+    /**
+     * Portage 2.6.11 (review R3 du lot 4, Edge L5 ; ADAPTE) : nature d'une exception de lecture ou de mutation, SANS effet de bord : `throttle` (message « Throttled »), `transport` (« GraphQL API error » en tête, levé par
+     * executeGraphQL()) ou `other`.
+     *
+     * @param \Throwable $e Exception
+     * @return string `throttle` | `transport` | `other`
+     * @since 2.6.11
+     */
+    private static function classifyVariantMediaException(\Throwable $e)
+    {
+        if (stripos($e->getMessage(), 'throttl') !== false) {
+            return 'throttle';
+        }
+        if (strpos($e->getMessage(), 'GraphQL API error') === 0) {
+            return 'transport';
+        }
+        return 'other';
+    }
+
+    /**
+     * Portage 2.6.11 (review R3 du lot 4 ; ADAPTE) : résultat de reconcileVariantMedia() à l'état initial (une seule définition des clés, partagée avec le repos d'un produit silencieux).
+     *
+     * @return array
+     * @since 2.6.11
+     */
+    private function newVariantMediaResult()
+    {
+        return array('failed' => 0, 'deferred' => 0, 'done' => false, 'linked' => 0, 'detached' => 0, 'hold' => array(), 'holdAll' => false, 'variantsRead' => false, 'emptied' => 0, 'empty' => 0, 'attempted' => 0, 'queued' => false, 'unavailable' => false, 'unmatched' => 0, 'obsoleteIds' => array(), 'cycleBlocked' => false, 'unavailableDeterministic' => false, 'emptyDetail' => array(), 'emptyUnvisited' => array(), 'unverified' => array());
+    }
+
+    /**
+     * Portage 2.6.11 (review R2 du lot 4, Edge M4 ; ADAPTE) : disjoncteur de transport ouvert sur ce cycle ?
+     *
+     * @return bool
+     * @since 2.6.11
+     */
+    private function variantMediaTransportCircuitOpen()
+    {
+        if ($this->variantMediaTransportFailuresThisCycle >= self::VARIANT_MEDIA_TRANSPORT_MAX_FAILURES_PER_CYCLE) {
+            return true;
+        }
+        // Review R3 (Edge M3) : dans un cron, un premier échec ouvre le disjoncteur s'il ne reste pas le temps d'un second appel sans réponse (~127 s) avant l'échéance de la boutique.
+        return $this->variantMediaTransportFailuresThisCycle >= 1 && $this->cronDeadline !== null
+            && ($this->cronDeadline - $this->nowForBudget()) < self::VARIANT_MEDIA_TRANSPORT_WORST_CALL_SECONDS;
     }
 
     /**
@@ -10282,6 +14392,276 @@ class ImportProducts extends CommonObject
             }
         }
         return false;
+    }
+
+    /**
+     * La réponse à une mutation ne dit pas si elle s'est exécutée ? Vrai si une des erreurs vient de la réponse elle-même (erreur GraphQL de haut
+     * niveau, charge utile absente ou illisible) et non d'un `userErrors` de la mutation : Shopify a pu l'exécuter malgré tout (délai, 5xx après exécution).
+     *
+     * @param array $mediaErrors Liste rendue par extractMediaUserErrors()
+     * @return bool
+     * @since 2.7.0
+     */
+    private function mediaErrorsAreUnknownOutcome(array $mediaErrors)
+    {
+        foreach ($mediaErrors as $mediaError) {
+            // THROTTLED de haut niveau : refus AVANT exécution (doc Shopify, coût demandé appliqué avant l'exécution) : résultat connu, pas inconnu.
+            if (isset($mediaError['source']) && ($mediaError['source'] === 'graphql' || $mediaError['source'] === 'response')
+                && !(isset($mediaError['code']) && $mediaError['code'] === 'THROTTLED')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Pause (secondes) avant une reprise de l'échelle de restauration : SEUL point d'attente est NetworkBudget::sleep(), borné par VARIANT_MEDIA_RETRY_PAUSE_BUDGET_SECONDS par cycle.
+     *
+     * Portage 2.6.11 (review R1 du lot 4, Edge M2 / L2 / L3 et Accept LOW-1 ; ADAPTE) : aucun scope NetworkBudget n'est ouvert en 2.6.11, la pause est donc bornée ici, indépendamment de lui :
+     *  - hors cron (échéance de la boutique inconnue : API REST, webhook, import manuel, NOLOGIN) : budget COURT de VARIANT_MEDIA_RETRY_PAUSE_BUDGET_NO_CRON_SECONDS (4 s) par cycle ;
+     *  - dans le cron : budget de VARIANT_MEDIA_RETRY_PAUSE_BUDGET_SECONDS (12 s) par cycle, et seulement s'il reste plus de VARIANT_MEDIA_PAUSE_DEADLINE_MARGIN_SECONDS après la pause avant l'échéance de la boutique ;
+     *  - budget de pauses du cycle épuisé ou NetworkBudget::sleep() refusé : pas de pause.
+     * Rend false quand la pause n'a PAS eu lieu : l'appelant NE REPREND PAS (plus de reprise sans espacement : le reste est reporté au cycle suivant).
+     *
+     * @param float $seconds Durée souhaitée
+     * @return bool true si la pause a eu lieu
+     * @since 2.7.0
+     */
+    private function pauseBeforeVariantMediaRetry($seconds)
+    {
+        if ($this->cronDeadline !== null && ($this->cronDeadline - $this->nowForBudget()) <= ($seconds + self::VARIANT_MEDIA_PAUSE_DEADLINE_MARGIN_SECONDS)) {
+            return false;
+        }
+        $budget = ($this->cronDeadline !== null) ? self::VARIANT_MEDIA_RETRY_PAUSE_BUDGET_SECONDS : self::VARIANT_MEDIA_RETRY_PAUSE_BUDGET_NO_CRON_SECONDS;
+        if ($this->variantMediaPauseSecondsUsed + $seconds > $budget) {
+            return false;
+        }
+        if (!NetworkBudget::sleep($seconds)) {
+            return false;
+        }
+        $this->variantMediaPauseSecondsUsed += $seconds;
+        return true;
+    }
+
+    /**
+     * Média ACTUELLEMENT lié à une variante (relecture ciblée). null = aucun média ; false = lecture impossible ; VARIANT_MEDIA_READ_ABSENT = variante absente chez Shopify.
+     *
+     * @param string $shopifyProductId Produit Shopify
+     * @param string $variantKey       Variante Shopify
+     * @return string|null|false
+     * @since 2.7.0
+     */
+    private function readCurrentVariantMedia($shopifyProductId, $variantKey)
+    {
+        // Portage 2.6.11 (review R1 du lot 4, Edge M3 ; ADAPTE) : requête CIBLÉE sur la variante (54 points) au lieu de relire toutes les variantes du produit (304 points la page),
+        // et plafond de relectures par cycle (au-delà : lecture refusée, l'échelle continue comme pour une lecture en échec).
+        if ($this->variantMediaRereadsThisCycle >= self::VARIANT_MEDIA_REREAD_MAX_PER_CYCLE || $this->variantMediaTransportCircuitOpen()) {
+            return false;
+        }
+        $this->variantMediaRereadsThisCycle++;
+        try {
+            $linkedMedia = $this->shopifyApi->getVariantCurrentMedia($variantKey);
+        } catch (\Throwable $e) {
+            $this->noteVariantMediaException($e);
+            return false;
+        }
+        if (!is_array($linkedMedia)) {
+            if (is_callable(array($this->shopifyApi, 'wasLastVariantsMediaReadThrottled')) && $this->shopifyApi->wasLastVariantsMediaReadThrottled()) {
+                $this->variantMediaThrottledThisCycle = true;
+            }
+            // Review R2 du lot 4 (Blind M4, Edge L3 ; ADAPTE) : variante ABSENTE chez Shopify (node null : supprimée, id obsolète) distincte d'une lecture en échec.
+            if (is_callable(array($this->shopifyApi, 'wasLastVariantReadAbsent')) && $this->shopifyApi->wasLastVariantReadAbsent()) {
+                return self::VARIANT_MEDIA_READ_ABSENT;
+            }
+            return false;
+        }
+        $first = reset($linkedMedia);
+        return ($first === false || $first === null || $first === '') ? null : $this->toMediaGid($first);
+    }
+
+    /**
+     * Une des erreurs de média rendues par ShopifyApi::extractMediaUserErrors() porte-t-elle ce code ?
+     *
+     * @param array  $mediaErrors Liste rendue par extractMediaUserErrors()
+     * @param string $code        Code recherché
+     * @return bool
+     * @since 2.7.0
+     */
+    private function mediaErrorsContainCode(array $mediaErrors, $code)
+    {
+        foreach ($mediaErrors as $mediaError) {
+            if (isset($mediaError['code']) && $mediaError['code'] === $code) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * ÉCHELLE DE RESTAURATION (voie B, story variante-image-restauration-echouee-sans-image) : une variante vient d'être DÉTACHÉE (ou son détachement est incertain)
+     * et l'association voulue a échoué, été reportée ou levé une exception. Garantit qu'elle porte UN média, dans l'ordre :
+     *  (0) l'erreur est PRODUCT_VARIANT_ALREADY_HAS_MEDIA : la variante a un média (relu) : état SATISFAIT, aucune restauration ;
+     *  (a) re-lier le média VOULU (déjà vérifié READY : le meilleur état possible), 1 reprise après pause, sauf code déterministe ;
+     *  (b) ré-associer l'ANCIEN média (si restaurable : READY), 2 tentatives avec pause, sauf code déterministe ;
+     *  (c) sinon LOG_WARNING : la variante est SANS image, l'appelant la compte (`emptied`) et la repasse en priorité (réparation au cycle suivant, sans plafond).
+     * Un ancien média FAILED n'est pas ré-associé (il n'affiche rien), LOG_INFO. Chaque retour de mutation est LU.
+     *
+     * @param string      $logPrefix        Préfixe de journal
+     * @param string      $shopifyProductId Produit Shopify
+     * @param string      $variantKey       Variante Shopify
+     * @param string|null $wantedMedia      Média voulu (gid) ; null : seulement garantir un média (détachement incertain)
+     * @param string      $oldMedia         Ancien média détaché (gid)
+     * @param bool        $oldRestorable    L'ancien média est READY (donc ré-associable)
+     * @param array       $firstErrors      Erreurs de la première tentative d'association du voulu
+     * @param string      $firstSeverity    Gravité de la première tentative
+     * @return array{state:string,severity:string,errors:array,throttled:bool} state : 'linked' | 'restored' | 'satisfied' | 'unverified' (Shopify affirme un média, relecture impossible : reporté, sans marqueur ni restauration) | 'empty' ; severity/errors : DERNIÈRE tentative du voulu
+     * @since 2.7.0
+     */
+    private function ensureVariantHasMedia($logPrefix, $shopifyProductId, $variantKey, $wantedMedia, $oldMedia, $oldRestorable, array $firstErrors, $firstSeverity)
+    {
+        // Review R2 du lot 4 (Gap LOW-2) : `throttled` = THROTTLED de CETTE tentative ; le drapeau de cycle est lu par variantMediaLadderThrottled() et par l'appelant (`$settled['throttled'] || drapeau`).
+        $out = array('state' => 'empty', 'severity' => $firstSeverity, 'errors' => $firstErrors, 'throttled' => $this->mediaErrorsContainThrottle($firstErrors));
+
+        // (0) la variante a déjà un média (ALREADY_HAS_MEDIA après détachement) : état satisfait, relu.
+        if ($wantedMedia !== null && $this->mediaErrorsContainCode($firstErrors, 'PRODUCT_VARIANT_ALREADY_HAS_MEDIA')) {
+            if ($this->settleOnExistingVariantMedia($logPrefix, $shopifyProductId, $variantKey, $wantedMedia, $out)) {
+                return $out;
+            }
+        }
+
+        // (a) re-lier le média voulu (une reprise), sauf code déterministe. Portage 2.6.11 (review R1 du lot 4, Edge M2 ; ADAPTE) : jamais de reprise sous THROTTLED (executeGraphQL() vient déjà de
+        // réessayer 3 fois en dormant 7 s : chaque appel de plus coûte ~7 s réelles et ne peut que redire THROTTLED) ; la reprise exige une pause ESPACÉE (refusée = pas de reprise, reporté au cycle suivant).
+        if ($wantedMedia !== null && !ShopifyApi::mediaErrorsAreDeterministic($firstErrors) && !$this->variantMediaLadderThrottled($out) && !$this->variantMediaTransportCircuitOpen() && $this->pauseBeforeVariantMediaRetry(1.0)) {
+            $retry = $this->tryLinkVariantMedia($wantedMedia, $shopifyProductId, $variantKey);
+            $out['severity'] = $retry['severity'];
+            $out['errors'] = $retry['errors'];
+            $out['throttled'] = $this->mediaErrorsContainThrottle($retry['errors']); // la reprise n'a lieu que sans THROTTLED déjà vu (voir la condition) : rien à cumuler
+            if ($retry['severity'] === 'none' || $retry['severity'] === 'harmless') {
+                $out['state'] = 'linked';
+                $out['severity'] = 'none';
+                $out['errors'] = array();
+                $this->log($logPrefix . "variante " . $variantKey . " : association du média voulu " . $wantedMedia . " réussie à la reprise", LOG_INFO);
+                return $out;
+            }
+            if ($this->mediaErrorsContainCode($retry['errors'], 'PRODUCT_VARIANT_ALREADY_HAS_MEDIA')) {
+                if ($this->settleOnExistingVariantMedia($logPrefix, $shopifyProductId, $variantKey, $wantedMedia, $out)) {
+                    return $out;
+                }
+            }
+        }
+
+        // (b) ré-associer l'ancien média (si restaurable), 2 tentatives.
+        if (!$oldRestorable) {
+            $this->log($logPrefix . "variante " . $variantKey . " : ancien média " . $oldMedia . " non restaurable (FAILED ou jamais READY) : aucune ré-association tentée", LOG_INFO);
+        } else {
+            for ($attempt = 1; $attempt <= 2; $attempt++) {
+                if ($attempt > 1 && ($this->variantMediaLadderThrottled($out) || $this->variantMediaTransportCircuitOpen() || !$this->pauseBeforeVariantMediaRetry(1.0))) {
+                    break; // THROTTLED (un seul essai de restauration, voir (a)), réseau en panne (disjoncteur, review R2) ou pause refusée : jamais de reprise sans espacement
+                }
+                $restore = $this->tryLinkVariantMedia($oldMedia, $shopifyProductId, $variantKey);
+                $out['throttled'] = $out['throttled'] || $this->mediaErrorsContainThrottle($restore['errors']);
+                if ($restore['severity'] === 'none' || $restore['severity'] === 'harmless') {
+                    $out['state'] = 'restored';
+                    $this->log($logPrefix . "variante " . $variantKey . " : association non faite, ancien média " . $oldMedia . " ré-associé (jamais de variante vidée)", LOG_INFO);
+                    return $out;
+                }
+                if ($this->mediaErrorsContainCode($restore['errors'], 'PRODUCT_VARIANT_ALREADY_HAS_MEDIA')) {
+                    if ($this->settleOnExistingVariantMedia($logPrefix, $shopifyProductId, $variantKey, null, $out)) {
+                        return $out;
+                    }
+                }
+                if (ShopifyApi::mediaErrorsAreDeterministic($restore['errors'])) {
+                    break;
+                }
+            }
+            $this->log($logPrefix . "variante " . $variantKey . " : ré-association de l'ancien média " . $oldMedia . " en échec (" . json_encode($restore['errors']) . ")", LOG_WARNING);
+        }
+
+        // (c) échelle épuisée.
+        $this->log($logPrefix . "variante " . $variantKey . " : SANS image (association voulue et restauration impossibles) : réparée au cycle suivant, sans plafond de tentatives (repassage prioritaire)", LOG_WARNING);
+        return $out;
+    }
+
+    /**
+     * Portage 2.6.11 (review R2 du lot 4, Blind M3/M4, Edge L2/L3 ; ADAPTE) : une mutation vient de répondre PRODUCT_VARIANT_ALREADY_HAS_MEDIA : Shopify AFFIRME que la variante porte un média. Relecture ciblée pour savoir
+     * lequel (voulu = `linked`, autre = `satisfied`) ; mais l'AFFIRMATION de Shopify fait foi même si la relecture est impossible (plafond de relectures, THROTTLED, réseau) : la variante n'est jamais comptée
+     * « sans image » (sinon une variante qui a bien une image recevrait une restauration inutile, un repassage prioritaire et une fausse alerte). Review R3 : relecture impossible ET média voulu connu = état
+     * `unverified` (reporté, sans marqueur : on ignore si le média porté est l'ancien) ; sans média voulu (garde d'issue inconnue) l'affirmation suffit (`satisfied`). Variante ABSENTE chez Shopify : plus rien à restaurer
+     * (`satisfied`, l'id de mapping obsolète est traité par la réconciliation suivante). Un média relu `null` (aucun) contredit l'affirmation : l'échelle continue.
+     *
+     * @param string      $logPrefix        Préfixe de journal
+     * @param string      $shopifyProductId Produit Shopify
+     * @param string      $variantKey       Variante Shopify
+     * @param string|null $wantedMedia      Média voulu (gid) ou null
+     * @param array       $out              Résultat de l'échelle (modifié : state, severity, errors)
+     * @return bool true si l'état est réglé (l'échelle s'arrête)
+     * @since 2.6.11
+     */
+    private function settleOnExistingVariantMedia($logPrefix, $shopifyProductId, $variantKey, $wantedMedia, array &$out)
+    {
+        $current = $this->readCurrentVariantMedia($shopifyProductId, $variantKey);
+        if ($current === null) {
+            return false;
+        }
+        if ($current === self::VARIANT_MEDIA_READ_ABSENT) {
+            $out['state'] = 'satisfied';
+            $this->log($logPrefix . "variante " . $variantKey . " : absente chez Shopify (supprimée ou id de mapping obsolète) : plus rien à restaurer", LOG_WARNING);
+            return true;
+        }
+        if ($current === false) {
+            if ($wantedMedia !== null) {
+                // Review R3 (Blind M1) : Shopify affirme que la variante porte UN média mais on ignore LEQUEL (peut-être l'ancien, que ce passage voulait remplacer) : jamais `satisfied` (qui laisserait
+                // le marqueur figer l'image périmée). État `unverified` : ni restauration (la variante n'est pas vide), ni échec compté, ni marqueur ; reporté, relu au cycle suivant.
+                $out['state'] = 'unverified';
+                $out['severity'] = 'deferred';
+                $this->log($logPrefix . "variante " . $variantKey . " : PRODUCT_VARIANT_ALREADY_HAS_MEDIA (la variante porte un média), relecture impossible : média porté inconnu, ni restauration ni marqueur, reporté au cycle suivant", LOG_INFO);
+                return true;
+            }
+            $out['state'] = 'satisfied';
+            $this->log($logPrefix . "variante " . $variantKey . " : PRODUCT_VARIANT_ALREADY_HAS_MEDIA (Shopify affirme que la variante porte un média), relecture impossible : état satisfait, aucune restauration", LOG_INFO);
+            return true;
+        }
+        $out['state'] = ($wantedMedia !== null && $current === $wantedMedia) ? 'linked' : 'satisfied';
+        if ($out['state'] === 'linked') {
+            $out['severity'] = 'none';
+            $out['errors'] = array();
+        }
+        $this->log($logPrefix . "variante " . $variantKey . " : la variante porte déjà le média " . $current . " (PRODUCT_VARIANT_ALREADY_HAS_MEDIA) : état satisfait, aucune restauration", LOG_INFO);
+        return true;
+    }
+
+    /**
+     * Portage 2.6.11 (review R1 du lot 4, Edge M2 ; ADAPTE) : THROTTLED vu par l'échelle ? Une erreur d'une tentative de CETTE variante OU une relecture refusée par le débit (qui bloque le cycle) :
+     * plus aucune reprise. Méthode nommée (et non une fermeture : un appel dynamique serait un angle mort du recensement des appels non nominatifs de AdminAjaxCsrfPresenceGuardTest).
+     *
+     * @param array $ladderOutcome Résultat en cours de l'échelle (clé `throttled`)
+     * @return bool
+     * @since 2.6.11
+     */
+    private function variantMediaLadderThrottled(array $ladderOutcome)
+    {
+        return !empty($ladderOutcome['throttled']) || $this->variantMediaThrottledThisCycle;
+    }
+
+    /**
+     * Tente UNE association (`productVariantAppendMedia`), retour LU ; une exception devient une erreur « reportée » (réseau, transitoire).
+     *
+     * @param string $mediaGid         Média à lier (gid)
+     * @param string $shopifyProductId Produit Shopify
+     * @param string $variantKey       Variante Shopify
+     * @return array{severity:string,errors:array}
+     * @since 2.7.0
+     */
+    private function tryLinkVariantMedia($mediaGid, $shopifyProductId, $variantKey)
+    {
+        try {
+            $response = $this->shopifyApi->linkImageToVariant($this->toMediaIdBare($mediaGid), $shopifyProductId, $variantKey);
+            $errors = ShopifyApi::extractMediaUserErrors($response, 'productVariantAppendMedia');
+        } catch (\Throwable $e) {
+            $this->noteVariantMediaException($e); // review R2 du lot 4 : THROTTLED en exception, disjoncteur de transport
+            $errors = array(array('code' => null, 'message' => $e->getMessage(), 'field' => null, 'severity' => 'deferred', 'source' => 'exception'));
+        }
+        return array('severity' => ShopifyApi::worstMediaErrorSeverity($errors), 'errors' => $errors);
     }
 
     /**
@@ -10377,7 +14757,8 @@ class ImportProducts extends CommonObject
     private function selectCandidatesLinkedToVariants(array $candidateIds, $shopifyProductId)
     {
         try {
-            $variantMedia = $this->shopifyApi->getProductVariantsMedia($shopifyProductId);
+            $allLinkedMedia = null;
+            $variantMedia = $this->shopifyApi->getProductVariantsMedia($shopifyProductId, $allLinkedMedia);
         } catch (\Throwable $e) {
             $this->log("ImportProducts::selectCandidatesLinkedToVariants - produit Shopify " . $shopifyProductId . " : lecture des variantes en exception (" . $e->getMessage() . "), aucun média supprimé", LOG_WARNING);
             return array_values($candidateIds);
@@ -10392,7 +14773,15 @@ class ImportProducts extends CommonObject
                 $linked[] = $this->toMediaGid($linkedMediaId);
             }
         }
-        return array_values(array_intersect($candidateIds, $linked));
+        // Tous les médias liés (une variante peut en porter plusieurs) : la lecture « premier média » ne suffit pas à autoriser une suppression.
+        if (is_array($allLinkedMedia)) {
+            foreach ($allLinkedMedia as $linkedList) {
+                foreach (is_array($linkedList) ? $linkedList : array() as $linkedMediaId) {
+                    $linked[] = $this->toMediaGid($linkedMediaId);
+                }
+            }
+        }
+        return array_values(array_intersect($candidateIds, array_unique($linked)));
     }
 
     /**
@@ -10436,6 +14825,7 @@ class ImportProducts extends CommonObject
      */
     private function persistVariantMediaState()
     {
+        $this->flushImageStateFailureCounters();
         if (empty($this->variantMediaPendingState)) {
             return;
         }
@@ -10447,12 +14837,162 @@ class ImportProducts extends CommonObject
         $queue = $this->variantMediaPendingState;
         $this->variantMediaPendingState = array();
         foreach ($queue as $carrierId => $patch) {
+            $written = false;
             try {
-                $this->writeVariantMediaStatePatch((int) $carrierId, $patch);
+                $written = $this->writeVariantMediaStatePatch((int) $carrierId, $patch);
             } catch (\Throwable $e) {
-                $this->log('ImportProducts::persistVariantMediaState - erreur inattendue : ' . $e->getMessage(), LOG_WARNING);
+                $this->log('ImportProducts::persistVariantMediaState - erreur inattendue (' . get_class($e) . ') : ' . $e->getMessage(), LOG_WARNING);
+                if (self::patchCarriesVariantMediaRestore($patch)) {
+                    $this->logVariantMediaRestoreNotWritten((int) $carrierId, $patch, 'exception pendant l\'écriture (' . get_class($e) . ')');
+                }
+                if (self::patchCarriesPartialReadDeferrals($patch)) {
+                    $this->logPartialReadDeferralsNotWritten((int) $carrierId, $patch, 'exception pendant l\'écriture (' . get_class($e) . ')');
+                }
+            }
+            if ($written === false) {
+                // Écriture REFUSÉE PAR LA BASE (deadlock, délai de verrou dépassé, connexion perdue) : transitoire, la file n'est PAS vidée. Le patch reste en mémoire (repris à la prochaine
+                // écriture : cycle suivant ou fonction d'arrêt) jusqu'à VARIANT_MEDIA_STATE_WRITE_MAX_FAILURES échecs ; chaque échec nomme les variantes (LOG_ERR).
+                $failures = (isset($patch['writeFailures']) ? (int) $patch['writeFailures'] : 0) + 1;
+                if ($failures < self::VARIANT_MEDIA_STATE_WRITE_MAX_FAILURES) {
+                    $patch['writeFailures'] = $failures;
+                    if (!isset($this->variantMediaPendingState[(int) $carrierId])) {
+                        $this->variantMediaPendingState[(int) $carrierId] = $patch;
+                    } elseif (self::patchCarriesVariantMediaRestore($patch)) {
+                        // Un patch plus récent est déjà en file pour cette ligne : l'ancien n'est pas rejoué ; ses restaurations sont NOMMÉES (jamais perdues en silence).
+                        $this->logVariantMediaRestoreNotWritten((int) $carrierId, $patch, 'remplacé en file par un patch plus récent après un refus de la base');
+                    }
+                } elseif (self::patchCarriesVariantMediaRestore($patch)) {
+                    $this->log('ImportProducts::persistVariantMediaState - ligne #' . (int) $carrierId . " : écriture de l'état abandonnée après " . $failures . " échecs de la base", LOG_ERR);
+                }
+                if ($failures >= self::VARIANT_MEDIA_STATE_WRITE_MAX_FAILURES && self::patchCarriesPartialReadDeferrals($patch)) {
+                    $this->logPartialReadDeferralsNotWritten((int) $carrierId, $patch, 'écriture abandonnée après ' . $failures . ' échecs de la base');
+                }
             }
         }
+    }
+
+    /**
+     * Le patch d'état en file pose-t-il le compteur de reports pour lecture tronquée (2.6.11, review R3) ?
+     *
+     * @param array $patch Patch {shopifyProductId, set, unset}
+     * @return bool
+     * @since 2.6.11
+     */
+    private static function patchCarriesPartialReadDeferrals(array $patch)
+    {
+        return self::readCounterKeyOfPatch($patch) !== null;
+    }
+
+    /**
+     * Review R2 (Blind L2/L3, gap G5), R3 (Blind M1, Edge R3-E3, Accept MEDIUM-3) puis R4 (Blind L2) : produits dont les images n'ont PAS été envoyées pendant ce passage manuel, en trois familles DISJOINTES :
+     *  - `lastManualImagesDeferred`     : vraiment REPRIS seuls au prochain cycle (lecture tronquée reportée, produit absent reporté, budget de polling, lot en cours, ligne verrouillée par un autre processus) ;
+     *  - `lastManualImagesBlocked`      : BLOQUÉS, action requise (lecture tronquée VIDE au-delà de la borne, état des médias non écrivable pour une cause déterministe) ;
+     *  - `lastManualImagesStateRetried` : au plafond d'échecs TRANSITOIRES d'écriture d'état (aucun renvoi chez Shopify, écriture retentée à chaque cycle, reprise seule : aucune action requise).
+     * Compteurs disjoints (aucun produit compté deux fois). Lus par forceFullImageResync() et par l'action admin / l'API pour ne pas annoncer un renvoi réussi.
+     *
+     * @return void
+     * @since 2.6.11
+     */
+    private function refreshManualImagesDeferred()
+    {
+        $this->lastManualImagesDeferred = $this->imagesDeferredPartialReadCount + $this->imagesProductMissingCount
+            + $this->imagesDeferredForBudgetCount + $this->imagesDeferredInFlightCount;
+        $this->lastManualImagesBlocked = $this->imagesPartialReadBlockedCount + $this->imagesStateWriteStuckCount;
+        $this->lastManualImagesBlockedManual = $this->imagesStateWriteStuckManualCount;
+        $this->lastManualImagesStateRetried = $this->imagesStateWriteRetriedCount;
+    }
+
+    /**
+     * Review R2 (Blind M2, Edge R2-E9) : une ligne de mapping de la portée de la boutique courante porte-t-elle DÉJÀ cet id de variante Shopify pour cette déclinaison Dolibarr ?
+     * Portée : boutique par défaut = lignes X et historique 0 ; boutique secondaire = sa ligne seule ; chemin historique (getStoreId() == 0) = sans filtre boutique. Lecture en échec : faux
+     * (l'id est alors traité comme « tout juste renseigné » : la variante garde son image ce cycle, aucun détachement). Curseur libéré.
+     *
+     * @param int    $dolibarrVariantId Déclinaison Dolibarr
+     * @param string $shopifyVariantId  Id Shopify nu (sans `gid://`)
+     * @return bool
+     * @since 2.6.11
+     */
+    private function isVariantIdMappedInStoreScope($dolibarrVariantId, $shopifyVariantId)
+    {
+        $sql = "SELECT shopifyVariantId FROM " . MAIN_DB_PREFIX . $this->table_element . " WHERE fk_product = ? AND entity = " . (int) $this->entity . $this->buildMappingStoreReadScope()
+            . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'";
+        $result = SqlUtils::executeQuery($this->db, $sql, "checking whether the variant id is already mapped", false, [(int) $dolibarrVariantId]);
+        if (!$result) {
+            return false;
+        }
+        $mapped = false;
+        for ($rowIndex = 0; $rowIndex < 50 && ($row = $this->db->fetch_object($result)); $rowIndex++) {
+            if (trim((string) $row->shopifyVariantId) === (string) $shopifyVariantId) {
+                $mapped = true;
+                break;
+            }
+        }
+        $this->db->free($result);
+        return $mapped;
+    }
+
+    /**
+     * Review R2 : clés d'état des compteurs de reports (lecture tronquée, débit, produit absent) qu'une lecture COMPLÈTE doit retirer (celles dont la valeur est > 0).
+     * Le compteur d'échecs d'écriture d'état n'en fait pas partie (il vit dans `llx_const`, voir IMAGE_STATE_WRITE_MAX_FAILURES).
+     *
+     * @param array $provenance Retour de decodeKnownModuleMediaIds()
+     * @return string[]
+     * @since 2.6.11
+     */
+    private function partialReadCounterKeysToReset(array $provenance)
+    {
+        $keys = array();
+        foreach (array('partial_deferrals' => 'partial_read_deferrals', 'throttled_deferrals' => 'partial_read_throttled', 'absent_deferrals' => 'product_absent_deferrals') as $field => $stateKey) {
+            if ((int) $provenance[$field] > 0) {
+                $keys[] = $stateKey;
+            }
+        }
+        return $keys;
+    }
+
+    /**
+     * Review R2 : clé de compteur de lecture/écriture d'état (reports pour lecture tronquée, reports dus au débit, report « produit absent », échecs d'écriture) posée par le patch en file, ou null.
+     *
+     * @param array $patch Patch {shopifyProductId, set, unset}
+     * @return string|null
+     * @since 2.6.11
+     */
+    private static function readCounterKeyOfPatch(array $patch)
+    {
+        foreach (array('partial_read_deferrals', 'partial_read_throttled', 'product_absent_deferrals') as $counterKey) {
+            if (isset($patch['set'][$counterKey])) {
+                return $counterKey;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * LOG_ERR nominatif : le compteur de reports pour lecture tronquée n'a pas pu être écrit (le report n'est alors plus borné par la base tant que l'écriture échoue).
+     *
+     * @param int    $carrierId Ligne porteuse
+     * @param array  $patch     Patch d'état en file
+     * @param string $reason    Motif
+     * @return void
+     * @since 2.6.11
+     */
+    private function logPartialReadDeferralsNotWritten($carrierId, array $patch, $reason)
+    {
+        $counterKey = (string) self::readCounterKeyOfPatch($patch);
+        $this->log('ImportProducts::persistVariantMediaState - ligne #' . (int) $carrierId . " : compteur `" . $counterKey . "` (" . (int) $patch['set'][$counterKey]
+            . ") NON écrit (" . $reason . ") : le report ou la reprise de ce produit n'est plus borné tant que l'écriture échoue", LOG_ERR);
+    }
+
+    /**
+     * Le patch d'état en file porte-t-il une liste NON VIDE de restaurations d'image dues ?
+     *
+     * @param array $patch Patch {shopifyProductId, set, unset}
+     * @return bool
+     * @since 2.7.0
+     */
+    private static function patchCarriesVariantMediaRestore(array $patch)
+    {
+        return isset($patch['set'][self::VARIANT_MEDIA_RESTORE_KEY]) && is_array($patch['set'][self::VARIANT_MEDIA_RESTORE_KEY]) && !empty($patch['set'][self::VARIANT_MEDIA_RESTORE_KEY]);
     }
 
     /**
@@ -10462,23 +15002,41 @@ class ImportProducts extends CommonObject
      *
      * @param int   $carrierId Id Dolibarr de la ligne porteuse
      * @param array $patch     ['shopifyProductId' => string, 'set' => array, 'unset' => array]
-     * @return void
+     * @return bool false = la BASE a refusé la lecture ou l'écriture (transitoire : l'appelant garde le patch pour une reprise) ; true = écrit, ou refus DÉFINITIF déjà journalisé
+     *              (ligne absente, produit Shopify différent, état trop volumineux : réécrire ne changerait rien)
      * @since 2.6.9
      */
     private function writeVariantMediaStatePatch($carrierId, array $patch)
     {
+        // Story variante-image-p8 : une restauration d'image due (variant_media_restore) qui ne peut pas être écrite est une PERTE de preuve : LOG_ERR nominatif, jamais un INFO muet.
+        $restoreLost = self::patchCarriesVariantMediaRestore($patch);
         $result = SqlUtils::executeQuery($this->db, $this->buildImagesProductMappingSelectSql(), "reading media state before merge", false, [(int) $carrierId]);
         if (!$result) {
-            return;
+            if ($restoreLost) {
+                $this->logVariantMediaRestoreNotWritten($carrierId, $patch, 'lecture de la ligne impossible');
+            }
+            return false;
         }
         $row = $this->db->fetch_object($result);
         $this->db->free($result);
         if (!$row) {
-            return;
+            if ($restoreLost) {
+                $this->logVariantMediaRestoreNotWritten($carrierId, $patch, 'ligne de mapping absente (premier rattachement annulé par un rollback ?)');
+            }
+            if (self::patchCarriesPartialReadDeferrals($patch)) {
+                $this->logPartialReadDeferralsNotWritten($carrierId, $patch, 'ligne de mapping absente');
+            }
+            return true;
         }
-        if ((string) $row->shopifyProductId !== (string) $patch['shopifyProductId']) {
+        if (!isset($row->shopifyProductId) || (string) $row->shopifyProductId !== (string) $patch['shopifyProductId']) {
             $this->log("ImportProducts::writeVariantMediaStatePatch - mapping de la ligne #" . (int) $carrierId . " changé depuis le calcul (produit Shopify différent) : état non écrit", LOG_INFO);
-            return;
+            if ($restoreLost) {
+                $this->logVariantMediaRestoreNotWritten($carrierId, $patch, 'produit Shopify de la ligne différent de celui du calcul (premier rattachement annulé par un rollback ?)');
+            }
+            if (self::patchCarriesPartialReadDeferrals($patch)) {
+                $this->logPartialReadDeferralsNotWritten($carrierId, $patch, 'produit Shopify de la ligne différent de celui du calcul');
+            }
+            return true;
         }
         $raw = !empty($row->shopify_media_ids) ? json_decode((string) $row->shopify_media_ids, true) : array();
         if (!is_array($raw)) {
@@ -10503,13 +15061,50 @@ class ImportProducts extends CommonObject
         if ($json === false || strlen($json) > self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES) {
             $this->log("ImportProducts::writeVariantMediaStatePatch - état de la ligne #" . (int) $carrierId . " trop volumineux (> "
                 . self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES . " octets) : écriture refusée (une troncature ferait oublier tout le lot)", LOG_WARNING);
-            return;
+            if ($restoreLost) {
+                $this->logVariantMediaRestoreNotWritten($carrierId, $patch, 'état trop volumineux, écriture refusée');
+            }
+            if (self::patchCarriesPartialReadDeferrals($patch)) {
+                $this->logPartialReadDeferralsNotWritten($carrierId, $patch, 'état trop volumineux, écriture refusée');
+            }
+            return true;
         }
-        SqlUtils::executeQuery($this->db, $this->buildKnownMediaIdsUpdateSql($carrierId, (int) $this->entity), "updating media state (merge)", false, [
+        $updated = SqlUtils::executeQuery($this->db, $this->buildKnownMediaIdsUpdateSql($carrierId, (int) $this->entity), "updating media state (merge)", false, [
             $json,
             (int) $carrierId,
             (int) $this->entity
         ]);
+        if ($updated === false) {
+            // SqlUtils::executeQuery() a déjà réessayé (deadlock / délai de verrou) puis rendu false : le retour est LU, la perte est nominative. `affected_rows` n'est volontairement
+            // pas lu : MySQL rend 0 pour une réécriture à l'identique (reprise après un échec déjà appliqué), ce n'est pas un échec.
+            if ($restoreLost) {
+                $this->logVariantMediaRestoreNotWritten($carrierId, $patch, "UPDATE refusé par la base (état conservé en mémoire pour une reprise)");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * LOG_ERR d'une restauration d'image due qui n'a PAS pu être écrite (ligne absente, produit Shopify changé : par exemple un premier rattachement par
+     * recherche annulé par un rollback après un productSet réussi). La preuve est perdue : l'état dit nommément quelles variantes et quels médias.
+     *
+     * @param int    $carrierId Ligne porteuse
+     * @param array  $patch     Patch d'état en file
+     * @param string $reason    Motif
+     * @return void
+     * @since 2.7.0
+     */
+    private function logVariantMediaRestoreNotWritten($carrierId, array $patch, $reason)
+    {
+        $names = array();
+        foreach ($patch['set'][self::VARIANT_MEDIA_RESTORE_KEY] as $entry) {
+            if (is_array($entry)) {
+                $names[] = self::describeVariantMediaRestoreEntry($entry);
+            }
+        }
+        $this->logVariantMediaNames("ImportProducts::writeVariantMediaStatePatch - ÉTAT DE RESTAURATION D'IMAGE NON ÉCRIT (ligne #" . (int) $carrierId . ", produit Shopify " . (string) $patch['shopifyProductId']
+            . ") : " . $reason . " (" . count($names) . " variante(s)/média(s)). Variantes dont l'image est à rétablir à la main si le cycle suivant ne la retrouve pas", $names, LOG_ERR);
     }
 
     /**
@@ -10612,7 +15207,71 @@ class ImportProducts extends CommonObject
      */
     private function adoptLotFingerprints($dolParentProduct, $shopifyProductId, $carrierId, array &$provenance, array $knownIds)
     {
-        $out = array('adopted' => 0, 'failed' => 0, 'deferred' => 0, 'chronic' => false, 'recheck' => 0, 'priority' => 0);
+        $out = $this->adoptLotFingerprintsCore($dolParentProduct, $shopifyProductId, $carrierId, $provenance, $knownIds);
+        // Re-review 2 : un report dû au BUDGET du cycle n'est jamais « chronique » (l'alerte « média pas READY / panne de transport » serait fausse et le
+        // produit perdrait sa priorité) ; le compteur de reports budgétaires est tenu ICI, point commun de la voie « avant renvoi » et de la réconciliation.
+        if (!empty($out['budget'])) {
+            $out['chronic'] = false;
+        }
+        $this->trackBudgetDeferrals($dolParentProduct, $shopifyProductId, $carrierId, $provenance, $out);
+        return $out;
+    }
+
+    /**
+     * Compteur de reports d'adoption dus au BUDGET du cycle (`fp_budget_deferrals`), distinct de `fp_adopt_deferrals` : +1 par cycle de report budgétaire ;
+     * remis à zéro dès que le cycle n'est plus un report budgétaire (adoption terminée, ou report d'une autre cause : le compteur dit « consécutifs »).
+     * Au-delà de IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN, le produit compte au résumé de CHAQUE cycle ; un WARNING par produit tous les WARN cycles.
+     * Jamais un renvoi.
+     *
+     * @param object $dolParentProduct Produit parent
+     * @param string $shopifyProductId Produit Shopify
+     * @param int    $carrierId        Ligne d'état
+     * @param array  $provenance       Provenance (`budget_deferrals` mis à jour)
+     * @param array  $out              Retour de l'adoption
+     * @return void
+     * @since 2.7.0
+     */
+    private function trackBudgetDeferrals($dolParentProduct, $shopifyProductId, $carrierId, array &$provenance, array $out)
+    {
+        $current = isset($provenance['budget_deferrals']) ? (int) $provenance['budget_deferrals'] : 0;
+        if (empty($out['budget']) || (int) $out['deferred'] <= 0) {
+            if ($current > 0) {
+                $provenance['budget_deferrals'] = 0;
+                $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array(), array('fp_budget_deferrals'));
+            }
+            return;
+        }
+        $budgetDeferrals = $current + 1;
+        $provenance['budget_deferrals'] = $budgetDeferrals;
+        $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array('fp_budget_deferrals' => $budgetDeferrals));
+        $ref = isset($dolParentProduct->ref) ? (string) $dolParentProduct->ref : '?';
+        if ($budgetDeferrals >= self::IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN) {
+            $this->imagesAdoptionBudgetStuckCount++;
+            if (count($this->imagesAdoptionBudgetStuckRefs) < 20) {
+                $this->imagesAdoptionBudgetStuckRefs[] = $ref;
+            }
+            if ($budgetDeferrals % self::IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN === 0) {
+                $this->log("ImportProducts::trackBudgetDeferrals - produit " . $ref . " : adoption reportée par le budget de téléchargement depuis " . $budgetDeferrals
+                    . " cycles consécutifs : aucune image connue renvoyée (jamais un renvoi sur un report)", LOG_WARNING);
+            }
+        }
+    }
+
+    /**
+     * Cœur de l'adoption par contenu (voir adoptLotFingerprints()). Ne lit PAS les tailles des médias : la décision D2 (images forcément nouvelles, par taille)
+     * est prise plus tard, paresseusement, par unknownImageIndexesBySize() ; ne pas réintroduire de lecture ici.
+     *
+     * @param object $dolParentProduct Produit parent (journaux)
+     * @param string $shopifyProductId Produit Shopify
+     * @param int    $carrierId        Ligne porteuse
+     * @param array  $provenance       Provenance (modifiée)
+     * @param array  $knownIds         Médias connus du module (gid)
+     * @return array
+     * @since 2.7.0
+     */
+    private function adoptLotFingerprintsCore($dolParentProduct, $shopifyProductId, $carrierId, array &$provenance, array $knownIds)
+    {
+        $out = array('adopted' => 0, 'failed' => 0, 'deferred' => 0, 'chronic' => false, 'recheck' => 0, 'priority' => 0, 'notReady' => 0, 'budget' => false);
         // Reports imputables au PRODUIT (média pas READY, panne de transport, lecture illisible) : seuls ceux-là font avancer le compteur de
         // reports chroniques ; un report pour budget épuisé est un tour de file, pas un défaut du produit.
         $productDeferral = false;
@@ -10635,6 +15294,7 @@ class ImportProducts extends CommonObject
         $failures = isset($provenance['fail']) ? $provenance['fail'] : array();
         $failuresChanged = false;
         if ($this->adoptionBudgetRemainingSeconds() < 1) {
+            $out['budget'] = true;
             $out['deferred'] = count($candidates);
             $out['priority'] = $this->countNeverFailed($candidates, $failures);
             $this->imagesFingerprintDeferredCount += $out['deferred'];
@@ -10693,6 +15353,7 @@ class ImportProducts extends CommonObject
                 }
                 if ($status !== 'READY') {
                     $out['deferred']++;
+                    $out['notReady']++;
                     $out['priority'] += $this->countNeverFailed(array($mediaGid), $failures);
                     $productDeferral = true;
                     continue;
@@ -10719,6 +15380,7 @@ class ImportProducts extends CommonObject
                 // en dessous d'une seconde de budget, on ne lance rien (reporté, tour de file).
                 $budgetRemaining = $this->adoptionBudgetRemainingSeconds();
                 if ($budgetRemaining < 1) {
+                    $out['budget'] = true;
                     $out['deferred']++;
                     $out['priority'] += $this->countNeverFailed(array($mediaGid), $failures);
                     $stopDownloads = true;
@@ -10745,6 +15407,7 @@ class ImportProducts extends CommonObject
                     // L'échéance de ce fichier avait été RACCOURCIE par le budget du cycle : le fichier n'a pas eu ses 20 s entières, son
                     // timeout n'est donc pas un échec réel du fichier. Report (tour de file, aucune tentative comptée) ; un fichier sain
                     // de 6 s traité en fin de cycle ne doit jamais être abandonné faute de budget.
+                    $out['budget'] = true;
                     $out['deferred']++;
                     $out['priority'] += $this->countNeverFailed(array($mediaGid), $failures);
                     $stopDownloads = true;
@@ -10926,6 +15589,10 @@ class ImportProducts extends CommonObject
             $provenance['adopt_deferrals'] = 0;
             $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array(), array('fp_adopt_deferrals'));
         }
+        if (isset($provenance['budget_deferrals']) && (int) $provenance['budget_deferrals'] > 0) {
+            $provenance['budget_deferrals'] = 0;
+            $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array(), array('fp_budget_deferrals'));
+        }
     }
 
     /**
@@ -11078,18 +15745,22 @@ class ImportProducts extends CommonObject
      * @return array|null Résultat de la réconciliation, null si rien n'a été fait (aucun média ne doit alors être supprimé sans relire les variantes) ; en cas d'exception, un résultat `holdAll`
      * @since 2.6.9
      */
-    private function reconcileExistingLotVariantMedia($dolParentProduct, array $dolVariants, $shopifyProductId, $carrierId, $priorityRequeueProductId, array $provenance, array $knownIds, array $allImages, array $indexHashes, array $allVariantShopifyIds, array $replaceableIds = array())
+    private function reconcileExistingLotVariantMedia($dolParentProduct, array $dolVariants, $shopifyProductId, $carrierId, $priorityRequeueProductId, array &$provenance, array $knownIds, array $allImages, array $indexHashes, array $allVariantShopifyIds, array $replaceableIds = array())
     {
         try {
             $desired = $this->buildDesiredVariantFingerprints($allImages, $indexHashes, $dolParentProduct, $dolVariants, $allVariantShopifyIds);
             // 2.6.9 (story b) : lot antérieur à 2.6.9 (ou état perdu) : ADOPTION par contenu AVANT la réconciliation. Rien à adopter sans
             // association voulue ; interrupteur `resend` : aucun téléchargement (le renvoi est décidé par shouldResendLot()).
             $adoptionIncomplete = false;
-            if (!empty($desired) && $this->getImageAdoptionStrategy() !== 'resend' && empty($this->adoptionCandidates($provenance, $knownIds))) {
+            $adoptionAlreadyDone = isset($provenance['adoption_done']) && $provenance['adoption_done'] !== 'none';
+            if ($adoptionAlreadyDone) {
+                $adoptionIncomplete = in_array($provenance['adoption_done'], array('defer', 'inflight'), true);
+            }
+            if (!$adoptionAlreadyDone && !empty($desired) && $this->getImageAdoptionStrategy() !== 'resend' && empty($this->adoptionCandidates($provenance, $knownIds))) {
                 // Adoption complète : un éventuel compteur de reports périmé est remis à zéro (jamais de produit « chronique » sans report en cours).
                 $this->resetAdoptionDeferrals($carrierId, $shopifyProductId, $provenance);
             }
-            if (!empty($desired) && $this->getImageAdoptionStrategy() !== 'resend' && !empty($this->adoptionCandidates($provenance, $knownIds))) {
+            if (!$adoptionAlreadyDone && !empty($desired) && $this->getImageAdoptionStrategy() !== 'resend' && !empty($this->adoptionCandidates($provenance, $knownIds))) {
                 $adoption = $this->adoptLotFingerprints($dolParentProduct, $shopifyProductId, $carrierId, $provenance, $knownIds);
                 if ($adoption['deferred'] > 0) {
                     // Adoption partielle (budget, média pas READY, panne réseau) : suite au cycle suivant, sans réconcilier sur une empreinte partielle.
@@ -11129,9 +15800,11 @@ class ImportProducts extends CommonObject
                 $knownIds,
                 $replaceableWithPending,
                 false,
-                false
+                false,
+                isset($provenance['order_media_by_fp']) && is_array($provenance['order_media_by_fp']) ? $provenance['order_media_by_fp'] : array()
             );
-            if ($result !== null && $result['deferred'] > 0) {
+            if ($this->variantMediaKeepPriority) {
+                // reports OU variante restée vide (review R1), bornés par VARIANT_MEDIA_PRIORITY_MAX_PASSES (runVariantMediaReconciliation)
                 $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
             }
             // Anciens médias gardés par une création précédente : supprimés seulement s'ils ne sont liés à AUCUNE variante après la
@@ -11180,6 +15853,741 @@ class ImportProducts extends CommonObject
         $this->log("ImportProducts::reconcileExistingLotVariantMedia - produit " . $dolParentProduct->ref . " : lot sans media_fp (" . count($provenance['ids'])
             . " média(s) connu(s), aucune empreinte) : association variante - média non vérifiée (lot antérieur à 2.6.9, ou état d'un cycle interrompu perdu avant son écriture) ;"
             . " reprise par l'adoption par contenu (story images-variantes-adoption-lots-anciens-par-contenu)", LOG_WARNING);
+    }
+
+    /**
+     * Interrupteur INTERNE du balayage des médias obsolètes (constante `DOLI2SHOP_IMAGE_OBSOLETE_SWEEP`, sans écran ni clé de langue, comme
+     * `DOLI2SHOP_IMAGE_ADOPTION_STRATEGY`) : `on` (défaut), `dry` (journalise « serait supprimé », aucune mutation, aucune écriture d'état) ou
+     * `off` (aucun balayage). Toute autre valeur retombe sur `on`. Surchargeable par un test.
+     *
+     * @return string 'on', 'dry' ou 'off'
+     * @since 2.6.11
+     */
+    protected function getObsoleteSweepMode()
+    {
+        $mode = getDolGlobalString('DOLI2SHOP_IMAGE_OBSOLETE_SWEEP', 'on');
+        return ($mode === 'off' || $mode === 'dry') ? $mode : 'on';
+    }
+
+    /**
+     * Liste des images Dolibarr d'un produit AVEC la preuve de sa complétude (DolibarrDirectFileResolver::listProductImagesChecked()). Contourne
+     * le cache d'instance de getDolibarrImages() : ce cache ne garde pas le drapeau `complete`, et servirait une liste incomplète sans le dire.
+     *
+     * @param object $product Produit Dolibarr
+     * @return array{images: array, complete: bool, reason: string, unreadable: array}
+     * @since 2.6.11
+     */
+    private function getDolibarrImagesChecked($product)
+    {
+        try {
+            $checked = $this->getDirectFileResolver()->listProductImagesChecked($product);
+        } catch (\Throwable $e) {
+            return array('images' => array(), 'complete' => false, 'reason' => 'exception', 'unreadable' => array());
+        }
+        if (!is_array($checked) || !isset($checked['complete']) || !isset($checked['images']) || !is_array($checked['images'])) {
+            return array('images' => array(), 'complete' => false, 'reason' => 'reponse-illisible', 'unreadable' => array());
+        }
+        return array('images' => $checked['images'], 'complete' => $checked['complete'] === true, 'reason' => (string) ($checked['reason'] ?? ''),
+            'unreadable' => (isset($checked['unreadable']) && is_array($checked['unreadable'])) ? $checked['unreadable'] : array());
+    }
+
+    /**
+     * Garde de complétude de la liste Dolibarr (AC12) : le produit parent ET CHAQUE déclinaison lue doivent rendre une liste confirmée complète.
+     * Une suppression chez Shopify se fonde sur « cette image n'est plus dans Dolibarr » ; sans cette preuve, l'absence n'est pas confirmée.
+     *
+     * @param object $dolParentProduct Produit parent
+     * @param array  $dolVariants      Déclinaisons lues (toutes, hors vente comprises)
+     * @param string|null $reasonCode  (sortie) code de cause du premier produit incomplet (celui de listProductImagesChecked()), null si toutes sont complètes
+     * @param array  $diskOnlyImages   (sortie, listes complètes seulement) photos du disque absentes de l'index, comptées comme VOULUES : [{image, product}]
+     * @return string|null Motif nominatif du premier produit dont la liste est incomplète, null si toutes sont complètes
+     * @since 2.6.11
+     */
+    private function findIncompleteDolibarrImageListing($dolParentProduct, array $dolVariants, &$reasonCode = null, array &$diskOnlyImages = array())
+    {
+        $products = array($dolParentProduct);
+        foreach ($dolVariants as $dolVariant) {
+            $products[] = $dolVariant;
+        }
+        $reasonCode = null;
+        $diskOnlyImages = array();
+        foreach ($products as $listedProduct) {
+            $checked = $this->getDolibarrImagesChecked($listedProduct);
+            if (!$checked['complete']) {
+                $reasonCode = $checked['reason'];
+                $diskOnlyImages = array();
+                return 'liste Dolibarr incomplète pour ' . (isset($listedProduct->ref) ? $listedProduct->ref : '#' . (int) $listedProduct->id) . ' (' . $checked['reason'] . ')';
+            }
+            foreach ($checked['images'] as $listedImage) {
+                if (is_array($listedImage) && !empty($listedImage['diskOnly'])) {
+                    $diskOnlyImages[] = array('image' => $listedImage, 'product' => $listedProduct);
+                }
+            }
+            foreach ($checked['unreadable'] as $unreadableImage) {
+                if (is_array($unreadableImage)) {
+                    // Photo du dossier que PHP ne peut pas lire : elle existe donc elle est voulue, mais son contenu est inconnu (voir splitOutDiskOnlyMedia()).
+                    $diskOnlyImages[] = array('image' => $unreadableImage, 'product' => $listedProduct, 'unreadable' => true);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Empreintes (gid => SHA-256) sur lesquelles se fonde la protection des photos du disque : celles de l'état effectif ET celles dérivées de `order` (les mêmes pour le balayage et
+     * pour « image retirée » : un média n'est pas protégé ici et supprimé là). Les empreintes de l'état l'emportent.
+     *
+     * @param array $provenance Provenance décodée (après deriveFingerprintsFromOrder())
+     * @param array $stateFp    gid => empreinte de l'état effectif (peut être vide)
+     * @return array<string,string>
+     * @since 2.6.11
+     */
+    private function protectionFingerprints(array $provenance, array $stateFp)
+    {
+        $fingerprints = array();
+        if (isset($provenance['media_fp']) && is_array($provenance['media_fp'])) {
+            foreach ($provenance['media_fp'] as $fpMedia => $fingerprint) {
+                if (is_string($fingerprint)) {
+                    $fingerprints[$this->toMediaGid($fpMedia)] = $fingerprint;
+                }
+            }
+        }
+        return $stateFp + $fingerprints;
+    }
+
+    /**
+     * Signature de la liste des photos du dossier hors index (produit, nom, taille, date de modification, lisibilité) : change dès qu'une photo apparaît, disparaît, est remplacée ou
+     * change de droits. Sert à mémoriser « tous les candidats sont gardés » sans refaire le travail à chaque cycle.
+     *
+     * @param array $diskOnlyImages Photos du disque hors index ([{image, product, unreadable?}])
+     * @return string
+     * @since 2.6.11
+     */
+    private function diskPhotosSignature(array $diskOnlyImages)
+    {
+        $parts = array();
+        foreach ($diskOnlyImages as $diskOnly) {
+            $image = $diskOnly['image'];
+            $parts[] = (int) $diskOnly['product']->id . ':' . (isset($image['name']) ? (string) $image['name'] : '') . ':' . (isset($image['size']) ? (int) $image['size'] : 0)
+                . ':' . (isset($image['mtime']) ? (int) $image['mtime'] : 0) . (!empty($diskOnly['unreadable']) ? ':u' : '');
+        }
+        sort($parts);
+        return substr(hash('sha256', implode('|', $parts)), 0, 16);
+    }
+
+    /**
+     * Garde TOUS les candidats (aucun n'est supprimable) pour la raison donnée.
+     *
+     * @param string[] $mediaIds Candidats (gid)
+     * @param string   $reason   Raison de la garde
+     * @return array{keep: string[], protected: array<string,string>}
+     * @since 2.6.11
+     */
+    private function protectEveryCandidate(array $mediaIds, $reason)
+    {
+        $all = array();
+        foreach ($mediaIds as $mediaId) {
+            $all[$mediaId] = $reason;
+        }
+        return array('keep' => array(), 'protected' => $all);
+    }
+
+    /**
+     * Retire des médias candidats à la suppression ceux qui peuvent reproduire une photo du DISQUE absente de l'index Dolibarr : décision du 12/12/2026, une telle photo compte
+     * comme voulue et n'est jamais supprimée chez Shopify. Principe : en cas de doute on GARDE (jamais de suppression sur une preuve manquante).
+     *
+     * - Aucune photo du disque hors index : rien n'est retiré des candidats.
+     * - Une photo du disque illisible (droits) : son contenu est inconnu, aucun candidat ne peut être prouvé différent : TOUS gardés.
+     * - Un candidat SANS empreinte (ni mémorisée ni dérivée de `order`) ne peut pas être prouvé différent d'une photo du disque : GARDÉ.
+     * - Plus de IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_FILES photos ou IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_BYTES octets à hacher DANS UN SEUL dossier (parent ou déclinaison), ou plus de
+     *   IMAGE_OBSOLETE_SWEEP_DISK_HASH_TOTAL_MAX_FILES photos / _TOTAL_MAX_BYTES octets pour la SOMME des dossiers du produit : TOUS gardés, sans lecture.
+     * - Sinon, comparaison par SHA-256 des octets bruts lus sur le disque (EN FLUX, sans chargement en mémoire ; cache d'instance par produit, chemin relatif, taille et date de modification ; pas de cache sans date) à l'empreinte du média
+     *   (`media_fp` = SHA-256 des octets bruts du fichier source, tant à l'envoi qu'à l'adoption de l'original chez Shopify).
+     * Aucune lecture quand rien n'est comparable.
+     *
+     * @param string[] $mediaIds        Médias candidats (gid)
+     * @param array    $mediaFp         gid => empreinte (voir protectionFingerprints())
+     * @param array    $diskOnlyImages  Photos du disque hors index ([{image, product, unreadable?}], voir findIncompleteDolibarrImageListing())
+     * @return array{keep: string[], protected: array<string,string>} `keep` = candidats que rien ne protège (supprimables), `protected` = gid => raison de la garde
+     * @since 2.6.11
+     */
+    private function splitOutDiskOnlyMedia(array $mediaIds, array $mediaFp, array $diskOnlyImages)
+    {
+        $mediaIds = array_values($mediaIds);
+        if (empty($diskOnlyImages)) {
+            return array('keep' => $mediaIds, 'protected' => array());
+        }
+        // Bornes PAR DOSSIER (review R4) : le parent et chaque déclinaison ont leur propre dossier, la borne ne se cumule pas entre eux.
+        $filesByFolder = array();
+        $bytesByFolder = array();
+        foreach ($diskOnlyImages as $diskOnly) {
+            if (!empty($diskOnly['unreadable'])) {
+                return $this->protectEveryCandidate($mediaIds, 'photo-disque-illisible');
+            }
+            $folderId = (int) $diskOnly['product']->id;
+            $filesByFolder[$folderId] = (isset($filesByFolder[$folderId]) ? $filesByFolder[$folderId] : 0) + 1;
+            $bytesByFolder[$folderId] = (isset($bytesByFolder[$folderId]) ? $bytesByFolder[$folderId] : 0) + (isset($diskOnly['image']['size']) ? (int) $diskOnly['image']['size'] : 0);
+        }
+        $protected = array();
+        $comparable = array();
+        foreach ($mediaIds as $mediaId) {
+            if (isset($mediaFp[$mediaId])) {
+                $comparable[] = $mediaId;
+            } else {
+                $protected[$mediaId] = 'sans-empreinte';
+            }
+        }
+        if (empty($comparable)) {
+            return array('keep' => array(), 'protected' => $protected);
+        }
+        foreach ($filesByFolder as $folderId => $folderFiles) {
+            if ($folderFiles > self::IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_FILES || $bytesByFolder[$folderId] > self::IMAGE_OBSOLETE_SWEEP_DISK_HASH_MAX_BYTES) {
+                return $this->protectEveryCandidate($mediaIds, 'photos-hors-index-trop-nombreuses');
+            }
+        }
+        // Plafond GLOBAL par produit (somme des dossiers) : le coût total ne dépend pas du nombre de déclinaisons.
+        if (array_sum($filesByFolder) > self::IMAGE_OBSOLETE_SWEEP_DISK_HASH_TOTAL_MAX_FILES || array_sum($bytesByFolder) > self::IMAGE_OBSOLETE_SWEEP_DISK_HASH_TOTAL_MAX_BYTES) {
+            return $this->protectEveryCandidate($mediaIds, 'photos-hors-index-trop-nombreuses');
+        }
+        $diskHashes = array();
+        foreach ($diskOnlyImages as $diskOnly) {
+            $image = $diskOnly['image'];
+            // Clé : produit, chemin relatif, taille ET date de modification ; sans date de modification connue (échec de filemtime), aucune mise en cache (une empreinte périmée ne doit jamais être servie).
+            $mtimeOfImage = isset($image['mtime']) ? (int) $image['mtime'] : 0;
+            $cacheKey = $mtimeOfImage > 0
+                ? (int) $diskOnly['product']->id . '|' . (isset($image['name']) ? (string) $image['name'] : '') . '|' . (isset($image['size']) ? (int) $image['size'] : 0) . '|' . $mtimeOfImage
+                : null;
+            if ($cacheKey !== null && isset($this->diskPhotoHashCache[$cacheKey])) {
+                $diskHashes[$this->diskPhotoHashCache[$cacheKey]] = true;
+                continue;
+            }
+            // Définition de `media_fp` : SHA-256 des octets BRUTS du fichier source (ceux que l'envoi hache dans deduplicateImages() puis téléverse tels quels) ;
+            // même définition ici, calculée EN FLUX (hash_file) : le fichier n'est jamais chargé en mémoire.
+            $diskDigest = $this->getImageSha256($image, $diskOnly['product']);
+            if ($diskDigest === null || !isset($diskDigest['sha256']) || !isset($diskDigest['size']) || (int) $diskDigest['size'] <= 0) {
+                // Lecture impossible (droits changés entre le scan et la lecture) ou fichier vide : contenu inconnu, rien ne peut être prouvé : tout gardé.
+                return $this->protectEveryCandidate($mediaIds, 'photo-disque-illisible');
+            }
+            $diskHash = (string) $diskDigest['sha256'];
+            if ($cacheKey !== null) {
+                $this->diskPhotoHashCache[$cacheKey] = $diskHash;
+            }
+            $diskHashes[$diskHash] = true;
+        }
+        $keep = array();
+        foreach ($comparable as $mediaId) {
+            if (isset($diskHashes[$mediaFp[$mediaId]])) {
+                $protected[$mediaId] = 'reproduit-une-photo-du-dossier';
+            } else {
+                $keep[] = $mediaId;
+            }
+        }
+        return array('keep' => $keep, 'protected' => $protected);
+    }
+
+    /**
+     * Empreinte SHA-256 en flux d'une photo du disque (même résolution de nom que getImageContent(), sans lecture en mémoire).
+     *
+     * @param array  $image   Entrée de liste du résolveur (name, filename ou relativename)
+     * @param object $product Produit propriétaire du dossier
+     * @return array{sha256:string, size:int}|null Null si illisible, vide ou nom absent (fail-closed chez l'appelant)
+     * @since 2.6.11
+     */
+    protected function getImageSha256($image, $product)
+    {
+        foreach (array('name', 'filename', 'relativename') as $field) {
+            if (!empty($image[$field])) {
+                $filename = basename(trim((string) $image[$field]));
+                if ($filename === '' || $product === null) {
+                    return null;
+                }
+                try {
+                    return $this->getDirectFileResolver()->hashImageBinary($product, $filename);
+                } catch (Exception $e) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * État de médias EFFECTIF du produit au moment du balayage : celui de la provenance lue au début du cycle, SUPERPOSÉ au patch que les étapes
+     * précédentes du cycle (réconciliation des variantes, suppression des médias gardés) ont empilé pour la ligne d'état. Sans cette superposition
+     * le balayage réécrirait `ids` d'avant leur suppression.
+     *
+     * @param int   $stateRowId  Ligne où l'état est lu et écrit
+     * @param array $provenance  Résultat de decodeKnownModuleMediaIds() lu au début du cycle
+     * @return array{ids: string[], pending: string[], pendingCycles: int, mediaFp: array<string,string>} identifiants en gid complets ; `mediaFp` gid => empreinte
+     * @since 2.6.11
+     */
+    private function effectiveKnownMediaState($stateRowId, array $provenance)
+    {
+        $queued = isset($this->variantMediaPendingState[(int) $stateRowId]) ? $this->variantMediaPendingState[(int) $stateRowId] : null;
+        $set = ($queued !== null && isset($queued['set']) && is_array($queued['set'])) ? $queued['set'] : array();
+        $unset = ($queued !== null && isset($queued['unset']) && is_array($queued['unset'])) ? $queued['unset'] : array();
+
+        $ids = isset($set['ids']) && is_array($set['ids']) ? $set['ids'] : $provenance['ids'];
+        if (isset($set['media_pending_delete']) && is_array($set['media_pending_delete'])) {
+            $pending = $set['media_pending_delete'];
+            $pendingCycles = isset($set['media_pending_cycles']) ? (int) $set['media_pending_cycles'] : 0;
+        } elseif (in_array('media_pending_delete', $unset, true)) {
+            $pending = array();
+            $pendingCycles = 0;
+        } else {
+            $pending = $provenance['pending_delete'];
+            $pendingCycles = (int) $provenance['pending_cycles'];
+        }
+        $mediaFp = array();
+        // Review R1 (Edge M2) : les empreintes seulement DÉRIVÉES de `order` (deriveFingerprintsFromOrder(), transitoires par conception) ne font jamais partie de
+        // l'état à réécrire : les écrire les rendrait persistantes et ferait perdre au garde « aucun média reconnu » (anti-renvoi de masse) sa distinction.
+        $derivedFp = (isset($provenance['media_fp_derived']) && is_array($provenance['media_fp_derived'])) ? array_flip($provenance['media_fp_derived']) : array();
+        $fingerprints = isset($set['media_fp']) && is_array($set['media_fp']) ? $set['media_fp']
+            : (in_array('media_fp', $unset, true) ? array() : array_diff_key($provenance['media_fp'], $derivedFp));
+        foreach ($fingerprints as $fpMedia => $fingerprint) {
+            if (is_string($fingerprint)) {
+                $mediaFp[$this->toMediaGid($fpMedia)] = $fingerprint;
+            }
+        }
+        return array(
+            'ids' => array_values(array_unique(array_map(array($this, 'toMediaGid'), array_filter($ids, 'is_string')))),
+            'pending' => array_values(array_unique(array_map(array($this, 'toMediaGid'), array_filter($pending, function ($pendingId) {
+                return is_string($pendingId) || is_int($pendingId);
+            })))),
+            'pendingCycles' => $pendingCycles,
+            'mediaFp' => $mediaFp,
+        );
+    }
+
+    /**
+     * Horloge (secondes) du repos des refus persistants du balayage ; surchargeable par un test.
+     *
+     * @return int
+     * @since 2.6.11
+     */
+    protected function obsoleteSweepNow()
+    {
+        return time();
+    }
+
+    /**
+     * Refus nominatif du balayage pour un produit : un WARNING avec le code de cause, un compteur et la référence au résumé du cycle. Rien n'est
+     * supprimé, l'état n'est pas touché ; le produit est réévalué au cycle suivant.
+     *
+     * @param object $dolParentProduct Produit parent
+     * @param string $cause            Code de cause (voir AC4)
+     * @param string $detail           Détail libre (sans URL ni donnée client)
+     * @param string|null $restSignature Signature de l'écart si le refus est PERSISTANT (voir IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS), null sinon
+     * @param string $shopifyProductId Produit Shopify (état du repos)
+     * @param int    $stateRowId       Ligne où l'état est écrit
+     * @param bool   $persistRest      Écrire le repos dans l'état (faux en simulation `dry`, qui n'écrit rien)
+     * @param bool   $quietMarker      Refus TRANSITOIRE dont seul le journal est amorti (review R3) : la marque `m = q` est écrite, mais le produit reste réévalué à chaque cycle
+     * @param bool   $alreadyQuiet     Le même refus transitoire a déjà été signalé pendant le repos en cours : DEBUG seulement, ni WARNING ni compteur, rien d'écrit
+     * @param string|null $storedCause Cause écrite dans l'état si elle diffère de `$cause` (ex. avec le code de la liste Dolibarr)
+     * @return void
+     * @since 2.6.11
+     */
+    private function refuseObsoleteSweep($dolParentProduct, $cause, $detail = '', $restSignature = null, $shopifyProductId = '', $stateRowId = 0, $persistRest = false, $quietMarker = false, $alreadyQuiet = false, $storedCause = null)
+    {
+        if ($alreadyQuiet) {
+            $this->log("ImportProducts::sweepObsoleteModuleMedia - produit " . $dolParentProduct->ref . " : refus transitoire déjà signalé (cause : " . $cause . ($detail !== '' ? ' ; ' . $detail : '') . "), réévalué à ce cycle, journal amorti", LOG_DEBUG);
+            return;
+        }
+        if ($restSignature !== null && $persistRest && $shopifyProductId !== '') {
+            // Refus persistant (review R1 : amortissement) : mémorisé dans l'état pour ne pas relire Shopify ni journaliser à chaque cycle.
+            $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(self::OBSOLETE_SWEEP_REFUSAL_KEY => array('s' => $restSignature, 't' => $this->obsoleteSweepNow(), 'c' => (string) ($storedCause !== null ? $storedCause : $cause))
+                + ($quietMarker ? array('m' => 'q') : array())));
+        }
+        $this->imagesObsoleteSweepRefusedCount++;
+        if (count($this->imagesObsoleteSweepRefusedRefs) < 20) {
+            $this->imagesObsoleteSweepRefusedRefs[] = (string) $dolParentProduct->ref;
+        }
+        $this->log("ImportProducts::sweepObsoleteModuleMedia - produit " . $dolParentProduct->ref . " (boutique " . $this->getMappingStoreId() . ") : balayage des médias obsolètes REFUSÉ, absence non confirmée (cause : "
+            . $cause . ($detail !== '' ? ' ; ' . $detail : '') . "), aucun média supprimé, réévalué au prochain cycle", LOG_WARNING);
+    }
+
+    /**
+     * Balayage des médias obsolètes du module (2.6.11, story images-supprimees-dolibarr-restent-sur-shopify, palier 1) : retire chez Shopify, sur
+     * un produit dont le contenu est « inchangé », les médias que le MODULE a créés (registre `ids`) et que l'ensemble voulu (`order` : la
+     * correspondance empreinte -> média du lot courant) ne contient plus, ou qui doublent un média voulu. Appelé après la réconciliation des variantes
+     * du chemin « images inchangées », avant le commit.
+     *
+     * Garde-fous (chacun refuse nommément, sans supprimer) : jamais un média hors `ids` ; jamais sans correspondance ordonnée (silencieux : rien à
+     * balayer) ; jamais sur une lecture Shopify partielle, en erreur ou produit absent ; jamais si un média voulu manque ou n'est pas READY ; jamais
+     * pendant un lot en vol ; jamais sur une image Dolibarr illisible, la stratégie `resend`, un mapping partiel des déclinaisons ou une liste
+     * Dolibarr dont la complétude n'est pas prouvée ; jamais un média lié à une variante (relecture fraîche des variantes AVANT la suppression, par
+     * selectHeldMediaIds() ; lecture impossible = tout refusé, les refusés vont en `media_pending_delete`) ; jamais un média de `order`. Plafond de
+     * IMAGE_OBSOLETE_SWEEP_MAX_PER_PRODUCT médias par produit et IMAGE_OBSOLETE_SWEEP_MAX_PER_STORE par boutique et par cycle. La suppression passe
+     * TOUJOURS par deleteSpecificProductMedia(), jamais par deleteProductImages().
+     *
+     * Aucun appel Shopify sans écart : le calcul `ids \ voulu` est local ; la lecture des médias n'a lieu que s'il est non vide. Les `ids` absents
+     * de l'instantané complet sortent de l'état sans mutation (idempotence : le cycle suivant ne lit plus rien).
+     *
+     * @param object $dolParentProduct   Produit parent
+     * @param array  $dolVariants        Déclinaisons lues
+     * @param string $shopifyProductId   Produit Shopify
+     * @param int    $stateRowId         Ligne où l'état est lu et écrit
+     * @param array  $provenance         Résultat de decodeKnownModuleMediaIds() (après deriveFingerprintsFromOrder())
+     * @param array  $individualHashes   Empreintes des images Dolibarr uniques courantes
+     * @param int    $dedupFailedCount   Images Dolibarr illisibles ce cycle
+     * @param array  $allVariantShopifyIds [id Dolibarr de déclinaison => id Shopify] des déclinaisons actives
+     * @return void
+     * @since 2.6.11
+     */
+    private function sweepObsoleteModuleMedia($dolParentProduct, array $dolVariants, $shopifyProductId, $stateRowId, array $provenance, array $individualHashes, $dedupFailedCount, array $allVariantShopifyIds)
+    {
+        $mode = $this->getObsoleteSweepMode();
+        if ($mode === 'off') {
+            return;
+        }
+        try {
+            $this->runObsoleteSweep($mode, $dolParentProduct, $dolVariants, $shopifyProductId, $stateRowId, $provenance, $individualHashes, (int) $dedupFailedCount, $allVariantShopifyIds);
+        } catch (\Throwable $e) {
+            // Le balayage ne doit jamais faire échouer le cycle d'images : l'état éventuellement obsolète est assaini au cycle suivant (ids absents élagués).
+            $this->log("ImportProducts::sweepObsoleteModuleMedia - produit " . $dolParentProduct->ref . " : exception (" . get_class($e) . ") pendant le balayage, abandon pour ce cycle : " . $e->getMessage(), LOG_WARNING);
+        }
+    }
+
+    /**
+     * Corps de sweepObsoleteModuleMedia() (voir ce docblock pour les garde-fous).
+     *
+     * @param string $mode Mode effectif : 'on' ou 'dry'
+     * @return void
+     * @since 2.6.11
+     */
+    private function runObsoleteSweep($mode, $dolParentProduct, array $dolVariants, $shopifyProductId, $stateRowId, array $provenance, array $individualHashes, $dedupFailedCount, array $allVariantShopifyIds)
+    {
+        $logPrefix = "ImportProducts::sweepObsoleteModuleMedia - produit " . $dolParentProduct->ref . " (boutique " . $this->getMappingStoreId() . ") : ";
+
+        // 1. Calcul LOCAL de l'écart (aucun appel Shopify) : sans correspondance ordonnée, l'ensemble voulu est inconnu, donc rien à balayer.
+        if (empty($provenance['order']) || !is_array($provenance['order'])) {
+            return;
+        }
+        $state = $this->effectiveKnownMediaState($stateRowId, $provenance);
+        $wantedHashSet = array_flip(array_values(array_unique($individualHashes)));
+        $wantedMedia = array();
+        $orderMedia = array();
+        $coveredHashes = array();
+        foreach ($provenance['order'] as $pair) {
+            if (!isset($pair['h'], $pair['m'])) {
+                continue;
+            }
+            $pairMedia = $this->toMediaGid($pair['m']);
+            $orderMedia[$pairMedia] = true;
+            if (isset($wantedHashSet[$pair['h']])) {
+                $wantedMedia[$pairMedia] = true;
+                $coveredHashes[$pair['h']] = true;
+            }
+        }
+        $pendingSet = array_flip($state['pending']);
+        $gapCandidates = array();
+        foreach ($state['ids'] as $knownId) {
+            if (!isset($wantedMedia[$knownId]) && !isset($pendingSet[$knownId])) {
+                $gapCandidates[] = $knownId;
+            }
+        }
+        if (empty($gapCandidates)) {
+            if (!empty($provenance['sweep_refusal']) && $mode === 'on') {
+                // Plus d'écart : le refus mémorisé est périmé.
+                $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array(self::OBSOLETE_SWEEP_REFUSAL_KEY));
+            }
+            return;   // nominal : aucun écart, aucun appel, aucune ligne de journal
+        }
+
+        // Amortissement (review R1) : un refus PERSISTANT déjà mémorisé pour ce même écart n'est ni relu chez Shopify ni journalisé avant la fin de son repos.
+        $sortedGap = $gapCandidates;
+        sort($sortedGap);
+        $sortedWanted = array_keys($wantedMedia);
+        sort($sortedWanted);
+        // La signature porte l'écart, l'ensemble voulu ET les déclinaisons actives sans mapping : un mapping qui arrive rouvre le produit tout de suite.
+        $unmappedVariantIds = array();
+        foreach ($dolVariants as $dolVariant) {
+            $isOffSaleForSignature = self::isVariantOffSale($dolVariant);
+            if (!$isOffSaleForSignature && !isset($allVariantShopifyIds[(int) $dolVariant->id])) {
+                $unmappedVariantIds[] = (int) $dolVariant->id;
+            }
+        }
+        sort($unmappedVariantIds);
+        $gapSignature = substr(hash('sha256', implode('|', $sortedGap) . '#' . implode('|', $sortedWanted) . '#' . implode(',', $unmappedVariantIds)), 0, 16);
+        $storedRefusal = (isset($provenance['sweep_refusal']) && is_array($provenance['sweep_refusal'])) ? $provenance['sweep_refusal'] : null;
+        // Le mode `dry` ignore le repos : la simulation doit toujours se faire voir (elle n'écrit jamais d'état).
+        // Une marque `m = q` (refus transitoire déjà signalé) ne dispense JAMAIS de réévaluer ; `tout-protege` se confirme plus bas, après relecture de la liste du disque.
+        $restKind = ($storedRefusal !== null && isset($storedRefusal['m']) && $storedRefusal['m'] === 'q') ? 'quiet' : (($storedRefusal !== null && $storedRefusal['c'] === self::OBSOLETE_SWEEP_ALL_PROTECTED_CAUSE) ? 'allprotected' : 'durable');
+        $restAgeNow = $storedRefusal !== null ? $this->obsoleteSweepNow() - (int) $storedRefusal['t'] : -1;
+        $restRunning = $mode === 'on' && $storedRefusal !== null && $storedRefusal['s'] === $gapSignature && $restAgeNow >= 0 && $restAgeNow < self::IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS;
+        if ($restRunning && $restKind === 'durable') {
+            $restAge = $this->obsoleteSweepNow() - (int) $storedRefusal['t'];
+            // Horloge reculée (âge négatif) : le repos n'est pas crédible, le produit est réévalué.
+            if ($restAge >= 0 && $restAge < self::IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS) {
+                $this->log($logPrefix . "refus durable déjà mémorisé (cause : " . $storedRefusal['c'] . "), écart inchangé : balayage ignoré encore " . (self::IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS - $restAge)
+                    . " s (« Forcer le renvoi complet » ou un changement de l'écart le rouvre)", LOG_DEBUG);
+                return;
+            }
+        }
+        // Seuls les refus DURABLES sont mémorisés (`...$restArgs`) ; un refus transitoire (disque, base, réseau, lot en cours) se réévalue à chaque cycle.
+        $restArgs = array($gapSignature, (string) $shopifyProductId, (int) $stateRowId, $mode === 'on');
+
+        // 2. Refus qui ne demandent aucun appel Shopify.
+        if ($this->getImageAdoptionStrategy() === 'resend') {
+            $this->refuseObsoleteSweep($dolParentProduct, 'strategie-resend');
+            return;
+        }
+        if ($dedupFailedCount > 0) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'image-dolibarr-illisible', $dedupFailedCount . ' image(s)');
+            return;
+        }
+        if ($provenance['inflight_since'] !== null) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'lot-en-vol');
+            return;
+        }
+        if (empty($wantedHashSet) || count($coveredHashes) !== count($wantedHashSet)) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'order-incoherent', count($coveredHashes) . '/' . count($wantedHashSet) . ' empreinte(s) voulue(s) couverte(s)', ...$restArgs);
+            return;
+        }
+        foreach ($dolVariants as $dolVariant) {
+            $isOffSale = self::isVariantOffSale($dolVariant);
+            if (!$isOffSale && !isset($allVariantShopifyIds[(int) $dolVariant->id])) {
+                $this->refuseObsoleteSweep($dolParentProduct, 'mapping-partiel', 'déclinaison active ' . (isset($dolVariant->ref) ? $dolVariant->ref : '#' . (int) $dolVariant->id) . ' sans identifiant Shopify', ...$restArgs);
+                return;
+            }
+        }
+        $incompleteReason = null;
+        $diskOnlyImages = array();
+        $incompleteListing = $this->findIncompleteDolibarrImageListing($dolParentProduct, $dolVariants, $incompleteReason, $diskOnlyImages);
+        if ($incompleteListing !== null) {
+            if ($incompleteReason === 'ref-vide') {
+                // Durable : la référence vide ne se complétera pas seule.
+                $this->refuseObsoleteSweep($dolParentProduct, 'liste-dolibarr-incomplete', $incompleteListing, ...$restArgs);
+            } elseif (in_array($incompleteReason, array('index-sans-fichier', 'disque-illisible', 'dossier-illisible'), true)) {
+                // Transitoires en principe, durables en pratique (volume démonté, index obsolète) : RÉÉVALUÉS à chaque cycle, mais signalés une fois par repos (marque `m = q`), sans compteur gonflé.
+                $storedQuietCause = 'liste-dolibarr-incomplete/' . $incompleteReason;
+                $alreadyQuiet = $restRunning && $restKind === 'quiet' && $storedRefusal['c'] === $storedQuietCause;
+                $this->refuseObsoleteSweep($dolParentProduct, 'liste-dolibarr-incomplete', $incompleteListing, ...array_merge($restArgs, array(true, $alreadyQuiet, $storedQuietCause)));
+            } else {
+                // index illisible, exception, réponse illisible : réévalués à chaque cycle, signalés à chaque fois (pannes réelles, rares).
+                $this->refuseObsoleteSweep($dolParentProduct, 'liste-dolibarr-incomplete', $incompleteListing);
+            }
+            return;
+        }
+        // Décision du 12/12/2026 : une photo du disque absente de l'index compte comme voulue ; un média du registre qui peut en être la copie n'est jamais supprimé (voir splitOutDiskOnlyMedia()).
+        $diskSignature = $this->diskPhotosSignature($diskOnlyImages);
+        if ($restRunning && $restKind === 'allprotected' && isset($storedRefusal['d']) && $storedRefusal['d'] === $diskSignature) {
+            $this->log($logPrefix . "tous les médias de l'écart sont gardés par la protection des photos du dossier (déjà établi, liste du dossier inchangée) : aucune lecture, réévalué dans "
+                . (self::IMAGE_OBSOLETE_SWEEP_REFUSAL_REST_SECONDS - $restAgeNow) . " s", LOG_DEBUG);
+            return;
+        }
+        $diskSplit = $this->splitOutDiskOnlyMedia($gapCandidates, $this->protectionFingerprints($provenance, $state['mediaFp']), $diskOnlyImages);
+        foreach ($diskSplit['protected'] as $protectedId => $protectedReason) {
+            $this->log($logPrefix . "média " . $protectedId . " GARDÉ (" . $protectedReason . ") : une photo du dossier du produit absente de l'index Dolibarr compte comme voulue, "
+                . "et rien ne prouve que ce média en soit distinct", LOG_INFO);
+        }
+        $gapCandidates = $diskSplit['keep'];
+        if (empty($gapCandidates)) {
+            if ($mode === 'on' && !empty($diskSplit['protected']) && (int) $stateRowId > 0 && (string) $shopifyProductId !== '') {
+                // Tout est gardé : mémorisé (écart + liste du dossier) pour ne pas refaire ce travail à chaque cycle ; AUCUNE lecture Shopify.
+                $this->queueVariantMediaStatePatch($stateRowId, (string) $shopifyProductId, array(self::OBSOLETE_SWEEP_REFUSAL_KEY => array('s' => $gapSignature, 't' => $this->obsoleteSweepNow(),
+                    'c' => self::OBSOLETE_SWEEP_ALL_PROTECTED_CAUSE, 'd' => $diskSignature)));
+            }
+            return;
+        }
+        $storeRemaining = self::IMAGE_OBSOLETE_SWEEP_MAX_PER_STORE - $this->obsoleteSweepStoreDeleted;
+        if ($storeRemaining <= 0) {
+            $this->noteObsoleteSweepCapped($dolParentProduct, count($gapCandidates), 'plafond de ' . self::IMAGE_OBSOLETE_SWEEP_MAX_PER_STORE . ' suppressions par boutique atteint');
+            return;
+        }
+
+        // 3. UNE lecture paginée des médias Shopify (seulement parce qu'un écart existe).
+        $snapshot = $this->shopifyApi->getProductImages($shopifyProductId);
+        if (!is_array($snapshot)) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'lecture-shopify-en-echec');
+            return;
+        }
+        if ($this->shopifyApi->wasLastProductImagesProductMissing() === true) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'produit-absent');
+            return;
+        }
+        if ($this->shopifyApi->wasLastProductImagesReadPartial()) {
+            $this->refuseObsoleteSweep($dolParentProduct, 'lecture-partielle', count($snapshot) . ' média(s) lu(s)');
+            return;
+        }
+        $presentStatus = array();
+        foreach ($snapshot as $snapshotNode) {
+            if (is_object($snapshotNode) && isset($snapshotNode->id)) {
+                $presentStatus[(string) $snapshotNode->id] = isset($snapshotNode->status) ? (string) $snapshotNode->status : 'READY';
+            }
+        }
+        foreach (array_keys($wantedMedia) as $wantedGid) {
+            if (!isset($presentStatus[$wantedGid]) || $presentStatus[$wantedGid] !== 'READY') {
+                // FAILED : durable (un média FAILED ne devient jamais READY), repos. Absent chez Shopify, PROCESSING, UPLOADED : transitoires (lecture décalée, traitement en cours), réévalués au prochain cycle.
+                $wantedFailed = isset($presentStatus[$wantedGid]) && $presentStatus[$wantedGid] === 'FAILED';
+                $this->refuseObsoleteSweep($dolParentProduct, 'voulu-absent-ou-pas-ready', $wantedGid, ...($wantedFailed ? $restArgs : array()));
+                return;
+            }
+        }
+        $candidates = array();
+        $absentIds = array();
+        $deferredIds = array();
+        foreach ($gapCandidates as $gapId) {
+            if (!isset($presentStatus[$gapId])) {
+                $absentIds[] = $gapId;   // déjà absent chez Shopify : sort de l'état sans mutation
+            } elseif ($presentStatus[$gapId] === 'READY' || $presentStatus[$gapId] === 'FAILED') {
+                // Review R1 : un média FAILED ne deviendra jamais READY et n'est pas voulu (les voulus sont contrôlés plus haut) : supprimable comme un READY.
+                $candidates[] = $gapId;
+            } else {
+                // PROCESSING / UPLOADED : en cours de traitement chez Shopify. Seul CE média est reporté (il reste dans `ids`) ; il ne bloque plus le produit entier.
+                $deferredIds[] = $gapId;
+            }
+        }
+        foreach ($deferredIds as $deferredId) {
+            $this->log($logPrefix . "média " . $deferredId . " pas encore READY (" . $presentStatus[$deferredId] . ") : reporté au prochain cycle, les autres médias du produit sont traités", LOG_INFO);
+        }
+        foreach ($candidates as $candidateId) {
+            if (isset($orderMedia[$candidateId])) {
+                $this->refuseObsoleteSweep($dolParentProduct, 'media-de-order', $candidateId, ...$restArgs);
+                return;
+            }
+        }
+
+        // 4. Plafonds, raisons, simulation.
+        $capacity = min(self::IMAGE_OBSOLETE_SWEEP_MAX_PER_PRODUCT, $storeRemaining);
+        $toProcess = array_slice($candidates, 0, $capacity);
+        if (count($candidates) > count($toProcess)) {
+            $this->noteObsoleteSweepCapped($dolParentProduct, count($candidates) - count($toProcess), 'plafond de ' . $capacity . ' média(s) pour ce produit et ce cycle');
+        }
+        $reasonById = array();
+        foreach ($toProcess as $candidateId) {
+            $reasonById[$candidateId] = (isset($state['mediaFp'][$candidateId]) && isset($wantedHashSet[$state['mediaFp'][$candidateId]])) ? 'registre-doublon' : 'registre-absent-du-lot';
+        }
+        if ($mode === 'dry') {
+            // Review R1 (Edge M5) : la simulation applique le garde « lié à une variante » (lecture seule) : elle n'annonce pas la suppression d'un média qui serait GARDÉ.
+            $dryHeldIds = empty($toProcess) ? array() : $this->selectHeldMediaIds($toProcess, null, $shopifyProductId);
+            foreach ($toProcess as $candidateId) {
+                if (in_array($candidateId, $dryHeldIds, true)) {
+                    $this->log($logPrefix . "SIMULATION (dry) : média " . $candidateId . " serait GARDÉ (encore lié à une variante, ou lecture des variantes impossible), aucune mutation, aucune écriture d'état", LOG_INFO);
+                    continue;
+                }
+                $this->log($logPrefix . "SIMULATION (dry) : média " . $candidateId . " serait supprimé (raison : " . $reasonById[$candidateId] . "), aucune mutation, aucune écriture d'état", LOG_INFO);
+            }
+            return;
+        }
+
+        // 5. Garde « lié à une variante » : relecture FRAÎCHE des variantes AVANT toute suppression (lecture impossible = tout refusé).
+        $heldIds = $this->selectHeldMediaIds($toProcess, null, $shopifyProductId);
+        $toDelete = array_values(array_diff($toProcess, $heldIds));
+        foreach ($heldIds as $heldId) {
+            $this->log($logPrefix . "média " . $heldId . " encore lié à une variante (ou lecture des variantes impossible) : GARDÉ, repris par la suppression des médias gardés quand plus aucun lien ne subsiste", LOG_INFO);
+        }
+
+        // 6. Suppression, toujours par deleteSpecificProductMedia().
+        $deletedIds = array();
+        if (!empty($toDelete)) {
+            $deletion = $this->deleteSpecificProductMedia($toDelete, $shopifyProductId);
+            $deletedIds = array_values(array_intersect($toDelete, $deletion['deletedIds']));
+            if (!$deletion['success']) {
+                // Un média disparu entre la lecture et la suppression (MEDIA_DOES_NOT_EXIST) n'est pas un échec : il sort de l'état. Lecture impossible : tout reste échoué.
+                $stillPresent = $this->readPresentMediaIdsOrNull($shopifyProductId);
+                $unresolved = array_values(array_diff($toDelete, $deletedIds));
+                $goneIds = ($stillPresent === null) ? array() : array_values(array_diff($unresolved, $stillPresent));
+                $failedIds = array_values(array_diff($unresolved, $goneIds));
+                $absentIds = array_merge($absentIds, $goneIds);
+                if (!empty($failedIds)) {
+                    $this->imagesDeleteFailedCount++;
+                    if (count($this->imagesDeleteFailedRefs) < 20) {
+                        $this->imagesDeleteFailedRefs[] = (string) $dolParentProduct->ref;
+                    }
+                    $this->log($logPrefix . count($failedIds) . " média(s) obsolète(s) non supprimé(s) (échec de la suppression), conservés dans l'état, repris au prochain cycle", LOG_WARNING);
+                }
+            }
+        }
+        foreach ($deletedIds as $deletedId) {
+            $this->imagesObsoleteSweepDeletedCount++;
+            $this->obsoleteSweepStoreDeleted++;
+            $this->log($logPrefix . "média obsolète supprimé : " . $deletedId . " (raison : " . $reasonById[$deletedId] . ")", LOG_INFO);
+        }
+
+        // 7. État : ids retirés (supprimés ou déjà absents), médias gardés ajoutés aux médias en attente. Une écriture seulement s'il y a un changement.
+        $removedIds = array_values(array_unique(array_merge($deletedIds, $absentIds)));
+        $clearRefusal = !empty($provenance['sweep_refusal']);   // le balayage est passé : le refus mémorisé est périmé
+        if (empty($removedIds) && empty($heldIds)) {
+            if ($clearRefusal) {
+                $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array(self::OBSOLETE_SWEEP_REFUSAL_KEY));
+            }
+            return;
+        }
+        $remainingIds = array_values(array_diff($state['ids'], $removedIds));
+        sort($remainingIds);
+        $remainingBare = array_map(array($this, 'toMediaIdBare'), $remainingIds);
+        $pendingBare = array_values(array_unique(array_merge(array_map(array($this, 'toMediaIdBare'), $state['pending']), array_map(array($this, 'toMediaIdBare'), $heldIds))));
+        $pendingBare = array_values(array_intersect($pendingBare, $remainingBare));
+        $pendingCycles = empty($heldIds) ? $state['pendingCycles'] : max($state['pendingCycles'], $this->nextPendingCycles($heldIds, $provenance));
+        $remainingFp = array();
+        foreach ($state['mediaFp'] as $fpMedia => $fingerprint) {
+            if (!in_array($fpMedia, $removedIds, true)) {
+                $remainingFp[$this->toMediaIdBare($fpMedia)] = $fingerprint;
+            }
+        }
+        $set = array('ids' => $remainingIds);
+        $unset = $clearRefusal ? array(self::OBSOLETE_SWEEP_REFUSAL_KEY) : array();
+        if (empty($pendingBare)) {
+            $unset[] = 'media_pending_delete';
+            $unset[] = 'media_pending_cycles';
+        } else {
+            $set['media_pending_delete'] = $pendingBare;
+            $set['media_pending_cycles'] = max(1, (int) $pendingCycles);
+        }
+        if (empty($remainingFp)) {
+            $unset[] = 'media_fp';
+        } else {
+            $set['media_fp'] = $remainingFp;
+        }
+        $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, $set, $unset);
+    }
+
+    /**
+     * Identifiants (gid) des médias IMAGE présents chez Shopify, par la lecture fiable ; null si elle est impossible.
+     *
+     * @param string $shopifyProductId Produit Shopify
+     * @return string[]|null
+     * @since 2.6.11
+     */
+    private function readPresentMediaIdsOrNull($shopifyProductId)
+    {
+        try {
+            $present = $this->shopifyApi->getProductImagesChecked($shopifyProductId);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if (!is_array($present)) {
+            return null;
+        }
+        $ids = array();
+        foreach ($present as $presentNode) {
+            if (is_object($presentNode) && isset($presentNode->id)) {
+                $ids[] = (string) $presentNode->id;
+            }
+        }
+        return $ids;
+    }
+
+    /**
+     * Note un produit dont des suppressions attendent le cycle suivant (plafond) : compteur et référence pour le résumé, UN seul WARNING par cycle.
+     *
+     * @param object $dolParentProduct Produit parent
+     * @param int    $waitingCount     Médias qui attendent
+     * @param string $cause            Plafond atteint
+     * @return void
+     * @since 2.6.11
+     */
+    private function noteObsoleteSweepCapped($dolParentProduct, $waitingCount, $cause)
+    {
+        $this->imagesObsoleteSweepCappedCount++;
+        if (count($this->imagesObsoleteSweepCappedRefs) < 20) {
+            $this->imagesObsoleteSweepCappedRefs[] = (string) $dolParentProduct->ref;
+        }
+        if (!$this->obsoleteSweepCapWarned) {
+            $this->obsoleteSweepCapWarned = true;
+            $this->log("ImportProducts::sweepObsoleteModuleMedia - boutique " . $this->getMappingStoreId() . " : " . $cause . " (premier produit concerné : " . $dolParentProduct->ref . ", "
+                . $waitingCount . " média(s) obsolète(s) en attente) : le reste est traité aux cycles suivants", LOG_WARNING);
+        }
     }
 
     /**
@@ -11273,54 +16681,295 @@ class ImportProducts extends CommonObject
      * @param array  $replaceableIds     Médias remplaçables (création, avant l'étape 9)
      * @param bool   $isCreation         Appel de la création : jamais court-circuité par le marqueur ni le compteur
      * @param bool   $missingMediaIsDeferred Voir reconcileVariantMedia()
+     * @param array  $orderMediaByFp     Voir reconcileVariantMedia() (média voulu tiré de `order`, 2.7.0)
      * @return array|null Résultat de reconcileVariantMedia() ; null si rien n'a été fait (aucune requête)
      * @since 2.6.9
      */
-    private function runVariantMediaReconciliation($dolParentProduct, $shopifyProductId, $carrierId, array $mediaFp, array $desired, $linkedHash, $attempts, array $knownIds, array $replaceableIds, $isCreation, $missingMediaIsDeferred)
+    private function runVariantMediaReconciliation($dolParentProduct, $shopifyProductId, $carrierId, array $mediaFp, array $desired, $linkedHash, $attempts, array $knownIds, array $replaceableIds, $isCreation, $missingMediaIsDeferred, array $orderMediaByFp = array())
     {
+        $this->variantMediaKeepPriority = false;
         if (empty($mediaFp) || empty($desired)) {
             return null;
         }
+        $repairOnly = false;
         $associationHash = $this->computeAssociationHash($desired);
         $previousAttempts = 0;
+        $previousPasses = 0;
+        $previousObsoleteAt = 0;
+        $previousEmptyAt = 0;
+        $previousSilentRuns = 0;
+        $previousSilentAt = 0;
         if (is_array($attempts) && isset($attempts['h']) && $attempts['h'] === $associationHash && isset($attempts['n'])) {
             $previousAttempts = (int) $attempts['n'];
+            $previousPasses = isset($attempts['p']) ? (int) $attempts['p'] : 0;
+            $previousObsoleteAt = isset($attempts['o']) ? (int) $attempts['o'] : 0;
+            $previousEmptyAt = isset($attempts['e']) ? (int) $attempts['e'] : 0;
+            $previousSilentRuns = isset($attempts['t']) ? (int) $attempts['t'] : 0;
+            $previousSilentAt = isset($attempts['s']) ? (int) $attempts['s'] : 0;
         }
         if (!$isCreation) {
             if ($linkedHash !== null && $linkedHash === $associationHash) {
                 return null; // marqueur = association voulue : 0 requête, 0 mutation
             }
             if ($previousAttempts >= self::VARIANT_MEDIA_MAX_ATTEMPTS) {
-                $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : " . $previousAttempts
-                    . " tentatives en échec pour cette association, plus de requête jusqu'au changement de l'association voulue (ou « Forcer le renvoi complet »)", LOG_INFO);
-                return null;
+                // Plafond de tentatives atteint : plus de REMPLACEMENT, mais une variante VIDE est réparée (règle du mainteneur) : le plafond est contourné
+                // pour cela SEUL, jamais le marqueur (contrat « marqueur = association voulue : 0 requête »). Review R1 : plus d'espacement « 1 cycle sur 4 »
+                // (compté en resélections du produit, donc jusqu'à plusieurs jours, et consommé même sans tentative) : une tentative à CHAQUE passage, le
+                // produit restant prioritaire tant qu'une variante est vide, pendant VARIANT_MEDIA_PRIORITY_MAX_PASSES passes consécutives au plus.
+                $repairOnly = true;
             }
         } else {
             $previousAttempts = 0;
+            $previousPasses = 0;
+            $previousObsoleteAt = 0;
+            $previousEmptyAt = 0;
+            $previousSilentRuns = 0;
+            $previousSilentAt = 0;
+        }
+        // Review R3 (Edge L1) : `e` et `s` ne sont jamais postérieurs à l'heure courante (saut d'horloge arrière, état corrompu : sinon grâce ou repos infinis) ; l'état stocké est réécrit s'il diffère.
+        $nowForState = (int) $this->nowForBudget();
+        $storedEmptyAt = $previousEmptyAt;
+        $storedSilentAt = $previousSilentAt;
+        $previousEmptyAt = min($previousEmptyAt, $nowForState);
+        $previousSilentAt = min($previousSilentAt, $nowForState);
+        if ($repairOnly && $previousObsoleteAt > 0 && ($this->nowForBudget() - $previousObsoleteAt) < self::VARIANT_MEDIA_OBSOLETE_REPAIR_RETRY_SECONDS) {
+            // R4 (Blind M3) : la dernière passe n'a rien pu émettre (id de variante obsolète) : 0 lecture, 0 mutation jusqu'au délai (coût borné à une reprise par délai).
+            return null;
         }
 
-        $result = $this->reconcileVariantMedia($shopifyProductId, $dolParentProduct, $desired, $mediaFp, array(), $knownIds, true, $replaceableIds, $missingMediaIsDeferred);
+        // Review R3 puis R4, RÈGLE UNIQUE ET BORNÉE DU SILENCE (voir VARIANT_MEDIA_EMPTY_MUTE_GRACE_SECONDS) : un produit à variante connue vide qui vient d'enchaîner VARIANT_MEDIA_SILENT_MAX_PASSES passes silencieuses SE REPOSE
+        // (priorité conservée, 0 lecture et 0 requête DE LA JAMBE VARIANTES : le comptage de médias et l'évaluation de l'ordre, communs à tout produit resélectionné, sont en amont et continuent) pendant un délai qui double
+        // à chaque passe silencieuse de plus (4 h au plus) ; il ne tient plus ni le plafond des produits muets ni le temps du cycle. Le repos n'est PAS levé quand un autre produit répond : limite documentée (story 23).
+        $atRest = false;
+        if (!$isCreation && $previousSilentRuns >= self::VARIANT_MEDIA_SILENT_MAX_PASSES && $previousSilentAt > 0 && $previousEmptyAt > 0 && ($nowForState - $previousEmptyAt) < self::VARIANT_MEDIA_EMPTY_MUTE_GRACE_SECONDS) {
+            $restSeconds = self::VARIANT_MEDIA_SILENT_REST_BASE_SECONDS * (1 << min($previousSilentRuns - self::VARIANT_MEDIA_SILENT_MAX_PASSES, self::VARIANT_MEDIA_SILENT_REST_MAX_DOUBLINGS));
+            $atRest = (($nowForState - $previousSilentAt) < $restSeconds);
+        }
+        $transportFailuresBefore = $this->variantMediaTransportFailuresThisCycle;
+        if ($atRest) {
+            $this->log("ImportProducts::runVariantMediaReconciliation - produit " . (isset($dolParentProduct->ref) ? $dolParentProduct->ref : '?') . " : au repos (" . $previousSilentRuns . " passages silencieux consécutifs, variante vide connue) : aucune lecture ce cycle, priorité conservée", LOG_INFO);
+            $result = $this->newVariantMediaResult();
+            $result['deferred'] = count($desired);
+            $result['holdAll'] = true;
+            $result['unavailable'] = true;
+            $result['cycleBlocked'] = true;
+        } else {
+            $result = $this->reconcileVariantMedia($shopifyProductId, $dolParentProduct, $desired, $mediaFp, array(), $knownIds, true, $replaceableIds, $missingMediaIsDeferred, $orderMediaByFp, $repairOnly);
+        }
+        // Story variante-image-p8 (AC9) : lecteur RÉEL de `obsoleteIds` (résumé de cycle) : un id de mapping obsolète n'est plus muet ni confondu avec un échec de liaison.
+        if (!empty($result['obsoleteIds'])) {
+            $this->imagesVariantObsoleteIdCount++;
+            if (count($this->imagesVariantObsoleteIdRefs) < 20) {
+                $this->imagesVariantObsoleteIdRefs[] = (string) $dolParentProduct->ref . ' [' . implode(',', array_slice($result['obsoleteIds'], 0, 5)) . ']';
+            }
+        }
+
+        // Repassage prioritaire : tant que la réconciliation reporte quelque chose ou qu'une variante reste VIDE (règle du mainteneur : jamais sans image).
+        // Borné : au-delà de VARIANT_MEDIA_PRIORITY_MAX_PASSES passes consécutives sans aboutir, la priorité est retirée (LOG_WARNING) pour ne pas affamer les autres
+        // produits ; le produit reste retenté à la resélection naturelle (24 h). Une file d'attente de budget (plafonds de cycle) n'est pas un blocage : non comptée.
+        $wantsPriority = ($result['deferred'] > 0 || !empty($result['empty']));
+        if ($isCreation && $wantsPriority && $result['deferred'] === 0) {
+            // La création (syncProductAllImages(), corps gelé par StockPushOffSaleGuardTest) repasse le produit en priorité sur `deferred > 0` seulement :
+            // une variante restée vide s'y exprime comme un report. Création = nouveau lot : aucune passe antérieure, la borne n'a pas lieu d'être.
+            $result['deferred'] = 1;
+        }
+        $newPasses = 0;
+        // Review R2 puis R3 du lot 4 (Edge M1/M2/M4, Blind H1/M2/M3 ; ADAPTE) : `e` = horodatage de la dernière observation d'une variante VIDE, rafraîchi au plus toutes les VARIANT_MEDIA_EMPTY_REFRESH_SECONDS et JAMAIS pendant une série de silences `t` > 0 (la grâce
+        // du silence court depuis elle) ; conservé tant que le passage n'a pas LU tout le produit sans rien reporter (une lecture ratée ne dit rien de l'état des variantes) ; effacé quand le produit est lu en
+        // entier et que rien n'est vide ni reporté. `t` / `s` = passes silencieuses consécutives du produit et horodatage de la dernière (règle unique du silence).
+        if (!empty($result['empty']) || !empty($result['emptyUnvisited'])) {
+            // Review R7 (Edge M1, Blind M2) : une variante LUE vide à ce passage mais non visitée est une observation comme une autre : `e` posée (grâce, « à vérifier » daté, `knownEmpty` cohérents avec le journal).
+            // Review R4 (Edge H1) : jamais rafraîchie tant que la série de silences dure (`t` > 0) : la grâce a une durée totale finie depuis le DÉBUT de la série, même si les lectures aboutissent et que seule la mutation se tait.
+            $newEmptyAt = ($previousEmptyAt > 0 && ($previousSilentRuns > 0 || ($nowForState - $previousEmptyAt) < self::VARIANT_MEDIA_EMPTY_REFRESH_SECONDS)) ? $previousEmptyAt : $nowForState;
+        } elseif (!empty($result['variantsRead']) && $result['deferred'] === 0 && empty($result['unavailable'])) {
+            $newEmptyAt = 0;
+        } else {
+            $newEmptyAt = $previousEmptyAt;
+        }
+        $knownEmpty = ($newEmptyAt > 0 && ($nowForState - $newEmptyAt) < self::VARIANT_MEDIA_EMPTY_MUTE_GRACE_SECONDS);
+        $transportFailuresOfProduct = $this->variantMediaTransportFailuresThisCycle - $transportFailuresBefore;
+        $throttleTrigger = ($result['attempted'] === 0 && $this->variantMediaThrottledThisCycle && empty($result['cycleBlocked']));
+        $silentUnavailable = ($result['attempted'] === 0 && !empty($result['unavailable']) && empty($result['unavailableDeterministic']) && empty($result['cycleBlocked']));
+        // Un échec de transport survenu PENDANT le produit est un silence quand une variante est connue vide : la panne n'est pas le produit (Edge M4) ; mais une passe qui a ASSOCIÉ au moins une variante a progressé,
+        // elle n'est pas silencieuse (review R4, Blind M1). Une série en cours (`t` > 0) se poursuit même quand la grâce vient d'expirer : sans cela, l'expiration remettait `t` à 0, `e` était rafraîchie et la grâce repartait pour 24 h.
+        $silentTransport = ($transportFailuresOfProduct > 0 && $result['linked'] === 0 && ($knownEmpty || $previousSilentRuns > 0));
+        $silent = ($throttleTrigger || $silentUnavailable || $silentTransport);
+        // Produit non traité : non lu (cycle bloqué ou repos) ou mis en file par un plafond du cycle avant toute tentative (review R5, Blind M2 : sans cela, une telle passe, non silencieuse et non consommante, remettait `t` à 0,
+        // `e` était rafraîchie et la grâce repartait pour 24 h à chaque alternance) : compteurs conservés.
+        $cycleSkipped = !empty($result['cycleBlocked']) || (!empty($result['queued']) && $result['attempted'] === 0 && $result['linked'] === 0);
+        $newSilentRuns = $silent ? $previousSilentRuns + 1 : ($cycleSkipped ? $previousSilentRuns : 0);
+        $newSilentAt = $silent ? $nowForState : ($cycleSkipped ? $previousSilentAt : 0);
+        if ($wantsPriority) {
+            // Une passe n'est consommée que si le produit a pu être TRAITÉ. Ne comptent pas (re-review R2) : la file d'attente d'un plafond de cycle quand
+            // elle n'a émis aucune association OU a progressé (au-delà de VARIANT_MEDIA_MAX_VARIANTS_PER_CYCLE tentatives toutes en échec = blocage, compté),
+            // ni un cycle où aucune association n'a pu partir parce que Shopify a répondu THROTTLED ou n'a pas répondu (lecture illisible, exception).
+            $queuedWithoutBlock = !empty($result['queued']) && ($result['attempted'] === 0 || $result['linked'] > 0);
+            // Portage 2.6.11 (review R1 du lot 4, Edge M1 ; ADAPTE) : une passe où l'API n'a pas répondu (`unavailable`) CONSOMME une passe prioritaire (sinon la priorité durait à vie) ; seuls THROTTLED et un cycle
+            // déjà bloqué (`cycleBlocked` : produit non lu) sont des conditions du CYCLE, pas du produit. Exception DÉTERMINISTE : priorité retirée d'emblée (elle se rejouerait à l'identique à chaque cycle).
+            // Review R2 : un cycle où le disjoncteur de transport s'est ouvert (réseau en panne) est une condition du CYCLE aussi, que le produit ait ou non émis une association.
+            // Review R3 : règle unique du silence : une passe silencieuse ne consomme pas de passe tant qu'une variante est connue vide (grâce de 24 h) ; le repos (ci-dessus) l'empêche d'occuper le cycle.
+            // Review R4 (Blind M3) : le disjoncteur n'est plus réévalué APRÈS le produit (sa part dépendante du temps changeait le décompte des passes selon la durée du produit) : un cycle déjà bloqué avant le produit
+            // arrive en `cycleBlocked` ; seule la part du NOMBRE d'échecs du cycle (déterministe) reste.
+            // Review R5 (Edge H1, Blind M1) : les échecs de transport de CE produit ne suffisent pas à le dispenser d'une passe : un remplacement d'image avec ancien média restaurable produit à lui seul 2 échecs (association puis reprise de l'échelle) ;
+            // les compter comme une condition du cycle faisait que la passe n'était jamais consommée (priorité à vie, aucune erreur nominative). Un produit qui subit lui-même ses échecs suit la règle du silence (variante connue vide) ou consomme sa passe.
+            // Review R6 (Blind M1), RÈGLE « PANNE GÉNÉRALE » : un produit qui échoue en transport alors qu'un produit PRÉCÉDENT du même cycle avait déjà échoué ($transportFailuresBefore >= 1) ne consomme pas de passe : il n'est pas la cause
+            // (sans cela, une vraie panne réseau épuisait les passes des premiers produits sans aucune erreur). Le PREMIER produit à échouer du cycle (aucun échec avant lui) reste la sentinelle : il consomme, donc un produit empoisonné (cas R5)
+            // perd sa priorité en VARIANT_MEDIA_PRIORITY_MAX_PASSES passes, puis le suivant devient la sentinelle : borne linéaire (9 cycles par produit : 8 passes consommées puis le retrait), jamais de priorité à vie. Disjoncteur déjà ouvert à l'entrée du produit : `cycleBlocked` (1re clause).
+            $generalOutage = ($transportFailuresBefore > 0 && $transportFailuresOfProduct > 0);
+            $noAttemptPossible = ($result['attempted'] === 0 && ($this->variantMediaThrottledThisCycle || !empty($result['cycleBlocked']))) || $generalOutage;
+            $mutedWhileKnownEmpty = ($silent && $knownEmpty);
+            $newPasses = ($queuedWithoutBlock || $noAttemptPossible || $mutedWhileKnownEmpty) ? $previousPasses : $previousPasses + 1;
+            // Exception DÉTERMINISTE : priorité retirée d'emblée seulement si AUCUNE variante n'est connue vide (vue ce passage ou à un passage antérieur) ; sinon la passe est consommée comme les autres (borne 8).
+            if (!empty($result['unavailableDeterministic']) && empty($result['empty']) && empty($result['emptyUnvisited']) && $previousEmptyAt === 0) {
+                $newPasses = self::VARIANT_MEDIA_PRIORITY_MAX_PASSES + 1;
+            }
+            if ($throttleTrigger && !$knownEmpty && $newSilentRuns > self::VARIANT_MEDIA_SILENT_MAX_PASSES) {
+                // Rotation (aucune variante connue vide) : ce produit voit le THROTTLED en tête de file cycle après cycle sans jamais pouvoir émettre ; il cède sa place (reste retenté à la resélection naturelle).
+                // Un produit à variante connue vide ne cède JAMAIS sa priorité : il se repose (règle unique du silence).
+                $newPasses = self::VARIANT_MEDIA_PRIORITY_MAX_PASSES + 1;
+            }
+            if ($newPasses > self::VARIANT_MEDIA_PRIORITY_MAX_PASSES) {
+                // Borné : `p` ne dépasse pas MAX + 1, et le WARNING n'est écrit qu'au passage de la borne (une fois), pas à chaque passage suivant.
+                $newPasses = self::VARIANT_MEDIA_PRIORITY_MAX_PASSES + 1;
+                if ($previousPasses <= self::VARIANT_MEDIA_PRIORITY_MAX_PASSES) {
+                    $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : réconciliation des variantes non aboutie après " . $newPasses
+                        . " passages (variante vide : " . (int) $result['empty'] . ", reports : " . (int) $result['deferred'] . ") : priorité de repassage retirée pour ne pas affamer les autres produits, nouvelle tentative à la resélection suivante", LOG_WARNING);
+                    // Review R4 : épuisement de la règle bornée du silence. Une variante vide vue À CE PASSAGE est une erreur NOMINATIVE (variante + image voulue) pour restauration manuelle.
+                    // Review R5 (Edge M2, Blind L1, Accept LOW-7) : jamais d'affirmation sur un `e` périmé. Produit lu en entier sans variante vide (variante associée depuis, ou THROTTLED sans lecture : `variantsRead` vrai ou `e` absent) : pas d'erreur ;
+                    // lecture muette à ce passage alors qu'une variante a été vue vide : erreur « à vérifier » qui ne prétend pas que la variante est vide aujourd'hui (date de l'observation, avec son âge : review R6, Blind L2).
+                    // Review R6 (Edge M1) : une variante LUE vide à ce passage mais NON VISITÉE (la boucle est sortie avant elle : échec de transport d'une variante précédente, THROTTLED, plafond) est elle aussi une erreur nominative
+                    // (`emptyUnvisited`) : sans cela, `e` restait conservée, la priorité était retirée et le journal se taisait alors qu'une variante vide venait d'être lue.
+                    if (!empty($result['empty']) || !empty($result['emptyUnvisited']) || ($previousEmptyAt > 0 && empty($result['variantsRead']))) {
+                        $emptyNames = array();
+                        $emptyDetailAll = (isset($result['emptyDetail']) && is_array($result['emptyDetail']) ? $result['emptyDetail'] : array()) + (isset($result['emptyUnvisited']) && is_array($result['emptyUnvisited']) ? $result['emptyUnvisited'] : array());
+                        foreach ($emptyDetailAll as $emptyVariantKey => $emptyWantedMedia) {
+                            $emptyNames[] = "variante " . $emptyVariantKey . " (image voulue " . $emptyWantedMedia . ")";
+                        }
+                        $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : "
+                            . (empty($emptyNames)
+                                ? "RESTAURATION MANUELLE à vérifier, priorité retirée : une variante a été vue vide à " . gmdate('Y-m-d H:i', $previousEmptyAt) . " UTC (" . $this->describeObservationAge($nowForState - $previousEmptyAt) . "), état actuel non vérifiable, détail illisible (API muette à ce passage)"
+                                : "RESTAURATION MANUELLE requise, priorité retirée alors qu'une variante est vide : " . implode(', ', $emptyNames)), LOG_ERR);
+                    }
+                }
+            } else {
+                $this->variantMediaKeepPriority = true;
+            }
+        }
+
+        if ($repairOnly) {
+            // Le tour de réparation ne compte que si une association a RÉELLEMENT été émise (pas sous THROTTLED, budget ou lecture impossible).
+            // R3 (Edge M-R3-2) : seule une association RÉELLEMENT émise compte ici. Un id de variante obsolète permanent (AC9) a déjà épuisé le plafond dans le chemin normal (R2, Edge M2), c'est
+            // ce qui a amené le produit en réparation seule ; le compter encore à chaque passage faisait croître `n` sans borne (écriture d'état à chaque cycle, message « tentatives émises » faux).
+            // R4 (Blind M3) : tant que l'id obsolète n'est pas réécrit, le marqueur n'est jamais posé (correction de fond : story mapping-id-variante-obsolete-jamais-corrigee, 2.7.1), mais le COÛT est borné :
+            // une passe qui n'a rien pu émettre à cause d'un id obsolète pose `o` (horodatage) et la réparation seule n'est reprise qu'après VARIANT_MEDIA_OBSOLETE_REPAIR_RETRY_SECONDS.
+            $newAttemptsCount = $previousAttempts + ($result['attempted'] > 0 ? 1 : 0);
+            $newObsoleteAt = (!empty($result['obsoleteIds']) && $result['attempted'] === 0) ? (int) $this->nowForBudget() : 0; // R4 (Blind M3) : reprise espacée tant qu'aucune association n'a pu partir
+            if ($result['done'] && $result['unmatched'] === 0) {
+                // Re-review R2 : réparation ABOUTIE et toute variante voulue porte son média voulu (ou un doublon de contenu) : même contrat que le chemin normal,
+                // marqueur posé (0 requête aux passages suivants), compteur et passes effacés. Sans cela, 2 lectures + 304 points à chaque passage, indéfiniment.
+                $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array('variants_linked_hash' => $associationHash), array('variants_link_attempts'));
+            } elseif ($newAttemptsCount !== $previousAttempts || $newPasses !== $previousPasses || $newObsoleteAt !== $previousObsoleteAt || $newEmptyAt !== $storedEmptyAt || $newSilentRuns !== $previousSilentRuns || $newSilentAt !== $storedSilentAt) {
+                $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array('variants_link_attempts' => $this->buildAttemptsState($associationHash, $newAttemptsCount, $newPasses, $newObsoleteAt, $newEmptyAt, $newSilentRuns, $newSilentAt)), array('variants_linked_hash'));
+            }
+            if ($result['failed'] > 0 || !empty($result['emptied']) || !empty($result['empty'])) {
+                $this->imagesVariantLinkFailedCount++;
+                if (count($this->imagesVariantLinkFailedRefs) < 20) {
+                    $this->imagesVariantLinkFailedRefs[] = (string) $dolParentProduct->ref;
+                }
+                $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : réparation d'une variante SANS image en échec ou reportée (tentatives de réparation émises : "
+                    . max(0, $newAttemptsCount - self::VARIANT_MEDIA_MAX_ATTEMPTS) . ", passages prioritaires : " . $newPasses . "/" . self::VARIANT_MEDIA_PRIORITY_MAX_PASSES . ")", LOG_ERR);
+            } elseif ($result['linked'] > 0) {
+                $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : " . $result['linked'] . " variante(s) SANS image réparée(s) (plafond de tentatives contourné pour la réparation seule)", LOG_WARNING);
+            }
+            return $result;
+        }
 
         if ($result['done']) {
             $this->queueVariantMediaStatePatch($carrierId, $shopifyProductId, array('variants_linked_hash' => $associationHash), array('variants_link_attempts'));
-        } elseif ($result['failed'] > 0) {
-            $newAttempts = $previousAttempts + 1;
-            $this->queueVariantMediaStatePatch(
-                $carrierId,
-                $shopifyProductId,
-                array('variants_link_attempts' => array('h' => $associationHash, 'n' => $newAttempts)),
-                array('variants_linked_hash')
-            );
-            $this->imagesVariantLinkFailedCount++;
-            if (count($this->imagesVariantLinkFailedRefs) < 20) {
-                $this->imagesVariantLinkFailedRefs[] = (string) $dolParentProduct->ref;
+        } else {
+            // R2 (Edge M2) : id obsolète = tentative en échec (plafond, puis réparation seule). Review R4 (Edge M4) : une association émise dont l'issue est `unverified` (relecture impossible) compte aussi : après
+            // VARIANT_MEDIA_MAX_ATTEMPTS passes le produit n'émet plus (plafond, LOG_ERR nominatif ci-dessous), il ne se rejoue plus à l'infini à chaque resélection.
+            $newAttempts = $previousAttempts + (($result['failed'] > 0 || !empty($result['obsoleteIds']) || !empty($result['unverified'])) ? 1 : 0);
+            if ($newAttempts !== $previousAttempts || $newPasses !== $previousPasses || $newEmptyAt !== $storedEmptyAt || $newSilentRuns !== $previousSilentRuns || $newSilentAt !== $storedSilentAt) {
+                $this->queueVariantMediaStatePatch(
+                    $carrierId,
+                    $shopifyProductId,
+                    array('variants_link_attempts' => $this->buildAttemptsState($associationHash, $newAttempts, $newPasses, 0, $newEmptyAt, $newSilentRuns, $newSilentAt)),
+                    array('variants_linked_hash')
+                );
             }
-            if ($newAttempts >= self::VARIANT_MEDIA_MAX_ATTEMPTS) {
-                $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : association variante - média en échec pour la "
-                    . $newAttempts . "e fois : abandon des tentatives jusqu'au changement de l'association voulue (ou « Forcer le renvoi complet »)", LOG_ERR);
+            if (!empty($result['unverified']) && $newAttempts >= self::VARIANT_MEDIA_MAX_ATTEMPTS) {
+                $unverifiedNames = array();
+                foreach ($result['unverified'] as $unverifiedVariantKey => $unverifiedWantedMedia) {
+                    $unverifiedNames[] = "variante " . $unverifiedVariantKey . " (image voulue " . $unverifiedWantedMedia . ")";
+                }
+                $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : image de variante non vérifiable après " . $newAttempts . " passages (Shopify affirme que la variante porte un média, relecture impossible) : plus d'émission, à vérifier manuellement : " . implode(', ', $unverifiedNames), LOG_ERR);
+            }
+            if ($result['failed'] > 0) {
+                $this->imagesVariantLinkFailedCount++;
+                if (count($this->imagesVariantLinkFailedRefs) < 20) {
+                    $this->imagesVariantLinkFailedRefs[] = (string) $dolParentProduct->ref;
+                }
+                if ($newAttempts >= self::VARIANT_MEDIA_MAX_ATTEMPTS) {
+                    $this->log("ImportProducts::runVariantMediaReconciliation - produit " . $dolParentProduct->ref . " : association variante - média en échec pour la "
+                        . $newAttempts . "e fois : plus de remplacement jusqu'au changement de l'association voulue (ou « Forcer le renvoi complet »), les variantes SANS image restent réparées", LOG_ERR);
+                }
+            } elseif (!empty($result['emptied'])) {
+                $this->imagesVariantLinkFailedCount++;
+                if (count($this->imagesVariantLinkFailedRefs) < 20) {
+                    $this->imagesVariantLinkFailedRefs[] = (string) $dolParentProduct->ref;
+                }
             }
         }
         return $result;
+    }
+
+    /**
+     * Portage 2.6.11 (review R6 du lot 4, Blind L2 ; natif) : âge d'une observation pour le journal (« il y a 26 h », « il y a 3 jours ») : une erreur « à vérifier » sur une observation vieille de plusieurs jours doit le dire.
+     *
+     * @param int $seconds Âge en secondes (négatif ramené à 0)
+     * @return string
+     * @since 2.6.11
+     */
+    private function describeObservationAge($seconds)
+    {
+        $hours = intdiv(max(0, (int) $seconds), 3600);
+        return ($hours < 48) ? "il y a " . $hours . " h" : "il y a " . intdiv($hours, 24) . " jours";
+    }
+
+    /**
+     * Valeur de `variants_link_attempts` : association voulue (`h`), tentatives en échec (`n`), si > 0 passes prioritaires consécutives sans aboutir (`p`) et, si > 0, horodatage
+     * de la dernière réparation seule sans émission pour id de variante obsolète (`o`, R4).
+     *
+     * @param string $associationHash Association voulue
+     * @param int    $attempts        Tentatives comptées
+     * @param int    $passes          Passes prioritaires consécutives
+     * @param int    $obsoleteAt      Horodatage de la dernière réparation seule sans émission (id de variante obsolète) ; 0 = clé omise (R4)
+     * @param int    $emptyAt         Horodatage de la dernière observation d'une variante vide (`e`, 2.6.11 review R2) ; 0 = clé omise
+     * @param int    $silentRuns      Passes silencieuses consécutives du produit (`t`, 2.6.11 review R2 puis R3) ; 0 = clé omise
+     * @param int    $silentAt        Horodatage de la dernière passe silencieuse (`s`, 2.6.11 review R3, début du repos) ; 0 = clé omise
+     * @return array
+     * @since 2.7.0
+     */
+    private function buildAttemptsState($associationHash, $attempts, $passes, $obsoleteAt = 0, $emptyAt = 0, $silentRuns = 0, $silentAt = 0)
+    {
+        $state = array('h' => $associationHash, 'n' => (int) $attempts);
+        if ($passes > 0) {
+            $state['p'] = (int) $passes;
+        }
+        if ($obsoleteAt > 0) {
+            $state['o'] = (int) $obsoleteAt;
+        }
+        if ($emptyAt > 0) {
+            $state['e'] = (int) $emptyAt;
+        }
+        if ($silentRuns > 0) {
+            $state['t'] = (int) $silentRuns;
+        }
+        if ($silentAt > 0) {
+            $state['s'] = (int) $silentAt;
+        }
+        return $state;
     }
 
     /**
@@ -11552,7 +17201,7 @@ class ImportProducts extends CommonObject
             return true; // Retourner succès pour ne pas bloquer le workflow
         }
 
-        // 2.6.7 (G0, site 2, défense en profondeur) : un produit SANS déclinaisons lues qui est lui-même une déclinaison (enfant d'une combinaison)
+        // 2.7.0 (G0, site 2, défense en profondeur) : un produit SANS déclinaisons lues qui est lui-même une déclinaison (enfant d'une combinaison)
         // ne remplace jamais les médias du produit Shopify de son parent (son mapping porte le shopifyProductId du parent). Lecture illisible :
         // même verdict. Avant toute transaction, lecture de mapping et appel Shopify.
         if (empty($dolVariants)) {
@@ -11565,6 +17214,22 @@ class ImportProducts extends CommonObject
             }
         }
 
+        // 2.7.0 (D2) : déclinaisons triées par rowid croissant. getProductVariants() n'a pas d'ORDER BY : sans ce tri, la séquence
+        // canonique des médias (déclinaisons groupées dans l'ordre des déclinaisons) et la ligne de mapping `$dolVariants[0]` qui
+        // porte `shopify_media_ids` dépendraient de l'ordre de lecture SQL, et un simple changement d'ordre de lecture ferait
+        // passer pour un « changement d'ordre des photos ».
+        if (!empty($dolVariants)) {
+            $dolVariants = array_values($dolVariants);
+            usort($dolVariants, function ($variantA, $variantB) {
+                return ((int) $variantA->id) <=> ((int) $variantB->id);
+            });
+        }
+
+        // Report 2.6.9 (A9) : aucun contexte d'un produit précédent ne doit servir à un report de celui-ci.
+        $this->imagesReconcileContext = null;
+
+        // Re-review 6 (M1) : profondeur de transaction AVANT notre begin(), pour la rééquilibrer coûte que coûte dans le catch (voir plus bas).
+        $transactionDepthBeforeBegin = $this->getDbTransactionDepth();
         $this->db->begin();
 
         // Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : déclaré AVANT le
@@ -11577,6 +17242,11 @@ class ImportProducts extends CommonObject
         // "if (!$creationFullySuccessful)") lève une Exception — auquel cas le catch ci-dessous
         // recompterait le MÊME échec pour le MÊME produit sur le MÊME cycle.
         $creationFailureAlreadyCounted = false;
+        // Re-review 4 (HIGH A) : photo des médias qu'un productCreateMedia vient de créer (voir persistCreatedBatchOutsideCycleTransaction()).
+        // Déclarée AVANT le try pour que le catch la voie ; remise à null seulement quand l'écriture unique du lot est COMMITÉE.
+        $createdBatchState = null;
+        // Re-review 7 : médias supprimés chez Shopify pendant ce cycle (FAILED, remplacés) ; copiés dans la photo des médias créés.
+        $deletedThisCycleIds = [];
 
         try {
             $this->log("🖼️ Starting sync all images for parent product: " . $dolParentProduct->ref, LOG_INFO);
@@ -11647,6 +17317,9 @@ class ImportProducts extends CommonObject
             }
             $knownModuleMediaIds = $knownModuleMediaProvenance['ids'];
             $knownModuleMediaHash = $knownModuleMediaProvenance['hash'];
+            // 2.7.0 : le lot réutilisable (ci-dessous) est écarté quand le renvoi est forcé par l'ordre (correspondance absente ou périmée).
+            $bypassKnownBatchReuse = false;
+            $orderResendPending = false;   // renvoi dû à l'ordre : compté seulement s'il aboutit à une création (pas s'il est reporté)
             $this->log("[OK] Shopify product ID found: " . $shopifyProductId, LOG_INFO);
 
             // Re-review 28/09/2026 (Round 5, HIGH) : la priorité est levée dès l'ENTRÉE de la
@@ -11723,8 +17396,8 @@ class ImportProducts extends CommonObject
             if (!empty($dolVariants)) {
                 // Filter active variants first
                 foreach ($dolVariants as $dolVariant) {
-                    if ($dolVariant->tosell !== null && $dolVariant->tosell !== '' && ($dolVariant->tosell == 0 || $dolVariant->tosell === '0')) {
-                        $this->log("ImportProducts::syncProductAllImages - Skipping images for Hors Ventes variant: " . $dolVariant->ref . " (tosell value: '" . var_export($dolVariant->tosell, true) . "')", LOG_DEBUG);
+                    if (self::isVariantOffSale($dolVariant)) {
+                        $this->log("ImportProducts::syncProductAllImages - Skipping images for Hors Ventes variant: " . $dolVariant->ref . " (status: '" . var_export(isset($dolVariant->status) ? $dolVariant->status : ($dolVariant->tosell ?? null), true) . "')", LOG_DEBUG);
                         continue;
                     }
                     $activeVariantIds[] = (int)$dolVariant->id;
@@ -11766,8 +17439,7 @@ class ImportProducts extends CommonObject
 
             if (empty($allImages)) {
                 $this->log("ImportProducts::syncProductAllImages - No images to upload for product: " . $dolParentProduct->ref, LOG_INFO);
-                $this->db->commit();
-                return true;
+                return $this->commitImageSyncOrFail($dolParentProduct, "Constat « aucune image à envoyer »");
             }
 
             $this->log("ImportProducts::syncProductAllImages - Total images collected: " . count($allImages), LOG_INFO);
@@ -11797,6 +17469,16 @@ class ImportProducts extends CommonObject
             $individualHashes = $dedup['individualHashes'];
             $indexHashes = $dedup['indexHashes'];
             $dedupFailedCount = $dedup['failedCount'];
+
+            // Report 2.6.9 dans 2.7.0 (A3) : `media_fp` est complété depuis `order` / le lot candidat (lot créé par 2.7.0, sans empreinte 2.6.9) et le
+            // média VOULU de chaque empreinte est celui de `order` : ni téléchargement ni adoption pour un lot que `order` décrit déjà, ni choix par position.
+            $this->deriveFingerprintsFromOrder($knownModuleMediaProvenance, $compositeHash);
+            // Contexte de la réconciliation d'un lot EN VOL (A9) : lu par deferInFlightAndCommit(), remis à null à la sortie du cycle de ce produit.
+            $this->imagesReconcileContext = array(
+                'dolParentProduct' => $dolParentProduct, 'dolVariants' => $dolVariants, 'shopifyProductId' => $shopifyProductId,
+                'allImages' => $allImages, 'indexHashes' => $indexHashes, 'allVariantShopifyIds' => $allVariantShopifyIds,
+                'provenance' => $knownModuleMediaProvenance,
+            );
 
             if ($dedup['uniqueCount'] < $dedup['originalCount']) {
                 $this->log("ImportProducts::syncProductAllImages - Story 8.2: Deduplicated " . $dedup['originalCount'] . " images to " . $dedup['uniqueCount'] . " unique (saving " . ($dedup['originalCount'] - $dedup['uniqueCount']) . " uploads)", LOG_INFO);
@@ -11868,24 +17550,144 @@ class ImportProducts extends CommonObject
                 // ShopifyApiProductMediaCountTest/ImportProductsImageHashCallSiteTest (aucun des
                 // deux ne couvre le cas actual > expected ; c'est le trou comblé ici).
                 if ($actualMediaCount !== null && $actualMediaCount >= $expectedMediaCount) {
-                    $this->imagesSyncSkippedCount++;
-                    $this->log("ImportProducts::syncProductAllImages - Story 8.2 / hash-images-survit-a-la-purge-et-bloque-le-renvoi: Images unchanged for product " . $dolParentProduct->ref . " (hash: " . substr($compositeHash, 0, 12) . ") AND Shopify confirms " . $actualMediaCount . " media present, skipping sync", LOG_INFO);
-                    // 2.6.9 : images inchangées ne veut PAS dire variantes liées (une association tentée sur des médias non READY
-                    // est perdue pour de bon). Réconciliation si le lot est connu (`media_fp`), sinon rien (story b).
-                    // $stateRowId : ligne où l'état a été LU (E1) ; l'écrire ailleurs ferait relire un état vide au cycle suivant.
-                    // Octets Dolibarr libérés AVANT l'adoption (story b) : la fonction retourne juste après, ils ne servent plus.
-                    unset($imageContents);
-                    $this->reconcileExistingLotVariantMedia($dolParentProduct, $dolVariants, $shopifyProductId, $stateRowId, $priorityRequeueProductId,
-                        $knownModuleMediaProvenance, $knownModuleMediaIds, $allImages, $indexHashes, $allVariantShopifyIds);
-                    $this->db->commit();
-                    return true;
-                }
+                    $readCountersToReset = $this->partialReadCounterKeysToReset($knownModuleMediaProvenance);
+                    if (!empty($readCountersToReset)) {
+                        // Portage 2.6.11 (review R2 ; ADAPTE) : Shopify répond et confirme ses médias : la série de reports (lecture tronquée, débit, produit absent) est terminée, les compteurs repartent de zéro.
+                        $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), $readCountersToReset);
+                    }
+                    // 2.7.0 : le hash composite trie les empreintes, il ne voit donc PAS un changement d'ordre seul. La séquence
+                    // canonique courante est comparée à la correspondance ordonnée enregistrée (evaluateImageOrderState()).
+                    // Le compteur de renvois sans succès n'a de sens que pour le MÊME contenu (hash du JSON = hash courant).
+                    $provenanceForOrder = $knownModuleMediaProvenance;
+                    if ($provenanceForOrder['hash'] !== $compositeHash) {
+                        $provenanceForOrder['order_resend_attempts'] = 0;
+                    }
+                    $orderState = $this->evaluateImageOrderState($shopifyProductId, $provenanceForOrder, array_values($individualHashes));
 
-                // Hash identique côté Dolibarr, mais Shopify ne détient PAS le nombre de médias
-                // attendu : la destination a divergé (produit/médias supprimés, recréation,
-                // restauration...). On force un renvoi complet, comme si le hash était absent.
-                $this->imagesResyncForcedCount++;
-                $this->log("ImportProducts::syncProductAllImages - hash-images-survit-a-la-purge-et-bloque-le-renvoi: hash identique pour le produit " . $dolParentProduct->ref . " (hash: " . substr($compositeHash, 0, 12) . ") MAIS Shopify détient " . var_export($actualMediaCount, true) . " média(s) au lieu des " . $expectedMediaCount . " attendus — la destination a divergé, renvoi complet forcé.", LOG_WARNING);
+                    // A13 (décision mainteneur 23/11) : une image dont le contenu est connu d'un média Shopify n'est JAMAIS renvoyée. Lot sans correspondance
+                    // ordonnée (2.6.x) : l'adoption par contenu (2.6.9) passe AVANT tout renvoi, puis `order` est dérivé de `media_fp` sans téléchargement ; le cycle
+                    // vérifie alors la position réelle et réordonne SEUL au besoin. Le renvoi complet ne reste que pour un lot dont rien n'est reconnaissable.
+                    if ($orderState['action'] === 'resend' && isset($orderState['kind']) && $orderState['kind'] === 'absent'
+                        && !$resendThisProduct && !$knownModuleMediaProvenance['force_resend'] && !empty($knownModuleMediaIds)
+                        && $this->getImageAdoptionStrategy() !== 'resend') {
+                        // R1 (HIGH) : adoption AU PLUS UNE FOIS par cycle. Reportée (budget, transport, média pas READY, liste illisible) et non chronique :
+                        // le produit est REPORTÉ comme dans « lot réutilisé » (commit, priorité au cycle suivant), JAMAIS renvoyé. Les variantes sont
+                        // réconciliées par le chemin qui suit (réordonnancement seul ou création), pas ici : une seule réconciliation par cycle.
+                        $adoptionState = $this->adoptBeforeResend($dolParentProduct, $shopifyProductId, $stateRowId, $knownModuleMediaProvenance, $knownModuleMediaIds, $priorityRequeueProductId);
+                        if ($adoptionState === 'defer') {
+                            $this->log("ImportProducts::syncProductAllImages - Adoption par contenu reportée pour le produit " . $dolParentProduct->ref
+                                . " : aucune image renvoyée (priorité au prochain cycle sauf report chronique), variantes associées aux médias READY connus.", LOG_INFO);
+                            $this->associateKnownMediaWhileAdoptionDeferred($knownModuleMediaProvenance);
+                            return $this->commitImageSyncOrFail($dolParentProduct, "Adoption par contenu reportée (aucun renvoi)");
+                        }
+                        $provenanceForOrder = $knownModuleMediaProvenance;
+                        // Seules les empreintes ADOPTÉES ou écrites (jamais celles dérivées d'un lot candidat) et de médias tous READY servent à dériver l'ordre :
+                        // un lot non confirmé ne reçoit jamais de `order` (D3).
+                        $provenanceForOrder['media_fp'] = array_diff_key($provenanceForOrder['media_fp'], array_flip(isset($provenanceForOrder['media_fp_derived']) ? $provenanceForOrder['media_fp_derived'] : array()));
+                        $fingerprintedMedia = array_keys($provenanceForOrder['media_fp']);
+                        $allFingerprintedReady = !empty($fingerprintedMedia);
+                        if ($allFingerprintedReady) {
+                            $fingerprintStatuses = $this->indexMediaStatusResponseById($this->shopifyApi->getMediaStatusByIds($fingerprintedMedia));
+                            foreach ($fingerprintedMedia as $fingerprintedGid) {
+                                if (!isset($fingerprintStatuses[$fingerprintedGid]) || $fingerprintStatuses[$fingerprintedGid] !== 'READY') {
+                                    $allFingerprintedReady = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ($allFingerprintedReady && $this->deriveOrderFromFingerprints($provenanceForOrder, array_values($individualHashes))) {
+                            $orderState = $this->evaluateImageOrderState($shopifyProductId, $provenanceForOrder, array_values($individualHashes));
+                            $knownModuleMediaProvenance['order'] = $provenanceForOrder['order'];
+                            $knownModuleMediaProvenance['order_applied'] = $provenanceForOrder['order_applied'];
+                            $this->log("ImportProducts::syncProductAllImages - A13 : correspondance ordonnée dérivée des empreintes connues pour le produit " . $dolParentProduct->ref
+                                . " (aucun renvoi d'image), verdict : " . $orderState['action'], LOG_INFO);
+                        }
+                    }
+
+                    // Portage 2.6.11 (review R1, Edge E1 ; décisions du 10/12 ; review R2, Edge E4, gap G2 ; ADAPTE) : hash Dolibarr inchangé, médias en nombre suffisant chez Shopify, correspondance
+                    // ordonnée ABSENTE, et rien de ce qui précède n'a pu la dériver : soit aucun `ids` connu (état antérieur à la colonne `shopify_media_ids`, ou jamais alimenté), soit des `ids`
+                    // connus mais une adoption par contenu qui ne reconnaît rien (empreintes introuvables, média au plafond d'échecs). Comportement 2.6.9/2.6.10 conservé, c'est-à-dire AUCUN renvoi :
+                    // un renvoi de masse « pour enregistrer l'ordre » à la mise à jour remplacerait les photos de tout le catalogue ; l'ordre s'enregistre au premier changement réel du contenu, ou
+                    // par « Forcer le renvoi complet ». Un renvoi forcé (`force_resend`) reste un renvoi. La condition « interrupteur `resend` » est volontairement ABSENTE : en 2.6.10 le repli `resend`
+                    // ne renvoyait qu'un produit portant des `ids` (shouldResendLot()), et sans eux un hash identique SAUTAIT quelle que soit la stratégie. `!$resendThisProduct` l'est aussi : il est
+                    // déjà exclu par `$hashMatchesStored` (condition morte ici, retirée).
+                    // Exception : un renvoi DÉJÀ TENTÉ sans succès pour ce contenu (`order_resend_attempts` > 0, série ouverte par un vrai déclencheur : correspondance périmée, bouton) se poursuit
+                    // jusqu'à son plafond (capOrderResend()) : un échec partiel d'envoi n'est pas abandonné au premier cycle.
+                    // « Rien reconnu » = aucune empreinte ADOPTÉE ou écrite (`media_fp`, hors empreintes dérivées d'un lot candidat) : une adoption qui reconnaît une partie du lot garde le chemin
+                    // différentiel (seules les images restées INCONNUES sont envoyées, en ajout : ce n'est pas un renvoi complet).
+                    $recognizedFingerprints = array_diff_key(
+                        is_array($knownModuleMediaProvenance['media_fp']) ? $knownModuleMediaProvenance['media_fp'] : array(),
+                        array_flip(isset($knownModuleMediaProvenance['media_fp_derived']) && is_array($knownModuleMediaProvenance['media_fp_derived']) ? $knownModuleMediaProvenance['media_fp_derived'] : array())
+                    );
+                    if ($orderState['action'] === 'resend' && isset($orderState['kind']) && $orderState['kind'] === 'absent'
+                        && !$knownModuleMediaProvenance['force_resend'] && (int) $provenanceForOrder['order_resend_attempts'] === 0 && empty($recognizedFingerprints)) {
+                        $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : hash identique, correspondance ordonnée absente et aucun média reconnu du module (" . count($knownModuleMediaIds) . " id(s) connu(s)) : comportement 2.6.10 conservé, AUCUN renvoi (l'ordre sera enregistré au prochain changement d'images, ou par « Forcer le renvoi complet »).", LOG_INFO);
+                        $orderState = array('action' => 'skip', 'reason' => 'aucun média reconnu : état antérieur à la provenance, aucun renvoi (comportement 2.6.10)');
+                    }
+
+                    if ($orderState['action'] === 'reorder') {
+                        // Report 2.6.9 (A1/A3) : le réordonnancement seul réconcilie AUSSI les variantes (une variante sans son image la retrouve au cycle
+                        // où seul l'ordre change) ; le média voulu vient de `order`, jamais de la position ; l'état est écrit sur la ligne porteuse.
+                        unset($imageContents);   // octets Dolibarr libérés avant l'adoption éventuelle (le chemin retourne juste après)
+                        $reorderOutcome = $this->reorderExistingMediaOnly($shopifyProductId, $dolParentProduct, $dolibarrProductId, $knownModuleMediaProvenance, $compositeHash, $orderState,
+                            $allImages, $indexHashes, $allVariantShopifyIds, $dolVariants, $priorityRequeueProductId, $stateRowId);
+                        // Retour du commit LU (règle commune) : sans persistance, la correspondance ordonnée n'est pas écrite et le cycle suivant refera le réordonnancement.
+                        if ($this->db->commit() <= 0) {
+                            $this->db->rollback();
+                            $this->log("ImportProducts::syncProductAllImages - Correspondance ordonnée des images NON persistée pour le produit " . $dolParentProduct->ref . " (commit en échec) : réordonnancement refait au prochain cycle.", LOG_ERR);
+                            return false;
+                        }
+                        return $reorderOutcome;
+                    }
+
+                    if ($orderState['action'] === 'skip' || $orderState['action'] === 'indeterminate') {
+                        if ($orderState['action'] === 'indeterminate') {
+                            $this->log("ImportProducts::syncProductAllImages - Ordre des images non vérifié pour le produit " . $dolParentProduct->ref . " : " . $orderState['reason'] . ", aucune action ce cycle.", LOG_WARNING);
+                        }
+                        if (!empty($orderState['capped'])) {
+                            $this->imagesOrderResendCappedCount++;
+                            if (count($this->imagesOrderResendCappedRefs) < 20) {
+                                $this->imagesOrderResendCappedRefs[] = (string) $dolParentProduct->ref;
+                            }
+                            $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : " . $orderState['reason']
+                                . ". Plus de renvoi pour l'ordre tant que le contenu ne change pas ; corriger la cause (par exemple une image qui ne part pas) puis"
+                                . " « Forcer le renvoi complet des images » (remet le compteur à zéro).", LOG_WARNING);
+                        }
+                        $this->imagesSyncSkippedCount++;
+                        $this->log("ImportProducts::syncProductAllImages - Story 8.2 / hash-images-survit-a-la-purge-et-bloque-le-renvoi: Images unchanged for product " . $dolParentProduct->ref . " (hash: " . substr($compositeHash, 0, 12) . ") AND Shopify confirms " . $actualMediaCount . " media present, skipping sync", LOG_INFO);
+                        // Re-review 4 : le contenu est confirmé présent et à jour, aucun report n'est plus en cours : horodatages périmés effacés.
+                        $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, true, true);
+                        // 2.6.9 (hotfix a, A1/A7) : images inchangées ne veut PAS dire variantes liées (une association tentée sur des médias non READY est
+                        // perdue pour de bon). Après l'évaluation d'ordre de 2.7.0 (skip OU indeterminate : une lecture partielle des médias n'empêche pas
+                        // de relire les variantes), réconciliation de 2.6.9. `$stateRowId` : ligne où l'état a été LU (E1) ; l'écrire ailleurs ferait relire
+                        // un état vide au cycle suivant. Octets Dolibarr libérés AVANT l'adoption (story b) : la fonction retourne juste après.
+                        unset($imageContents);
+                        $this->reconcileExistingLotVariantMedia($dolParentProduct, $dolVariants, $shopifyProductId, $stateRowId, $priorityRequeueProductId,
+                            $knownModuleMediaProvenance, $knownModuleMediaIds, $allImages, $indexHashes, $allVariantShopifyIds);
+                        // 2.6.11 (balayage des médias obsolètes) : APRÈS la réconciliation des variantes (une variante dont le seul média est obsolète est d'abord réassociée), AVANT le commit.
+                        // Seulement pour un verdict « skip » : un ordre « indéterminé » (médias illisibles) ne prouve rien.
+                        if ($orderState['action'] === 'skip') {
+                            $this->sweepObsoleteModuleMedia($dolParentProduct, $dolVariants, $shopifyProductId, $stateRowId, $knownModuleMediaProvenance, array_values($individualHashes), $dedupFailedCount, $allVariantShopifyIds);
+                        }
+                        return $this->commitImageSyncOrFail($dolParentProduct, "Constat « images inchangées »");
+                    }
+
+                    // 'resend' : contenu identique mais aucune correspondance ordonnée fiable (produit synchronisé avant 2.7.0,
+                    // ou média supprimé à la main) — renvoi complet demandé, qui l'enregistrera. Le lot déjà connu n'est PAS réutilisé
+                    // aveuglément : le réutiliser reprendrait les médias tels quels sans jamais écrire l'ordre (D3), donc sans fin. Mais il
+                    // n'est contourné que s'il est entièrement READY (voir plus bas) : sinon on attend, jamais un lot de plus par cycle.
+                    // Compteur et message DISTINCTS de la divergence Shopify : ce n'est pas une divergence de la destination. « absente »
+                    // = premier passage normal (INFO) ; « périmée » = anomalie (WARNING).
+                    $bypassKnownBatchReuse = true;
+                    $orderResendPending = true;
+                    $this->log("ImportProducts::syncProductAllImages - hash identique pour le produit " . $dolParentProduct->ref . " (hash: " . substr($compositeHash, 0, 12) . ") MAIS " . $orderState['reason'] . " — renvoi complet demandé pour (ré)enregistrer l'ordre.", $orderState['kind'] === 'absent' ? LOG_INFO : LOG_WARNING);
+                } else {
+                    // Hash identique côté Dolibarr, mais Shopify ne détient PAS le nombre de médias
+                    // attendu : la destination a divergé (produit/médias supprimés, recréation,
+                    // restauration...). On force un renvoi complet, comme si le hash était absent.
+                    $this->imagesResyncForcedCount++;
+                    $this->log("ImportProducts::syncProductAllImages - hash-images-survit-a-la-purge-et-bloque-le-renvoi: hash identique pour le produit " . $dolParentProduct->ref . " (hash: " . substr($compositeHash, 0, 12) . ") MAIS Shopify détient " . var_export($actualMediaCount, true) . " média(s) au lieu des " . $expectedMediaCount . " attendus — la destination a divergé, renvoi complet forcé.", LOG_WARNING);
+                }
             }
 
             $this->log("ImportProducts::syncProductAllImages - Total unique images to upload: " . count($uniqueImages), LOG_INFO);
@@ -11911,8 +17713,130 @@ class ImportProducts extends CommonObject
                     . round($this->pollingBudgetUsedSeconds, 1) . "s/" . $this->pollingBudgetSeconds
                     . "s) : produit " . $dolParentProduct->ref . " REPORTÉ sans aucun appel de création"
                     . " (ni staged upload, ni createProductMedia), priorité au prochain cycle.", LOG_INFO);
-                $this->db->commit();
-                return true;
+                // Les horodatages de report ne sont PAS touchés ici : ce chemin n'a évalué ni la lecture des médias ni leur statut.
+                return $this->commitImageSyncOrFail($dolParentProduct, "Report pour budget de polling");
+            }
+
+            // 2. Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : la
+            // suppression n'a plus le droit d'intervenir ICI. On se contente de PHOTOGRAPHIER
+            // l'état Shopify actuel — cette liste sert plus bas à ne supprimer QUE ce que la
+            // création aura effectivement remplacé, jamais avant, jamais plus. Snapshot pris
+            // AVANT tout envoi : après création, getProductImages() renverrait aussi les
+            // nouveaux médias et rendrait la distinction impossible.
+            // Portage 2.6.11 (review R2, Blind H1 = Edge M2 ; ADAPTE) : l'instantané est pris AVANT le bloc `resend` (dev le prend après) : un report pour lecture
+            // TRONQUÉE ne consomme ainsi AUCUNE tentative de renvoi (compteurs, créneau du cycle, `resend_attempts`).
+            $this->log("📸 Snapshot des médias existants avant envoi (produit " . $shopifyProductId . ")", LOG_DEBUG);
+            // 2.6.9 (review 4 couches, LOW) : getProductImages() est CONSERVÉE ici et non remplacée par getProductImagesChecked() : le
+            // snapshot a besoin de champs que la lecture fiable ne rend pas (alt, nom de fichier, URL : isExistingMediaCreatedByModule()).
+            // Une erreur Shopify rend `[]` : aucun candidat à la suppression, donc rien n'est supprimé (échec sûr, jamais destructif) ;
+            // les médias créés ce cycle sont de toute façon recensés par `ids` et supprimés plus tard par la provenance.
+            $existingMediaBeforeSync = $this->shopifyApi->getProductImages($shopifyProductId);
+            // 2.6.9 : une lecture en erreur ne doit jamais être prise pour une liste (aucun candidat à la suppression).
+            if (!is_array($existingMediaBeforeSync)) {
+                $existingMediaBeforeSync = array();
+            }
+            if ($this->shopifyApi->wasLastProductImagesReadPartial()) {
+                // Review R1 (Edge M3 ; défaut hérité de la 2.6.9) : lecture TRONQUÉE (débit épuisé en cours de pagination) : la liste des médias existants est
+                // incomplète, `$pendingKnownMediaIds` serait sous-estimé et un lot connu paraîtrait absent (recréation = doublons). Aucune création ni suppression :
+                // le produit est REPORTÉ (priorité au prochain cycle, comme le report du budget de polling).
+                // Review R2 (Blind H1 = Edge M2) : cette décision est prise AVANT le bloc `resend` (compteurs, créneau du cycle, `resend_attempts`) : un report ne
+                // consomme AUCUNE tentative de renvoi. Review R2 (Blind M1 = Edge M1) : le report est BORNÉ, et un produit ABSENT chez Shopify n'est pas reporté.
+                // ADAPTE (2.6.11) : remplace, à cet endroit, les gardes « produit absent » (retour false) et « lecture partielle » (horloge `partial_read_since` de 24 h,
+                // deferInFlightAndCommit) de dev-v2.7.0, qui ne bornent pas les reports par un compteur de cycles et n'ont pas de repli 2.6.10.
+                $partialProductMissing = ($this->shopifyApi->wasLastProductImagesProductMissing() === true);
+                $partialDeferrals = (int) $knownModuleMediaProvenance['partial_deferrals'];
+                $throttledDeferrals = (int) $knownModuleMediaProvenance['throttled_deferrals'];
+                // Review R1 (Edge E3) puis R2 (Blind H1 = Edge E2) : un report DÛ à la limitation de débit ne consomme pas la borne ordinaire. La cause est le signal pris sur CETTE lecture
+                // (wasLastProductImagesReadThrottled() : la page en échec ne portait que des erreurs THROTTLED), jamais le niveau du seau, qui peut dater d'un appel antérieur (une panne sans
+                // rapport avec le débit était alors prise pour un report « débit » et reportée sans fin). L'exemption a sa PROPRE borne absolue (IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS).
+                $partialReadThrottled = (!$partialProductMissing && $this->shopifyApi->wasLastProductImagesReadThrottled() === true);
+                $partialDueToThrottle = ($partialReadThrottled && $throttledDeferrals < self::IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS);
+                if ($partialReadThrottled && !$partialDueToThrottle && $throttledDeferrals === self::IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS) {
+                    // Review R3 (Blind L2) : UNE seule fois par franchissement de la borne absolue (le compteur passe alors à MAX + 1, ce qui n'ouvre pas de nouvelle exemption : la condition `<` reste fausse).
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : " . $throttledDeferrals . " lectures tronquées CONSÉCUTIVES dues à la limitation de débit (borne absolue de "
+                        . self::IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS . " atteinte) : l'exemption du débit est RETIRÉE, le produit suit la borne ordinaire de " . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS . " reports", LOG_ERR);
+                    $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array('partial_read_throttled' => $throttledDeferrals + 1));
+                }
+                if ($partialProductMissing && (int) $knownModuleMediaProvenance['absent_deferrals'] === 0 && (!empty($knownModuleMediaIds) || $knownModuleMediaProvenance['order'] !== null)) {
+                    // Review R1 (Edge E5) : UNE seule réponse « produit absent » ne prouve pas qu'il a disparu (produit à peine créé, incident Shopify), alors que le module en connaît des médias :
+                    // créer un lot par-dessus créerait des doublons. UN report, puis chemin 2.6.10 si l'absence persiste. Review R2 (Edge E7) : compteur PROPRE (`product_absent_deferrals`), distinct de
+                    // celui des lectures tronquées (sinon l'un désactive la protection de l'autre). Le résumé « aucune image envoyée » est vrai ici.
+                    $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+                    $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array('product_absent_deferrals' => 1));
+                    $this->imagesProductMissingCount++;
+                    if (count($this->imagesProductMissingRefs) < 20) {
+                        $this->imagesProductMissingRefs[] = (string) $dolParentProduct->ref;
+                    }
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : absent chez Shopify (réponse sans produit) alors que des médias sont connus du module : REPORTÉ une fois, aucune image envoyée, aucune création (priorité au prochain cycle).", LOG_WARNING);
+                    if ($this->db->commit() <= 0) {
+                        $this->db->rollback();
+                    }
+                    return true;
+                } elseif ($partialProductMissing) {
+                    // Produit supprimé chez Shopify (`data.product` nul) : lecture « partielle » par construction, jamais complétée. Chemin d'AVANT la review R1 (2.6.10) :
+                    // liste vide, création, échec compté par `creation_attempts` ; aucun report, aucune priorité (le report unique de la review R1 / E5 est déjà consommé, ou rien n'est connu).
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : absent chez Shopify (lecture des médias vide), pas de report : chemin habituel (liste prise telle quelle)", LOG_WARNING);
+                } elseif ($partialDeferrals >= self::IMAGE_PARTIAL_READ_MAX_DEFERRALS && empty($existingMediaBeforeSync) && !empty($knownModuleMediaIds) && !$partialDueToThrottle) {
+                    // Review R3 (Edge M1 ; ADAPTE) : la borne compte des CYCLES, pas du temps (une même rafale de limite de débit l'épuise). Au repli, une liste lue VIDE alors que des
+                    // `ids` sont connus ne prouve rien : tout le lot connu paraîtrait absent et serait recréé (doublons). On ne rouvre JAMAIS les doublons sur une liste vide : rien
+                    // n'est créé, le compteur n'est pas incrémenté au-delà de la borne. Une liste partielle NON vide garde le comportement 2.6.10 (décidé en R2).
+                    // Review R1 (Edge E2) : la priorité n'est PAS reposée (le produit repasserait en tête à chaque cycle, indéfiniment, au prix d'un appel Shopify perdu) : il est repris à son tour
+                    // normal ; il est en revanche EXPOSÉ (compteur « lecture partielle durable », LOG_ERR de résumé et ligne du rapport du cron) tant que la lecture reste tronquée.
+                    // Review R2 (Edge R2-E5) : jamais sous une lecture tronquée PAR LE DÉBIT (sous la borne absolue) : une rafale de débit ne fait pas un produit « durablement bloqué » (LOG_ERR
+                    // et compteur à chaque cycle). Review R2 (Blind L3) : compteur DISTINCT des reports (imagesPartialReadBlockedCount), jamais double comptage avec imagesDeferredPartialReadCount.
+                    $this->imagesPartialReadBlockedCount++;
+                    $this->imagesPartialReadStuckCount++;
+                    if (count($this->imagesPartialReadStuckRefs) < 20) {
+                        $this->imagesPartialReadStuckRefs[] = (string) $dolParentProduct->ref;
+                    }
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : lecture des médias Shopify TRONQUÉE et VIDE alors que " . count($knownModuleMediaIds)
+                        . " média(s) sont connus, borne de " . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS . " reports atteinte : AUCUNE création (jamais de doublons sur une liste vide), produit reporté au cycle suivant", LOG_ERR);
+                    if ($this->db->commit() <= 0) {
+                        $this->db->rollback();
+                    }
+                    return true;
+                } elseif ($partialDeferrals >= self::IMAGE_PARTIAL_READ_MAX_DEFERRALS && !$partialDueToThrottle) {
+                    // Review R3 (Edge L3), corrigé en review R3 du lot (Edge R3-E6) : la création qui suit RECOPIE `partial_read_deferrals` (le compteur décrit la lecture Shopify, pas le lot : il n'est pas
+                    // dans VARIANT_MEDIA_LOT_BOUND_KEYS). Tant que la lecture reste tronquée, il reste donc à la borne et chaque cycle retombe directement sur ce repli, SANS nouvelle série de reports ;
+                    // une lecture COMPLÈTE le remet à zéro. C'est le comportement 2.6.10 (liste prise telle quelle), borné par la détection ci-dessous (LOG_ERR et exposition « lecture partielle durable »).
+                    // Lecture tronquée PERSISTANTE : au-delà de la borne, retomber sur le comportement 2.6.10 (liste prise telle quelle), même exposition aux doublons qu'en 2.6.9 mais bornée.
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : lecture des médias Shopify TRONQUÉE pour la " . ($partialDeferrals + 1) . "e fois consécutive (" . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS
+                        . " reports déjà consommés) : report ABANDONNÉ, liste de " . count($existingMediaBeforeSync) . " média(s) prise telle quelle (doublons possibles si le lot connu est au-delà de la lecture)", LOG_ERR);
+                    // Review R1 (Blind M1 / Edge E2) : exposé dans le résumé du cycle et le rapport du cron (lecture partielle durable).
+                    $this->imagesPartialReadStuckCount++;
+                    if (count($this->imagesPartialReadStuckRefs) < 20) {
+                        $this->imagesPartialReadStuckRefs[] = (string) $dolParentProduct->ref;
+                    }
+                } else {
+                    $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+                    // Compteurs PERSISTÉS dans l'état (écriture différée, survivent au rollback) : remis à zéro par toute lecture complète (plus bas).
+                    // Review R2 : un report dû au débit Shopify incrémente SON compteur (borne absolue) et laisse intact celui de la borne ordinaire.
+                    if ($partialDueToThrottle) {
+                        $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array('partial_read_throttled' => $throttledDeferrals + 1));
+                    } else {
+                        $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array('partial_read_deferrals' => $partialDeferrals + 1));
+                        if ($throttledDeferrals > 0 && !$partialReadThrottled) {
+                            // Review R3 (Blind L2) : « consécutifs » : une lecture tronquée NON due au débit interrompt la série de reports dus au débit.
+                            $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array('partial_read_throttled'));
+                        }
+                    }
+                    $this->imagesDeferredPartialReadCount++;
+                    if (count($this->imagesDeferredPartialReadRefs) < 20) {
+                        $this->imagesDeferredPartialReadRefs[] = (string) $dolParentProduct->ref;
+                    }
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : lecture des médias Shopify TRONQUÉE (" . count($existingMediaBeforeSync)
+                        . " média(s) lu(s)), produit REPORTÉ sans création ni suppression de média, priorité au prochain cycle ("
+                        . ($partialDueToThrottle ? "limitation de débit Shopify constatée sur cette lecture : report NON compté dans la borne ordinaire (" . $partialDeferrals . "/" . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS
+                            . "), " . ($throttledDeferrals + 1) . "/" . self::IMAGE_PARTIAL_READ_THROTTLE_MAX_DEFERRALS . " reports dus au débit"
+                            : "report " . ($partialDeferrals + 1) . "/" . self::IMAGE_PARTIAL_READ_MAX_DEFERRALS) . ").", LOG_WARNING);
+                    if ($this->db->commit() <= 0) {
+                        $this->db->rollback(); // le cœur rend 1 ou 0 : l'indicateur de priorité n'est pas persisté, le produit sera simplement repris au cycle suivant
+                    }
+                    return true;
+                }
+            } elseif (!empty($this->partialReadCounterKeysToReset($knownModuleMediaProvenance))) {
+                // Lecture COMPLÈTE : les compteurs de reports consécutifs repartent de zéro.
+                $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), $this->partialReadCounterKeysToReset($knownModuleMediaProvenance));
             }
 
             if ($resendThisProduct) {
@@ -11931,21 +17855,8 @@ class ImportProducts extends CommonObject
                 }
             }
 
-            // 2. Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : la
-            // suppression n'a plus le droit d'intervenir ICI. On se contente de PHOTOGRAPHIER
-            // l'état Shopify actuel — cette liste sert plus bas à ne supprimer QUE ce que la
-            // création aura effectivement remplacé, jamais avant, jamais plus. Snapshot pris
-            // AVANT tout envoi : après création, getProductImages() renverrait aussi les
-            // nouveaux médias et rendrait la distinction impossible.
-            $this->log("📸 Snapshot des médias existants avant envoi (produit " . $shopifyProductId . ")", LOG_DEBUG);
-            // 2.6.9 (review 4 couches, LOW) : getProductImages() est CONSERVÉE ici et non remplacée par getProductImagesChecked() : le
-            // snapshot a besoin de champs que la lecture fiable ne rend pas (alt, nom de fichier, URL : isExistingMediaCreatedByModule()).
-            // Une erreur Shopify rend `[]` : aucun candidat à la suppression, donc rien n'est supprimé (échec sûr, jamais destructif) ;
-            // les médias créés ce cycle sont de toute façon recensés par `ids` et supprimés plus tard par la provenance.
-            $existingMediaBeforeSync = $this->shopifyApi->getProductImages($shopifyProductId);
-            if (!is_array($existingMediaBeforeSync)) {
-                $existingMediaBeforeSync = array();
-            }
+            // Re-review 4 : lecture COMPLÈTE, l'horloge de lecture partielle est périmée (jamais recopiée par une écriture ultérieure du cycle).
+            $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, false, true);
             $existingMediaBeforeIds = array_map(function ($m) {
                 return $m->id;
             }, $existingMediaBeforeSync);
@@ -11977,18 +17888,77 @@ class ImportProducts extends CommonObject
             // a été créé : c'est la seule preuve fiable qu'il s'agit bien du MÊME cycle interrompu,
             // pas d'un lot antérieur et désormais périmé.
             $pendingKnownMediaIds = array_values(array_intersect($knownModuleMediaIds, $existingMediaBeforeIds));
-            if (
-                $knownModuleMediaHash !== null
+
+            // 2.7.0 (review 4 couches) : lot « candidat » — création incomplète d'un cycle précédent dont les médias couvrent
+            // EXACTEMENT les images courantes. Prioritaire sur le contournement : on l'ADOPTE (une fois READY) au lieu d'en recréer un.
+            $existingMediaBeforeIdsForOrder = $existingMediaBeforeIds;
+            $candidateBatch = $this->resolveOrderCandidateBatch($knownModuleMediaProvenance, $compositeHash, array_values($individualHashes), $existingMediaBeforeIdsForOrder);
+            $reuseMediaIds = null;
+            if ($candidateBatch !== null) {
+                $reuseMediaIds = array_values($candidateBatch);
+            } elseif (
+                !$bypassKnownBatchReuse
+                && $knownModuleMediaHash !== null
                 && $knownModuleMediaHash === $compositeHash
                 && !empty($pendingKnownMediaIds)
                 && count($pendingKnownMediaIds) === count($uniqueImages)
             ) {
+                $reuseMediaIds = $pendingKnownMediaIds;
+            }
+
+            // 2.7.0 (review 4 couches, HIGH) : le contournement (renvoi forcé par l'ordre) ne joue que si TOUS les médias connus encore
+            // présents sont READY. Sinon : en cours de traitement -> on attend (jamais un lot complet de plus par cycle : 6, 9, 12, 15
+            // médias constatés sur 4 cycles PROCESSING) ; FAILED -> supprimés, puis création.
+            // Re-review 4 : vrai tant qu'un média en vol (non READY, non FAILED) subsiste après le verdict « expiré » : `inflight_since` reste alors valable.
+            $inFlightConditionHolds = false;
+            if ($bypassKnownBatchReuse && $reuseMediaIds === null && !empty($pendingKnownMediaIds)) {
+                $bypassStatusById = $this->indexMediaStatusResponseById($this->shopifyApi->getMediaStatusByIds($pendingKnownMediaIds));
+                $bypassInFlightIds = [];
+                $bypassFailedIds = [];
+                $bypassStatusReadable = true;
+                foreach ($pendingKnownMediaIds as $bypassKnownId) {
+                    $bypassStatus = isset($bypassStatusById[$bypassKnownId]) ? $bypassStatusById[$bypassKnownId] : null;
+                    if ($bypassStatus === 'FAILED') {
+                        $bypassFailedIds[] = $bypassKnownId;
+                    } elseif ($bypassStatus !== 'READY') {
+                        $bypassInFlightIds[] = $bypassKnownId;   // inclut un statut illisible : on ne crée rien sur une lecture ratée
+                        if (!is_string($bypassStatus) || $bypassStatus === '') {
+                            $bypassStatusReadable = false;
+                        }
+                    }
+                }
+                if (!empty($bypassInFlightIds)) {
+                    // Borne de 24 h (re-review) : report horodaté ; au-delà, SEULEMENT si le statut a été LU, on crée un nouveau lot. Les médias en vol ne
+                    // sont JAMAIS supprimés avant la réussite de cette création (re-review 3, HIGH 1) : ils restent dans les `ids` connus.
+                    if ($this->classifyInFlightMedia($dolibarrProductId, $knownModuleMediaProvenance, $dolParentProduct, $bypassStatusReadable) === 'wait') {
+                        return $this->deferInFlightAndCommit($dolParentProduct, $priorityRequeueProductId, "Renvoi demandé pour l'ordre mais des médias déjà créés par le module ne sont pas tous READY (ni FAILED)");
+                    }
+                    $inFlightConditionHolds = true;
+                } else {
+                    // Re-review 4 : statuts tous LUS et plus aucun média en vol : l'horodatage du report est périmé.
+                    $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, true, false);
+                }
+                if (!empty($bypassFailedIds)) {
+                    $bypassDeletion = $this->deleteSpecificProductMedia($bypassFailedIds, $shopifyProductId);
+                    $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $bypassDeletion['deletedIds']));
+                    $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $bypassDeletion['deletedIds'])));
+                    $existingMediaBeforeSync = array_values(array_filter($existingMediaBeforeSync, function ($m) use ($bypassFailedIds) {
+                        return !in_array($m->id, $bypassFailedIds, true);
+                    }));
+                    $existingMediaBeforeIds = array_values(array_diff($existingMediaBeforeIds, $bypassFailedIds));
+                }
+            }
+
+            if ($reuseMediaIds !== null) {
+                $pendingKnownMediaIds = $reuseMediaIds;
                 $pendingStatusResponse = $this->shopifyApi->getMediaStatusByIds($pendingKnownMediaIds);
                 $pendingStatusesById = $this->indexMediaStatusResponseById($pendingStatusResponse);
 
                 $allPendingReady = true;
                 $anyPendingFailed = false;
                 $failedPendingIds = [];
+                $inFlightPendingIds = [];
+                $pendingStatusReadable = true;
                 foreach ($pendingKnownMediaIds as $pendingId) {
                     $pendingStatus = isset($pendingStatusesById[$pendingId]) ? $pendingStatusesById[$pendingId] : null;
                     if ($pendingStatus === 'FAILED') {
@@ -11997,7 +17967,24 @@ class ImportProducts extends CommonObject
                         $allPendingReady = false;
                     } elseif ($pendingStatus !== 'READY') {
                         $allPendingReady = false;
+                        $inFlightPendingIds[] = $pendingId;   // en cours de traitement, ou statut illisible
+                        if (!is_string($pendingStatus) || $pendingStatus === '') {
+                            $pendingStatusReadable = false;
+                        }
                     }
+                }
+                // Borne de 24 h (re-review) : au-delà, SEULEMENT si le statut a été LU, on passe à une nouvelle création. Les médias en vol ne sont
+                // JAMAIS supprimés avant : des médias READY (statut illisible) ou lents ne doivent pas disparaître avant le succès de la création
+                // (re-review 3, HIGH 1) ; ils restent dans les `ids` connus, donc supprimés APRÈS un succès intégral.
+                $inFlightExpiredProceed = false;
+                if (!$allPendingReady && !$anyPendingFailed && !empty($inFlightPendingIds)
+                    && $this->classifyInFlightMedia($dolibarrProductId, $knownModuleMediaProvenance, $dolParentProduct, $pendingStatusReadable) === 'expired') {
+                    $inFlightExpiredProceed = true;
+                    $inFlightConditionHolds = true;
+                }
+                if (empty($inFlightPendingIds)) {
+                    // Re-review 4 : aucun média en vol (tous READY ou FAILED, statuts lus) : l'horodatage du report est périmé.
+                    $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, true, false);
                 }
 
                 if ($allPendingReady) {
@@ -12079,8 +18066,23 @@ class ImportProducts extends CommonObject
                         }
                     }
 
+                    // 2.6.9 : les anciens médias GARDÉS (encore liés à une variante) restent connus du module jusqu'à leur suppression.
                     $finalKnownIds = array_values(array_diff(array_unique(array_merge($pendingKnownMediaIds, $heldNowIds)), $deletedNowIds));
-                    $this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $finalKnownIds, $compositeHash);
+                    // 2.7.0 (review 4 couches) : lot candidat complet et READY -> promu en `order` (order_applied=false : le cycle suivant
+                    // aligne l'ordre par UNE mutation). Sans candidat (ou ensemble différent), `order` reste OMIS comme avant (D3) : jamais
+                    // une séquence supposée. Cela casse l'alternance « polling expiré -> lot réutilisé sans order -> renvoi -> polling expiré ».
+                    $promotedOrder = null;
+                    if ($candidateBatch !== null) {
+                        $promotedOrder = $this->buildCanonicalMediaOrder(array_values($individualHashes), $candidateBatch, [])['order'];
+                        $this->log("ImportProducts::syncProductAllImages - Lot candidat complet et READY adopté pour le produit " . $dolParentProduct->ref . " : correspondance ordonnée promue (" . count($promotedOrder) . " médias), ordre aligné au prochain cycle.", LOG_INFO);
+                    }
+                    $adoptionToken = $this->newWriteToken(true);
+                    if (!$this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $finalKnownIds, $compositeHash, $promotedOrder, false, null, 0, 0, null, 0, $adoptionToken)) {
+                        // Portage 2.6.11 (review R1, Edge M1 ; ADAPTE) : écriture refusée (borne de 60 000 o du JSON, ou requête en échec) : l'état précédent est CONSERVÉ (jamais tronqué).
+                        // Rien n'a été créé ici (lot réutilisé) : on poursuit, mais le refus est nommé.
+                        $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " (fk_product=" . (int) $dolibarrProductId
+                            . ") : `ids` du lot réutilisé NON persistés (refus de la borne d'écriture ou échec SQL), état précédent conservé", LOG_WARNING);
+                    }
                     $this->queueVariantMediaStatePatch(
                         $dolibarrProductId,
                         $shopifyProductId,
@@ -12091,7 +18093,9 @@ class ImportProducts extends CommonObject
                     $hashImageCount = count($allImages) - $dedupFailedCount;
                     $this->updateStoredCompositeHash((int) $dolParentProduct->id, (int) $this->entity, $compositeHash, $hashImageCount);
 
-                    $this->db->commit();
+                    if (!$this->commitImageSyncOrFail($dolParentProduct, "Adoption du lot réutilisé (ids, hash, ordre)")) {
+                        return false;
+                    }
                     $this->log("ImportProducts::syncProductAllImages - Image synchronization completed (lot réutilisé) for product: " . $dolParentProduct->ref, LOG_INFO);
                     return true;
                 }
@@ -12105,6 +18109,7 @@ class ImportProducts extends CommonObject
                         . $dolParentProduct->ref . " : suppression puis recréation.", LOG_WARNING);
                     $failedDeletionResult = $this->deleteSpecificProductMedia($failedPendingIds, $shopifyProductId);
                     $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $failedDeletionResult['deletedIds']));
+                    $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $failedDeletionResult['deletedIds'])));
                     // Le snapshot pré-cycle contenait ces médias FAILED : les retirer aussi de
                     // $existingMediaBeforeSync/$existingMediaBeforeIds pour que la sélection de
                     // suppression provenance-based, plus bas, ne tente pas de les supprimer une
@@ -12114,28 +18119,281 @@ class ImportProducts extends CommonObject
                     }));
                     $existingMediaBeforeIds = array_values(array_diff($existingMediaBeforeIds, $failedPendingIds));
                     // Poursuite du flux normal (staged upload + création fraîche) ci-dessous.
+                } elseif ($inFlightExpiredProceed) {
+                    // Statut LU, médias lents depuis plus de 24 h : création d'un nouveau lot, SANS supprimer les anciens avant son succès.
                 } else {
-                    // Ni READY ni FAILED : encore en cours de traitement chez Shopify. Ne PAS
-                    // créer un second lot par-dessus — différer proprement, comme le budget.
-                    $this->imagesDeferredForBudgetCount++;
-                    if (count($this->imagesDeferredForBudgetRefs) < 20) {
-                        $this->imagesDeferredForBudgetRefs[] = (string) $dolParentProduct->ref;
-                    }
+                    // Ni READY ni FAILED : encore en cours de traitement chez Shopify (ou statut illisible). Ne PAS
+                    // créer un second lot par-dessus — différer proprement. Compteur distinct du budget de polling (re-review 2.7.0).
                     // Round 6 (CRITICAL) : ligne PARENT, même raison que le point 1a ci-dessus.
-                    $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
-                    $this->log("ImportProducts::syncProductAllImages - Le lot de médias d'un cycle précédent pour le produit "
-                        . $dolParentProduct->ref . " est encore en cours de traitement chez Shopify (ni READY ni FAILED) :"
-                        . " REPORTÉ sans créer de second lot, priorité au prochain cycle.", LOG_INFO);
-                    $this->db->commit();
-                    return true;
+                    return $this->deferInFlightAndCommit($dolParentProduct, $priorityRequeueProductId, "Le lot de médias d'un cycle précédent est encore en cours de traitement chez Shopify (ni READY ni FAILED)");
                 }
+            }
+
+            // 2.7.0 (re-review 3, HIGH 2) : PLAFOND DE CRÉATION, point UNIQUE pour tous les chemins qui aboutissent ici (produit neuf, renvoi
+            // forcé, contenu modifié, divergence Shopify, renvoi pour l'ordre) : après IMAGE_CREATION_MAX_ATTEMPTS créations sans succès
+            // intégral pour le MÊME contenu (`creation_attempts` du JSON, valable pour le même hash composite ; remis à zéro au succès, à
+            // l'adoption d'un lot et par « Forcer le renvoi complet »), plus aucune création : sans lui, une image dont l'envoi échoue toujours
+            // recréait un lot par cycle, sans jamais rien supprimer. Placé APRÈS les chemins qui n'envoient rien (lot réutilisé, report).
+            $creationAttemptsBefore = ($knownModuleMediaHash !== null && $knownModuleMediaHash === $compositeHash)
+                ? (int) $knownModuleMediaProvenance['creation_attempts'] : 0;
+            // Re-review 5 (M1) : cumul des tentatives pour ce contenu, que la décroissance de 24 h NE remet PAS à zéro. Un JSON d'avant ce lot
+            // (compteur `creation_attempts` seul) vaut au moins ce compteur.
+            $creationAttemptsTotalBefore = ($knownModuleMediaHash !== null && $knownModuleMediaHash === $compositeHash)
+                ? max((int) $knownModuleMediaProvenance['creation_attempts_total'], $creationAttemptsBefore) : 0;
+            if ($creationAttemptsTotalBefore >= self::IMAGE_CREATION_TOTAL_MAX_ATTEMPTS) {
+                // BORNE ABSOLUE : la décroissance borne le débit (3 lots par 24 h), pas le cumul ; au-delà de 9 tentatives, plus aucune création
+                // automatique pour ce contenu. Seul « Forcer le renvoi complet » (hash effacé) ou un changement de contenu relance.
+                $this->imagesCreationAbandonedCount++;
+                if (count($this->imagesCreationAbandonedRefs) < 20) {
+                    $this->imagesCreationAbandonedRefs[] = (string) $dolParentProduct->ref;
+                }
+                $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : création de médias ABANDONNÉE après " . $creationAttemptsTotalBefore
+                    . " tentatives cumulées sans succès intégral pour le même contenu (hash: " . substr($compositeHash, 0, 12) . ", borne absolue "
+                    . self::IMAGE_CREATION_TOTAL_MAX_ATTEMPTS . ", la décroissance de 24 h n'y change rien). Plus AUCUNE création automatique ; corriger la cause"
+                    . " (par exemple une image qui ne part pas) puis « Forcer le renvoi complet des images » (remet les compteurs à zéro).", LOG_ERR);
+                $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, !$inFlightConditionHolds, true);
+                return $this->commitImageSyncOrFail($dolParentProduct, "Constat « création abandonnée »");
+            }
+            // Décroissance (re-review 4) : strictement au-delà de 24 h après la DERNIÈRE tentative de création, le plafond est levé et le produit
+            // reçoit de nouveau IMAGE_CREATION_MAX_ATTEMPTS tentatives. Horodatage absent ou dans le futur : jugé échu (on ne fige pas un produit
+            // sur une valeur qu'on ne sait pas lire ; la tentative suivante réécrit un horodatage valide).
+            if ($creationAttemptsBefore >= self::IMAGE_CREATION_MAX_ATTEMPTS) {
+                $creationAttemptAtBefore = $knownModuleMediaProvenance['creation_attempt_at'];
+                $creationNow = (int) $this->nowForBudget();
+                if ($creationAttemptAtBefore === null || $creationAttemptAtBefore > $creationNow
+                    || ($creationNow - $creationAttemptAtBefore) > self::IMAGE_CREATION_DECAY_SECONDS) {
+                    $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : plafond de création levé après "
+                        . (int) (self::IMAGE_CREATION_DECAY_SECONDS / 3600) . " h sans nouvelle tentative (" . $creationAttemptsBefore
+                        . " tentatives précédentes pour ce contenu) : " . self::IMAGE_CREATION_MAX_ATTEMPTS . " nouvelles tentatives autorisées"
+                        . " (cumul " . $creationAttemptsTotalBefore . "/" . self::IMAGE_CREATION_TOTAL_MAX_ATTEMPTS . ").", LOG_INFO);
+                    $creationAttemptsBefore = 0;
+                    // Re-review 5 (M1) : avant toute nouvelle création après décroissance, les médias connus du module restés en statut FAILED des
+                    // lots incomplets précédents sont supprimés (ce ne sont pas des photos : jamais visibles, jamais une perte). Les médias READY
+                    // d'un lot incomplet sont des photos visibles : ils restent jusqu'au prochain succès intégral (jamais supprimer avant une création
+                    // réussie, règle HIGH 1 du lot 3) ; leur nombre est borné par IMAGE_CREATION_TOTAL_MAX_ATTEMPTS ci-dessus.
+                    $decayPendingIds = array_values(array_intersect($knownModuleMediaIds, $existingMediaBeforeIds));
+                    if (!empty($decayPendingIds)) {
+                        $decayFailedIds = [];
+                        try {
+                            $decayStatusById = $this->indexMediaStatusResponseById($this->shopifyApi->getMediaStatusByIds($decayPendingIds));
+                            foreach ($decayPendingIds as $decayPendingId) {
+                                if (isset($decayStatusById[$decayPendingId]) && $decayStatusById[$decayPendingId] === 'FAILED') {
+                                    $decayFailedIds[] = $decayPendingId;
+                                }
+                            }
+                        } catch (\Throwable $decayStatusError) {
+                            $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : statut des médias des lots incomplets illisible"
+                                . " (" . $decayStatusError->getMessage() . ") : aucun nettoyage de médias FAILED ce cycle.", LOG_WARNING);
+                        }
+                        if (!empty($decayFailedIds)) {
+                            $decayDeletion = $this->deleteSpecificProductMedia($decayFailedIds, $shopifyProductId);
+                            $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $decayDeletion['deletedIds']));
+                            $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $decayDeletion['deletedIds'])));
+                            $existingMediaBeforeSync = array_values(array_filter($existingMediaBeforeSync, function ($m) use ($decayFailedIds) {
+                                return !in_array($m->id, $decayFailedIds, true);
+                            }));
+                            $existingMediaBeforeIds = array_values(array_diff($existingMediaBeforeIds, $decayFailedIds));
+                            $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : " . count($decayDeletion['deletedIds'])
+                                . " média(s) FAILED des lots incomplets précédents supprimé(s) avant la nouvelle création.", LOG_INFO);
+                        }
+                    }
+                }
+            }
+            if ($creationAttemptsBefore >= self::IMAGE_CREATION_MAX_ATTEMPTS) {
+                $this->imagesCreationCappedCount++;
+                if (count($this->imagesCreationCappedRefs) < 20) {
+                    $this->imagesCreationCappedRefs[] = (string) $dolParentProduct->ref;
+                }
+                $this->log("ImportProducts::syncProductAllImages - Produit " . $dolParentProduct->ref . " : création de médias PLAFONNÉE après " . $creationAttemptsBefore
+                    . " tentatives sans succès intégral pour le même contenu (hash: " . substr($compositeHash, 0, 12) . "). Plus de création tant que le contenu ne change pas ;"
+                    . " corriger la cause (par exemple une image qui ne part pas) puis « Forcer le renvoi complet des images » (remet le compteur à zéro).", LOG_WARNING);
+                // Re-review 4 : horodatage de report périmé effacé s'il ne reste aucun média en vol ; commit lu (journalisé en cas d'échec).
+                $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, !$inFlightConditionHolds, true);
+                return $this->commitImageSyncOrFail($dolParentProduct, "Constat « création plafonnée »");
+            }
+
+            // 2.7.0 : le renvoi dû à l'ordre n'est compté que maintenant (une création va avoir lieu) — pas quand il a été reporté
+            // (lot en cours de traitement) ni quand le lot candidat a été adopté.
+            // A13 : AVANT tout envoi, l'adoption par contenu (2.6.9) reconnaît les médias déjà présents d'un lot sans empreintes ; seules les images
+            // INCONNUES sont envoyées, en ajout (aucun renvoi des images connues), puis l'ordre voulu est appliqué par réordonnancement seul. « Forcer le
+            // renvoi complet » (`force_resend`) et le repli `resend` interne restent des renvois complets.
+            $forcedFullResend = $resendThisProduct || !empty($knownModuleMediaProvenance['force_resend']);
+            $deferCarryKeys = array();   // clés d'état 2.6.9 recopiées lors d'un envoi D2 (le report continue)
+            $deferFallbackUnsetKeys = array();   // clés migrées à retirer de la ligne de repli, par le drainage de la photo (après écriture porteuse commitée)
+            $deferSendFailed = false;   // envoi D2 refusé, raté ou non confirmé (re-review 3 : compté et journalisé comme un échec de création)
+            $deferAdoption = false;   // adoption reportée : seules les images forcément nouvelles (taille) partent, en ajout (décision D2)
+            $deferSendMode = false;
+            if (!$forcedFullResend && empty($knownModuleMediaProvenance['order']) && !empty($knownModuleMediaIds)) {
+                // R1 (HIGH) : même règle que « images inchangées » (et jamais une seconde adoption dans le même cycle). Un report n'est pas « rien de
+                // reconnaissable » : le produit est REPORTÉ, aucune création ni suppression.
+                $creationAdoptionState = $this->adoptBeforeResend($dolParentProduct, $shopifyProductId, $stateRowId, $knownModuleMediaProvenance, $knownModuleMediaIds, $priorityRequeueProductId);
+                if ($creationAdoptionState === 'defer') {
+                    $deferAdoption = true;
+                    if (is_array($this->imagesReconcileContext)) {
+                        $this->imagesReconcileContext['provenance'] = $knownModuleMediaProvenance;
+                    }
+                }
+            }
+            $knownHashToMedia = $forcedFullResend ? array() : $this->collectKnownHashMedia($knownModuleMediaProvenance, $existingMediaBeforeSync, array_values(array_unique($individualHashes)));
+            // R1 (Blind LOW, re-review) : un média connu mais PAS ENCORE READY n'est pas « inconnu » : le produit est reporté (lot en vol, borne de 24 h de
+            // 2.7.0), jamais renvoyé. « Connu » = empreinte `media_fp` OU, quand l'adoption vient de constater des médias pas READY, un id du module du snapshot
+            // (un média pas READY n'a pas encore d'empreinte).
+            if (!$forcedFullResend && !$inFlightConditionHolds) {   // `$inFlightConditionHolds` : l'attente (ou son expiration à 24 h) vient d'être jugée plus haut
+                $knownInFlight = false;
+                $wantedFingerprints = array_flip(array_values(array_unique($individualHashes)));
+                $snapshotStatusById = array();
+                foreach ($existingMediaBeforeSync as $snapshotNode) {
+                    if (is_object($snapshotNode) && isset($snapshotNode->id)) {
+                        $snapshotStatusById[(string) $snapshotNode->id] = isset($snapshotNode->status) ? (string) $snapshotNode->status : 'READY';
+                    }
+                }
+                $moduleIdSet = array_flip(array_map(array($this, 'toMediaGid'), $knownModuleMediaIds));
+                foreach ((isset($knownModuleMediaProvenance['media_fp']) && is_array($knownModuleMediaProvenance['media_fp'])) ? $knownModuleMediaProvenance['media_fp'] : array() as $fpGid => $fpValue) {
+                    if (isset($wantedFingerprints[$fpValue]) && !isset($knownHashToMedia[$fpValue]) && isset($snapshotStatusById[$fpGid])
+                        && $snapshotStatusById[$fpGid] !== 'READY' && $snapshotStatusById[$fpGid] !== 'FAILED' && isset($moduleIdSet[$fpGid])) {
+                        $knownInFlight = true;
+                        break;
+                    }
+                }
+                if (!$knownInFlight && isset($knownModuleMediaProvenance['adoption_done']) && $knownModuleMediaProvenance['adoption_done'] === 'inflight') {
+                    foreach ($snapshotStatusById as $snapshotGid => $snapshotStatus) {
+                        if (isset($moduleIdSet[$snapshotGid]) && $snapshotStatus !== 'READY' && $snapshotStatus !== 'FAILED') {
+                            $knownInFlight = true;
+                            break;
+                        }
+                    }
+                }
+                if ($knownInFlight && $this->classifyInFlightMedia($dolibarrProductId, $knownModuleMediaProvenance, $dolParentProduct, true) === 'wait') {
+                    return $this->deferInFlightAndCommit($dolParentProduct, $priorityRequeueProductId, "Un média déjà connu pour une image voulue n'est pas encore READY");
+                }
+            }
+            $uploadIndexes = array();
+            foreach ($uniqueImages as $index => $unusedImageInfo) {
+                if (!isset($knownHashToMedia[$individualHashes[$index]])) {
+                    $uploadIndexes[] = $index;
+                }
+            }
+            if ($deferAdoption) {
+                // Décision D2 : adoption reportée. Rien de connu n'est renvoyé, rien n'est supprimé ; seules les images de taille distincte de tout candidat
+                // non reconnu partent, seules, en ajout (création « partielle » : ni suppression, ni hash mis à jour, l'ordre s'applique sur les médias connus).
+                $deferSendIndexes = $this->unknownImageIndexesBySize($shopifyProductId, $knownModuleMediaProvenance, $knownModuleMediaIds, $uniqueImages, $individualHashes, $knownHashToMedia);
+                if (empty($deferSendIndexes)) {
+                    $this->log("ImportProducts::syncProductAllImages - Adoption par contenu reportée pour le produit " . $dolParentProduct->ref
+                        . " : aucune image forcément nouvelle à envoyer (taille égale à celle d'un candidat, ou inconnue), aucune création ni suppression.", LOG_INFO);
+                    $this->associateKnownMediaWhileAdoptionDeferred($knownModuleMediaProvenance);
+                    return $this->commitImageSyncOrFail($dolParentProduct, "Adoption par contenu reportée (aucune création)");
+                }
+                $deferSendMode = true;
+                $uploadIndexes = $deferSendIndexes;
+                $this->log("ImportProducts::syncProductAllImages - Adoption par contenu reportée pour le produit " . $dolParentProduct->ref . " : " . count($uploadIndexes)
+                    . " image(s) forcément nouvelle(s) (taille) envoyée(s) seule(s), rien de connu renvoyé, rien supprimé.", LOG_INFO);
+            }
+            if ($orderResendPending && !$deferSendMode) {
+                // Re-review 3 (E6) : compté ici, une fois l'éventuel report d'adoption tranché (un report sans envoi n'est pas un renvoi ; un envoi D2 d'une image
+                // nouvelle n'en est pas un non plus).
+                $this->imagesResentForOrderCount++;
+            }
+            if (!empty($knownHashToMedia) && empty($uploadIndexes)) {
+                // Rien à envoyer : tout est connu (une image retirée de Dolibarr, un ordre changé). Réordonnancement seul, puis retrait des médias du module
+                // devenus inutiles (jamais un média encore lié à une variante), puis hash mis à jour.
+                unset($imageContents);
+                // Re-review R1 (Edge N4) : les médias déjà EN ATTENTE de suppression (`media_pending_delete`) sont traités par la réconciliation (suppression
+                // différée sous `hold`) ; ils restent connus (`ids`) mais ne sont pas « retirés » une seconde fois par ce chemin.
+                $pendingModuleMedia = array_values(array_intersect($knownModuleMediaProvenance['pending_delete'], $knownModuleMediaIds, $existingMediaBeforeIds));
+                $removedModuleMedia = array_values(array_diff(array_intersect($knownModuleMediaIds, $existingMediaBeforeIds), array_values($knownHashToMedia), $pendingModuleMedia));
+                $others = array_values(array_diff($existingMediaBeforeIds, $knownModuleMediaIds));
+                $canonicalKnown = $this->buildCanonicalMediaOrder(array_values($individualHashes), $knownHashToMedia, $others);
+                $knownOnlyProvenance = $knownModuleMediaProvenance;
+                $knownOnlyProvenance['ids'] = array_values(array_unique(array_merge(array_values($knownHashToMedia), $removedModuleMedia, $pendingModuleMedia)));
+                // Re-review R1 (Edge N5) : une image Dolibarr illisible CE cycle : le hash écrit dans le JSON reste celui d'avant (jamais le hash d'un contenu
+                // incomplet, qui ferait conclure « inchangé » alors qu'une image manque).
+                $knownOnlySaved = $this->reorderExistingMediaOnly($shopifyProductId, $dolParentProduct, $dolibarrProductId, $knownOnlyProvenance, $dedupFailedCount > 0 ? $knownModuleMediaHash : $compositeHash,
+                    array('action' => 'reorder', 'reason' => 'A13 : toutes les images sont déjà chez Shopify', 'order' => $canonicalKnown['order'], 'mediaIds' => $canonicalKnown['mediaIds']),
+                    $allImages, $indexHashes, $allVariantShopifyIds, $dolVariants, $priorityRequeueProductId, $stateRowId);
+                if (!$knownOnlySaved) {
+                    // Review R1 (Blind M4) : état NON écrit : aucun média n'est retiré (le retrait, irréversible, s'appuierait sur des `ids` que la base ne porte pas), le hash n'est pas mis à jour,
+                    // le cycle suivant réévalue.
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : état des médias non persisté, AUCUN média retiré, hash non mis à jour (réévalué au prochain cycle).", LOG_ERR);
+                    $this->commitImageSyncOrFail($dolParentProduct, "Toutes les images déjà chez Shopify (état non écrit)");
+                    return false;
+                }
+                if ($dedupFailedCount > 0) {
+                    // R1 (Edge F2) : une image Dolibarr illisible CE cycle n'est pas une image retirée : aucun média n'est retiré, le hash n'est pas mis à jour
+                    // (le cycle suivant réévalue). Le réordonnancement seul a déjà été fait.
+                    $this->log("ImportProducts::syncProductAllImages - " . $dedupFailedCount . " image(s) Dolibarr illisible(s) pour le produit " . $dolParentProduct->ref
+                        . " : aucun média retiré, hash non mis à jour.", LOG_WARNING);
+                    return $this->commitImageSyncOrFail($dolParentProduct, "Toutes les images déjà chez Shopify, image illisible (réordonnancement seul)");
+                }
+                // 2.6.11 (balayage des médias obsolètes, AC12) : « image retirée » se fonde sur la liste des images Dolibarr, qui ne dit pas si elle est complète (requête d'index
+                // en échec = liste vide, index partiellement obsolète = moins d'images que le disque). Sans preuve de complétude (parent ET chaque déclinaison lue), l'absence n'est
+                // pas confirmée : AUCUN média retiré ; ils restent dans `ids` (écrits ci-dessus) et le balayage les reprend quand la liste est confirmée. Garde valable sous tous les modes.
+                if (!empty($removedModuleMedia)) {
+                    $removedDiskOnlyImages = array();
+                    $removedListingGap = $this->findIncompleteDolibarrImageListing($dolParentProduct, $dolVariants, $removedListingReason, $removedDiskOnlyImages);
+                    if ($removedListingGap !== null) {
+                        $this->refuseObsoleteSweep($dolParentProduct, 'liste-dolibarr-incomplete', $removedListingGap . ' ; suppression « image retirée » non faite');
+                        $removedModuleMedia = array();
+                    } elseif (!empty($removedDiskOnlyImages)) {
+                        // Décision du 12/12/2026 : une photo du disque absente de l'index compte comme voulue, jamais supprimée chez Shopify ; en cas de doute (média sans empreinte, photo illisible),
+                        // le média est GARDÉ. Mêmes empreintes que le balayage (état + dérivées de `order`).
+                        // Amortissement (review R4, Blind M3) : cette branche ne se répète pas d'un cycle à l'autre. Dès qu'elle s'est exécutée (médias retirés gardés, aucun supprimé), le hash du lot est mis à jour
+                        // plus bas : les cycles suivants passent par le balayage, dont le repos « tout protégé » (6 h, liste du dossier inchangée) amortit le journal et la lecture du dossier.
+                        $removedSplit = $this->splitOutDiskOnlyMedia($removedModuleMedia, $this->protectionFingerprints($knownModuleMediaProvenance, array()), $removedDiskOnlyImages);
+                        foreach ($removedSplit['protected'] as $removedProtectedId => $removedProtectedReason) {
+                            $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : média " . $removedProtectedId . " GARDÉ (" . $removedProtectedReason
+                                . ") : une photo du dossier absente de l'index compte comme voulue, suppression « image retirée » non faite pour ce média", LOG_INFO);
+                        }
+                        $removedModuleMedia = $removedSplit['keep'];
+                    }
+                }
+                if (!empty($removedModuleMedia)) {
+                    $heldRemoved = $this->selectHeldMediaIds($removedModuleMedia, null, $shopifyProductId);
+                    $deleteRemoved = array_values(array_diff($removedModuleMedia, $heldRemoved));
+                    $removedDeletion = $this->deleteSpecificProductMedia($deleteRemoved, $shopifyProductId);
+                    // Re-review R1 (Edge N4) : le patch FUSIONNE avec celui que la réconciliation vient d'empiler (suppression des médias gardés d'un cycle
+                    // précédent) au lieu de l'écraser : ids = ceux de la file (sinon de la provenance) moins ce qui vient d'être supprimé ; médias en attente =
+                    // union (file ou provenance) + ceux gardés ce cycle, moins les supprimés, bornés aux ids restants ; clés retirées seulement s'il n'en reste aucun.
+                    $queuedPatch = isset($this->variantMediaPendingState[(int) $dolibarrProductId]) ? $this->variantMediaPendingState[(int) $dolibarrProductId]
+                        : (isset($this->variantMediaPendingState[(int) $stateRowId]) ? $this->variantMediaPendingState[(int) $stateRowId] : null);   // pile de la ligne lue aussi
+                    // Re-review 3 (E7) : la pile de la ligne de repli lue (`$stateRowId`) n'est PAS consommée ici : elle porte les remises à zéro de compteurs
+                    // d'adoption de CETTE ligne (écrites plus tard sur elle, sinon alerte périmée) ; la suppression des médias gardés
+                    // (deletePendingStaleMedia) peut y empiler `ids` + `media_pending_*` (ids d'avant suppression, sans effet : la porteuse porte `ids` et c'est elle
+                    // qui est lue ensuite) ; la consommer perdrait les remises à zéro de compteurs.
+                    $baseIds = ($queuedPatch !== null && isset($queuedPatch['set']['ids'])) ? $queuedPatch['set']['ids'] : $knownOnlyProvenance['ids'];
+                    $remainingIds = array_values(array_diff($baseIds, $removedDeletion['deletedIds']));
+                    sort($remainingIds);
+                    $remainingBare = array_map(array($this, 'toMediaIdBare'), $remainingIds);
+                    if ($queuedPatch !== null && isset($queuedPatch['set']['media_pending_delete'])) {
+                        $priorPending = $queuedPatch['set']['media_pending_delete'];
+                        $priorCycles = isset($queuedPatch['set']['media_pending_cycles']) ? (int) $queuedPatch['set']['media_pending_cycles'] : 0;
+                    } elseif ($queuedPatch !== null && in_array('media_pending_delete', $queuedPatch['unset'], true)) {
+                        $priorPending = array();
+                        $priorCycles = 0;
+                    } else {
+                        $priorPending = array_map(array($this, 'toMediaIdBare'), $knownModuleMediaProvenance['pending_delete']);
+                        $priorCycles = (int) $knownModuleMediaProvenance['pending_cycles'];
+                    }
+                    $pendingBare = array_values(array_unique(array_merge(array_map('strval', $priorPending), array_map(array($this, 'toMediaIdBare'), $heldRemoved))));
+                    $pendingBare = array_values(array_intersect($pendingBare, $remainingBare));
+                    $pendingCycles = empty($heldRemoved) ? $priorCycles : max($priorCycles, $this->nextPendingCycles($heldRemoved, $knownModuleMediaProvenance));
+                    $this->queueVariantMediaStatePatch(
+                        $dolibarrProductId,
+                        $shopifyProductId,
+                        array('ids' => $remainingIds) + (empty($pendingBare) ? array() : array('media_pending_delete' => $pendingBare, 'media_pending_cycles' => max(1, $pendingCycles))),
+                        empty($pendingBare) ? array('media_pending_delete', 'media_pending_cycles') : array()
+                    );
+                }
+                $this->updateStoredCompositeHash((int) $dolParentProduct->id, (int) $this->entity, $compositeHash, count($allImages) - $dedupFailedCount);
+                return $this->commitImageSyncOrFail($dolParentProduct, "Toutes les images déjà chez Shopify (réordonnancement seul)");
             }
 
             // 3. Prepare staged uploads for unique images only (Story 8.2: deduplicated)
             $stagedUploadInputs = [];
-            $imageInfoMap = []; // Map of index -> image info
+            $imageInfoMap = []; // Map of position dans l'envoi -> image info
+            $uploadOriginalIndex = []; // Map of position dans l'envoi -> index de l'image unique
 
-            foreach ($uniqueImages as $index => $imageInfo) {
+            foreach ($uploadIndexes as $index) {
+                $imageInfo = $uniqueImages[$index];
                 $image = $imageInfo['image'];
 
                 // 🔴 basename() OBLIGATOIRE. `$image['name']` est un CHEMIN RELATIF
@@ -12167,7 +18425,8 @@ class ImportProducts extends CommonObject
                 ];
 
                 $stagedUploadInputs[] = $input;
-                $imageInfoMap[$index] = $imageInfo;
+                $imageInfoMap[] = $imageInfo;
+                $uploadOriginalIndex[] = $index;
             }
 
             // 4. Create staged uploads
@@ -12185,8 +18444,9 @@ class ImportProducts extends CommonObject
             $uploadedImages = [];
             $stagedTargets = $stagedUploads->data->stagedUploadsCreate->stagedTargets;
 
-            foreach ($stagedTargets as $index => $target) {
-                $imageInfo = $imageInfoMap[$index];
+            foreach ($stagedTargets as $targetPosition => $target) {
+                $imageInfo = $imageInfoMap[$targetPosition];
+                $index = $uploadOriginalIndex[$targetPosition];
                 $image = $imageInfo['image'];
 
                 // Story 8.2: Use pre-downloaded content from deduplication (no re-download)
@@ -12242,6 +18502,8 @@ class ImportProducts extends CommonObject
                     ];
                 }
 
+                // Re-review 12 : jeton généré AVANT productCreateMedia (une exception d'entropie ne doit pas faire perdre les ids créés).
+                $cycleWriteToken = $this->newWriteToken();
                 // Create media
                 $this->log("Creating " . count($mediaInputs) . " media in Shopify", LOG_INFO);
                 $response = $this->shopifyApi->createProductMedia($shopifyProductId, $mediaInputs);
@@ -12254,6 +18516,81 @@ class ImportProducts extends CommonObject
                     $createdMedia = $response->data->productCreateMedia->media;
                     $this->log("Successfully created " . count($createdMedia) . " media", LOG_INFO);
 
+                    // Re-review 4 (HIGH A) : DÈS que Shopify a renvoyé des médias, le module les connaît, quoi qu'il arrive ensuite. Photo prise
+                    // ICI, avant l'attente de statut, le réordonnancement et l'association des variantes (tous peuvent lever via executeGraphQL) :
+                    // le catch final la persiste, hors transaction, après son rollback. `$createdBatchState` est remise à null quand l'écriture
+                    // unique du lot (plus bas) est commitée.
+                    $createdHashToMediaId = [];
+                    foreach ($createdMedia as $createdIndex => $createdMediaItem) {
+                        if (isset($uploadedImages[$createdIndex]['hash'])) {
+                            $createdHashToMediaId[$uploadedImages[$createdIndex]['hash']] = $createdMediaItem->id;
+                        }
+                    }
+                    // A13 : les médias DÉJÀ présents et reconnus font partie du lot (ordre canonique, empreintes, association des variantes).
+                    $createdHashToMediaId = $createdHashToMediaId + $knownHashToMedia;
+                    $resendAttemptsBefore = ($knownModuleMediaHash !== null && $knownModuleMediaHash === $compositeHash)
+                        ? (int) $knownModuleMediaProvenance['order_resend_attempts'] : 0;
+                    $createdBatchIds = [];
+                    foreach ($createdMedia as $createdMediaItem) {
+                        $createdBatchIds[] = $createdMediaItem->id;
+                    }
+                    // R1 (Edge F4) : « Forcer le renvoi complet » est CONSOMMÉ dès que Shopify a créé le lot (écriture différée, survit à un rollback et à
+                    // un cycle interrompu) : le lot créé est connu, un second renvoi complet n'aurait aucun sens.
+                    if (!empty($knownModuleMediaProvenance['force_resend'])) {
+                        $this->queueVariantMediaStatePatch($dolibarrProductId, $shopifyProductId, array(), array('force_resend'));
+                        if ((int) $stateRowId !== (int) $dolibarrProductId) {
+                            $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array('force_resend'));   // ligne de repli lue
+                        }
+                    }
+                    $createdBatchState = [
+                        'rowId' => $dolibarrProductId,
+                        'mediaIds' => array_merge($knownModuleMediaIds, $createdBatchIds),
+                        // Re-review 7 : ids créés / supprimés chez Shopify CE cycle, portés explicitement ; l'écriture les FUSIONNE avec la ligne en base.
+                        'createdIds' => $createdBatchIds,
+                        'deletedIds' => $deletedThisCycleIds,
+                        'creationAttemptsBefore' => $creationAttemptsBefore,
+                        'creationAttemptsTotalBefore' => $creationAttemptsTotalBefore,
+                        'cycles' => 1,
+                        // Re-review 6 (Edge HIGH-1) : en envoi D2 la photo ne porte QUE les ids créés. Hash = celui déjà stocké (jamais le composite d'un lot
+                        // incomplet), aucun candidat, compteurs « avant » et `noAttempt` (aucun cycle raté compté) : drainée après commit, elle fusionne en
+                        // « même contenu » et ne remplace ni le hash, ni les compteurs, ni les clés liées au lot que l'écriture directe (L2) a préservés.
+                        'hash' => $deferSendMode ? $knownModuleMediaHash : $compositeHash,
+                        'candidate' => $deferSendMode ? null : $this->buildCanonicalMediaOrder(array_values($individualHashes), $createdHashToMediaId, [])['order'],
+                        'resendAttempts' => $deferSendMode ? $resendAttemptsBefore : $resendAttemptsBefore + ($orderResendPending ? 1 : 0),
+                        'creationAttempts' => $creationAttemptsBefore + ($deferSendMode ? 0 : 1),
+                        'creationAttemptsTotal' => $creationAttemptsTotalBefore + ($deferSendMode ? 0 : 1),
+                        'noAttempt' => (bool) $deferSendMode,
+                        'attemptAt' => (int) $this->nowForBudget(),
+                        // Re-review 7 : hash stocké AVANT ce cycle, pour distinguer à l'écriture « base inchangée » de « contenu changé depuis ».
+                        'priorHash' => $knownModuleMediaHash,
+                        // Re-review 11 : jeton UNIQUE de l'écriture de ce cycle (écrit dans le JSON par l'écriture normale ET par le drainage de la
+                        // photo) et jeton de la base lue au début du cycle : la fusion décide « base postérieure ou non » par jeton, pas par horloge.
+                        'writeToken' => $cycleWriteToken,
+                        'priorWriteToken' => $knownModuleMediaProvenance['write_token'],
+                    ];
+                    // Re-review 8 (MEDIUM, classe) : état lu sur une LIGNE DE REPLI. Dès la construction de la photo (avant le polling de statut, le
+                    // réordonnancement, l'association des variantes : tous peuvent lever), elle porte TOUT l'état connu de la repli, que `carryKeys` soit
+                    // vide ou non : ids connus, hash (déjà celui de la repli, `knownModuleMediaHash`), clés recopiées, clés à retirer de la repli, ligne de
+                    // repli. Sinon une porteuse écrite au drainage avec les seuls ids créés masquerait la repli (lue seulement si la porteuse est vide)
+                    // et le lot entier serait renvoyé (doublons). Le retrait sur la repli reste empilé au drainage, après écriture de la porteuse.
+                    // Re-review 9 (MEDIUM, même classe hors D2) : la condition de fond est « état lu sur une ligne de repli », PAS le mode d'envoi. En création
+                    // NORMALE (seule l'image nouvelle part, lot réutilisé) la photo ne portait que les ids créés : écrite au drainage après un rollback englobant
+                    // ou une exception, elle masquait la repli et le lot entier était renvoyé. Pour TOUTE photo issue d'une ligne de repli : union des ids
+                    // connus (ce que l'écriture directe écrit : connus + créés, moins les supprimés du cycle, portés par `deletedIds`), ligne de repli et produit
+                    // Shopify. Hash, candidat et compteurs restent ceux de l'écriture directe (D2 : hash de la repli ; normale : hash composite, le lot change).
+                    // `fallbackRowId` et `shopifyProductId` n'ont de consommateur qu'en D2 (`fallbackUnsetKeys` non vide : retrait sur la repli) ; en création
+                    // normale la repli n'est pas retirée, ils sont posés par uniformité sans effet.
+                    if ((int) $stateRowId !== (int) $dolibarrProductId) {
+                        $createdBatchState['createdIds'] = array_values(array_unique(array_merge($createdBatchState['createdIds'], $knownModuleMediaIds)));
+                        $createdBatchState['fallbackRowId'] = (int) $stateRowId;
+                        $createdBatchState['shopifyProductId'] = (string) $shopifyProductId;
+                        if ($deferSendMode) {
+                            $earlyCarryKeys = array_diff_key($this->variantMediaStateKeysFromProvenance($knownModuleMediaProvenance),
+                                array('media_fp' => 1, 'variants_linked_hash' => 1, 'variants_link_attempts' => 1));
+                            $createdBatchState['carryKeys'] = $earlyCarryKeys;
+                            $createdBatchState['fallbackUnsetKeys'] = array_keys($earlyCarryKeys);
+                        }
+                    }
                     // Signal IMMÉDIAT (réponse de création) — utilisé seulement comme filtre
                     // précoce. Il ne suffit PAS à prouver le succès : voir le statut FINAL
                     // (polling) ci-dessous, seul habilité à faire foi (CRITICAL, review 3 couches
@@ -12313,11 +18650,22 @@ class ImportProducts extends CommonObject
                     // (polling) fait foi : $readyResult['allReady'] exige que TOUS les médias
                     // créés aient atteint READY — un FAILED asynchrone ou un timeout bloquent
                     // désormais la suppression exactement comme un échec immédiat.
-                    $creationFullySuccessful = empty($mediaUserErrors)
+                    $creationSendSucceeded = empty($mediaUserErrors)
                         && $immediateFailedStatusCount === 0
                         && count($createdMedia) === count($uploadedImages)
-                        && count($uploadedImages) === count($uniqueImages)
+                        && count($uploadedImages) === count($uploadIndexes)
                         && $readyResult['allReady'];
+                    // Envoi partiel pendant un report d'adoption : jamais « succès intégral » (ni suppression, ni hash) ; son échec est compté à part.
+                    $creationFullySuccessful = $creationSendSucceeded && !$deferSendMode;
+                    $deferSendFailed = $deferSendMode && !$creationSendSucceeded;
+                    if ($deferSendFailed) {
+                        // Re-review 8 (Blind LOW-2) : un envoi D2 en ÉCHEC compte une tentative (comme l'écriture directe). La photo reste « ids seuls »
+                        // (jamais de hash ni de candidat) mais porte ce +1 et le renvoi dû à l'ordre : un rollback englobant ne le perd plus.
+                        $createdBatchState['d2Failed'] = true;
+                        $createdBatchState['creationAttempts'] = $creationAttemptsBefore + 1;
+                        $createdBatchState['creationAttemptsTotal'] = $creationAttemptsTotalBefore + 1;
+                        $createdBatchState['resendAttempts'] = $resendAttemptsBefore + ($orderResendPending ? 1 : 0);
+                    }
 
                     // Story 8.2: Process created media and map to ALL original entries via hash-based deduplication
                     // Each unique image upload maps to one or more original entries sharing the same hash
@@ -12376,16 +18724,40 @@ class ImportProducts extends CommonObject
                             $createdMediaFp[$this->toMediaIdBare($createdMediaItem->id)] = $uploadedImages[$createdIndex]['hash'];
                         }
                     }
+                    foreach ($knownHashToMedia as $knownFingerprint => $knownMediaGid) {
+                        $createdMediaFp[$this->toMediaIdBare($knownMediaGid)] = $knownFingerprint;
+                    }
                     $desiredVariantFingerprints = $this->buildDesiredVariantFingerprints($allImages, $indexHashes, $dolParentProduct, $dolVariants, $allVariantShopifyIds);
-                    $createdStatePatch = array('media_fp' => $createdMediaFp);
-                    $createdStateUnset = array('variants_linked_hash', 'variants_link_attempts', 'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail');
+                    if ($deferSendMode) {
+                        // Re-review 3 (M1/E2) : un envoi D2 est PARTIEL, l'adoption reste reportée : les empreintes déjà connues (adoptées ce cycle ou avant) sont
+                        // FUSIONNÉES (jamais remplacées : `+` garde les clés numériques) et AUCUN compteur ni état d'échec n'est levé (reports, échecs, absents,
+                        // tentatives) : l'alerte chronique et la barre « échec réel » survivent. Seul le marqueur d'association des variantes est levé.
+                        $priorMediaFp = (isset($knownModuleMediaProvenance['media_fp']) && is_array($knownModuleMediaProvenance['media_fp']))
+                            ? $this->bareFingerprintMap($knownModuleMediaProvenance['media_fp']) : array();
+                        // Re-review 8 (Gap LOW-2) : un envoi D2 précédent du même produit dans la même transaction a EMPILÉ son `media_fp` (pas encore en base,
+                        // donc absent de la provenance lue) : il est fusionné, sinon l'empreinte exacte du premier lot serait remplacée par celle du second.
+                        $pendingFpPatch = (isset($this->variantMediaPendingState[(int) $dolibarrProductId])
+                            && $this->variantMediaPendingState[(int) $dolibarrProductId]['shopifyProductId'] === (string) $shopifyProductId
+                            && isset($this->variantMediaPendingState[(int) $dolibarrProductId]['set']['media_fp'])
+                            && is_array($this->variantMediaPendingState[(int) $dolibarrProductId]['set']['media_fp']))
+                            ? $this->bareFingerprintMap($this->variantMediaPendingState[(int) $dolibarrProductId]['set']['media_fp']) : array();
+                        $createdStatePatch = array('media_fp' => $createdMediaFp + $pendingFpPatch + $priorMediaFp);
+                        $createdStateUnset = array('variants_linked_hash', 'variants_link_attempts');
+                        // L'écriture des identifiants (saveKnownModuleMediaIds) reconstruit le JSON : sans ces clés recopiées, compteurs et états d'échec seraient perdus.
+                        $deferCarryKeys = array_diff_key($this->variantMediaStateKeysFromProvenance($knownModuleMediaProvenance),
+                            array('media_fp' => 1, 'variants_linked_hash' => 1, 'variants_link_attempts' => 1));
+                    } else {
+                        $createdStatePatch = array('media_fp' => $createdMediaFp);
+                        $createdStateUnset = array('variants_linked_hash', 'variants_link_attempts', 'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail', 'fp_budget_deferrals');
+                    }
                     if ($creationFullySuccessful) {
                         // Création intégralement réussie (renvoi OU création normale) : le lot est NEUF, les résidus de renvoi sont levés.
                         $createdStateUnset[] = 'resend_attempts';
                         $createdStateUnset[] = 'resend_partial';
                         if ((int) $stateRowId !== (int) $dolibarrProductId) {
                             // Le compteur a pu être écrit sur la ligne de repli : levé aussi là (la porteuse porte désormais ids + hash).
-                            $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array('resend_attempts', 'resend_partial'));
+                            // Re-review 3 (L2) : les compteurs de report d'adoption sont levés aussi sur la ligne de repli lue (sinon alerte périmée à l'écran de santé).
+                            $this->queueVariantMediaStatePatch($stateRowId, $shopifyProductId, array(), array('resend_attempts', 'resend_partial', 'fp_adopt_deferrals', 'fp_budget_deferrals'));
                         }
                     }
                     if ($resendThisProduct && $creationFullySuccessful) {
@@ -12427,32 +18799,31 @@ class ImportProducts extends CommonObject
                         $keptMediaIds = $existingMediaBeforeIds;
                     }
 
-                    // Create full media order: parent images first, then variant images, puis les
-                    // médias CONSERVÉS (surplus non supprimé, ou totalité des anciens médias si la
-                    // création n'a pas intégralement réussi) — réserve 3 du Validate : le
-                    // réordonnancement doit porter sur l'ensemble conservés + nouveaux.
-                    $orderedMediaIds = $parentMediaIds;
-                    foreach ($variantMediaMap as $shopifyVariantId =>  $mediaIds) {
-                        foreach ($mediaIds as $mediaId) {
-                            if (!in_array($mediaId, $orderedMediaIds)) {
-                                $orderedMediaIds[] = $mediaId;
-                            }
-                        }
-                    }
-                    foreach ($keptMediaIds as $keptMediaId) {
-                        if (!in_array($keptMediaId, $orderedMediaIds)) {
-                            $orderedMediaIds[] = $keptMediaId;
-                        }
+                    // A13 : un média reconnu (déjà présent) n'est jamais supprimé : il appartient au lot.
+                    if (!empty($knownHashToMedia)) {
+                        $mediaIdsToDelete = array_values(array_diff($mediaIdsToDelete, array_values($knownHashToMedia)));
+                        $keptMediaIds = array_values(array_unique(array_merge($keptMediaIds, array_values($knownHashToMedia))));
                     }
 
+                    // 2.7.0 (D1) : ordre canonique UNIQUE (buildCanonicalMediaOrder()) — médias du parent dans l'ordre des
+                    // images uniques du parent, puis ceux des déclinaisons groupés par déclinaison, chaque empreinte une
+                    // seule fois ; puis les médias CONSERVÉS (surplus non supprimé, ou totalité des anciens médias si la
+                    // création n'a pas intégralement réussi) — réserve 3 du Validate : le réordonnancement porte sur
+                    // l'ensemble conservés + nouveaux. Même fonction que la comparaison et le réordonnancement seul.
+                    $canonicalMedia = $this->buildCanonicalMediaOrder(array_values($individualHashes), $createdHashToMediaId, $keptMediaIds);
+                    $orderedMediaIds = $canonicalMedia['mediaIds'];
+
                     // 7. Reorder media to ensure parent images come first
-                    if (count($orderedMediaIds) > 1) {
+                    // D4 : le succès se lit (errors, mediaUserErrors, job) — un échec n'est pas ignoré, il pose order_applied=false.
+                    $orderApplied = true;
+                    if (count($orderedMediaIds) > 1 && !$deferSendMode) {
+                        // Re-review 3 (E1) : en envoi D2 AUCUN réordonnancement : l'image nouvelle arrive en fin de galerie (ajout), elle ne devient jamais l'image
+                        // principale pendant le report ; l'ordre voulu s'applique à l'adoption terminée.
                         $this->log("Reordering " . count($orderedMediaIds) . " media for product: " . $shopifyProductId, LOG_INFO);
                         $reorderResponse = $this->shopifyApi->reorderProductMedia($shopifyProductId, $orderedMediaIds);
-                        $reorderErrors = ShopifyApi::extractMediaUserErrors($reorderResponse, 'productReorderMedia');
-                        if (ShopifyApi::worstMediaErrorSeverity($reorderErrors) === 'failure') {
-                            $this->log("ImportProducts::syncProductAllImages - réordonnancement des médias refusé pour le produit " . $dolParentProduct->ref
-                                . " (ordre non garanti, sans conséquence sur l'association) : " . json_encode($reorderErrors), LOG_WARNING);
+                        $orderApplied = ShopifyApi::isReorderMediaSuccessful($reorderResponse);
+                        if (!$orderApplied) {
+                            $this->log("ImportProducts::syncProductAllImages - Réordonnancement REFUSÉ ou sans effet pour le produit " . $dolParentProduct->ref . " (errors/mediaUserErrors/job absent) : nouvelle tentative au prochain cycle, sans renvoi.", LOG_WARNING);
                         }
                     }
 
@@ -12472,7 +18843,9 @@ class ImportProducts extends CommonObject
                         $knownModuleMediaIds,
                         $creationFullySuccessful ? $mediaIdsToDelete : array(),
                         true,
-                        !$creationFullySuccessful
+                        !$creationFullySuccessful,
+                        // 2.7.0 (A3) : le média voulu d'une empreinte est celui que CE cycle vient de créer pour elle (jamais la position).
+                        array_map(array($this, 'toMediaGid'), $createdHashToMediaId)
                     );
                     if ($creationReconcile !== null && $creationReconcile['deferred'] > 0) {
                         $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
@@ -12488,12 +18861,14 @@ class ImportProducts extends CommonObject
                         $this->log("ImportProducts::syncProductAllImages - " . count($heldMediaIds) . " ancien(s) média(s) GARDÉ(s) (encore liés à une variante dont l'association n'est pas confirmée) pour le produit "
                             . $dolParentProduct->ref . " : supprimés au cycle où elle le sera", LOG_INFO);
                     }
-                    $this->queueVariantMediaStatePatch(
-                        $dolibarrProductId,
-                        $shopifyProductId,
-                        empty($heldMediaIds) ? array() : array('media_pending_delete' => array_map(array($this, 'toMediaIdBare'), $heldMediaIds), 'media_pending_cycles' => $this->nextPendingCycles($heldMediaIds, $knownModuleMediaProvenance)),
-                        empty($heldMediaIds) ? array('media_pending_delete', 'media_pending_cycles') : array()
-                    );
+                    if (!$deferSendMode) {   // re-review 4 (L3) : un envoi D2 ne supprime rien, les médias gardés (recopiés) conservent leur marqueur
+                        $this->queueVariantMediaStatePatch(
+                            $dolibarrProductId,
+                            $shopifyProductId,
+                            empty($heldMediaIds) ? array() : array('media_pending_delete' => array_map(array($this, 'toMediaIdBare'), $heldMediaIds), 'media_pending_cycles' => $this->nextPendingCycles($heldMediaIds, $knownModuleMediaProvenance)),
+                            empty($heldMediaIds) ? array('media_pending_delete', 'media_pending_cycles') : array()
+                        );
+                    }
 
                     // 9. Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) :
                     // suppression des anciens médias — MAINTENANT SEULEMENT, après vérification
@@ -12532,6 +18907,10 @@ class ImportProducts extends CommonObject
                         // NE SONT PLUS ajoutés à $newKnownModuleMediaIds : ils resteront reconnus
                         // par heuristique au prochain cycle, jamais par provenance explicite.
                         $newKnownModuleMediaIds = array_diff($newKnownModuleMediaIds, $deletionResult['deletedIds']);
+                        $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $deletionResult['deletedIds'])));
+                        if ($createdBatchState !== null) {
+                            $createdBatchState['deletedIds'] = $deletedThisCycleIds;
+                        }
 
                         if (!empty($keptMediaIds)) {
                             $this->log("ImportProducts::syncProductAllImages - " . count($keptMediaIds)
@@ -12543,16 +18922,53 @@ class ImportProducts extends CommonObject
                     // HIGH : persistance INCONDITIONNELLE (succès complet, partiel, ou échec de
                     // création) — tout média que le module vient de créer doit être reconnu comme
                     // « à nous » dès ce cycle, y compris quand la création n'est que partielle.
-                    $this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $newKnownModuleMediaIds, $compositeHash);
+                    // 2.7.0 (D3) : la correspondance ordonnée n'est écrite que sur une création INTÉGRALEMENT réussie ; sinon la clé est omise
+                    // (un renvoi de plus au cycle suivant, assumé), jamais une séquence partielle présentée comme complète.
+                    // Re-review 2.7.0 : renvois dus à l'ordre tentés sans succès. Compteur remis à zéro au succès intégral ; sinon +1 si CE cycle
+                    // est un renvoi pour l'ordre (hash identique), reporté tel quel sinon. Valable pour le MÊME contenu seulement.
+                    // Re-review 4 (L2) : un envoi D2 RÉUSSI n'est pas une tentative ratée ni un renvoi : compteurs reportés tels quels, `hash` inchangé
+                    // (jamais le composite d'un lot encore incomplet : il ferait prendre la branche « lot réutilisé » au cycle suivant).
+                    $deferSendSucceeded = $deferSendMode && !$deferSendFailed;
+                    $resendAttemptsNext = $creationFullySuccessful ? 0 : ($deferSendSucceeded ? $resendAttemptsBefore : $resendAttemptsBefore + ($orderResendPending ? 1 : 0));
+                    // Plafond de création (re-review 3) : un lot a été créé sans succès intégral = une tentative de plus pour ce hash. Un timeout
+                    // de polling (médias créés, pas encore READY) COMPTE aussi : il a créé un lot, et ce lot est adopté par le chemin « candidat » au
+                    // cycle suivant (compteur alors remis à zéro) ; seuls les timeouts qui ne se résorbent jamais atteignent le plafond.
+                    $creationAttemptsNext = $creationFullySuccessful ? 0 : ($deferSendSucceeded ? $creationAttemptsBefore : $creationAttemptsBefore + 1);
+                    $creationAttemptsTotalNext = $creationFullySuccessful ? 0 : ($deferSendSucceeded ? $creationAttemptsTotalBefore : $creationAttemptsTotalBefore + 1);
+                    if (!$this->saveKnownModuleMediaIds(
+                        $dolibarrProductId,
+                        (int) $this->entity,
+                        $newKnownModuleMediaIds,
+                        $deferSendMode ? $knownModuleMediaHash : $compositeHash,
+                        $creationFullySuccessful ? $canonicalMedia['order'] : null,
+                        $orderApplied,
+                        // Création incomplète : les paires des médias CRÉÉS (sans les médias conservés) sont gardées en candidat, pour
+                        // qu'un cycle qui les trouve READY adopte ce lot au lieu d'en recréer un (review 4 couches). Jamais en envoi D2 (lot non créé).
+                        ($creationFullySuccessful || $deferSendMode) ? null : $this->buildCanonicalMediaOrder(array_values($individualHashes), $createdHashToMediaId, [])['order'],
+                        $resendAttemptsNext,
+                        $creationAttemptsNext,
+                        $createdBatchState['attemptAt'],
+                        $creationAttemptsTotalNext,
+                        $createdBatchState['writeToken'],
+                        $deferCarryKeys
+                    )) {
+                        // Portage 2.6.11 (review R1, Edge M1 ; ADAPTE) : les médias créés ce cycle ne sont PAS recensés (refus de la borne de 60 000 o ou échec SQL) : ils seront
+                        // inconnus du cycle suivant. Nommé en LOG_ERR (action requise : risque de doublons chez Shopify).
+                        $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " (fk_product=" . (int) $dolibarrProductId . ") : "
+                            . count($newKnownModuleMediaIds) . " média(s) créé(s) NON persistés dans `ids` (refus de la borne d'écriture ou échec SQL) : doublons possibles au cycle suivant", LOG_ERR);
+                    }
                 } else {
                     $this->log("No media created in Shopify response", LOG_WARNING);
+                    if ($deferSendMode) {
+                        $deferSendFailed = true;
+                    }
                     if (!empty($mediaUserErrors)) {
                         $this->log("Media creation errors: " . json_encode($mediaUserErrors), LOG_ERR);
                     }
                 }
             }
 
-            if (!$creationFullySuccessful) {
+            if (!$creationFullySuccessful && (!$deferSendMode || $deferSendFailed)) {
                 // AC1 : échec partiel ou total de la création — AUCUNE suppression (déjà garanti
                 // ci-dessus, les anciens médias n'ont jamais été touchés), échec journalisé de
                 // façon ACTIONNABLE et compté pour le résumé de cycle, empreinte NON mise à jour
@@ -12582,12 +18998,55 @@ class ImportProducts extends CommonObject
             // else : empreinte volontairement NON mise à jour — voir le LOG_ERR actionnable et
             // l'incrémentation de $imagesCreationFailedCount ci-dessus (échec de création).
 
-            $this->db->commit();
+            if ($this->db->commit() <= 0) {
+                // Re-review 4 : retour lu. Les médias créés (s'il y en a) sont persistés hors transaction (HIGH A), sinon ils resteraient inconnus.
+                $this->db->rollback();
+                $this->log("ImportProducts::syncProductAllImages - Synchronisation des images NON persistée pour le produit " . $dolParentProduct->ref . " (commit en échec).", LOG_ERR);
+                if ($createdBatchState !== null) {
+                    $createdBatchState['succeeded'] = (bool) $creationFullySuccessful;   // re-review 9 : création intégrale = aucune tentative ratée à compter
+                    $this->persistCreatedBatchOutsideCycleTransaction($createdBatchState, $dolParentProduct);
+                }
+                return false;
+            }
+            // Re-review 8 : à profondeur > 0 (production : toujours imbriquée dans importProducts()/importProductsManual()), ce commit n'est qu'un
+            // décrément : les ids écrits par saveKnownModuleMediaIds() appartiennent à la transaction englobante, qu'un rollback externe (exception
+            // après la boucle d'images : filtre de collections, résumé, commit) emporterait avec eux. La photo est donc empilée aussi sur un cycle
+            // RÉUSSI et drainée après la transaction englobante ; la fusion monotone la rend sans effet si l'écriture a été commitée.
+            if ($createdBatchState !== null && $this->getDbTransactionDepth() > 0) {
+                $createdBatchState['succeeded'] = (bool) $creationFullySuccessful;
+                $this->persistCreatedBatchOutsideCycleTransaction($createdBatchState, $dolParentProduct, true);
+            }
+            $createdBatchState = null;
             $this->log("ImportProducts::syncProductAllImages - Image synchronization completed for product: " . $dolParentProduct->ref, LOG_INFO);
             return true;
-        } catch (Exception $e) {
-            $this->db->rollback();
+        } catch (\Throwable $e) {
+            // Re-review 6 (M1) : \Throwable et non Exception. Un TypeError/Error PHP 8 après productCreateMedia traversait ce catch : aucune
+            // persistance de secours (médias créés inconnus, plafond contourné) et profondeur de transaction désalignée (le rollback de
+            // l'appelant la passait de 2 à 1 sans ROLLBACK réel, drainage refusé, transaction laissée ouverte, persistances déjà empilées perdues).
+            // Re-review 7 (F1) : ce premier rollback n'a lieu que si NOTRE begin() est encore ouvert. Après un commit interne réussi (puis exception),
+            // il décrémenterait la profondeur de l'APPELANT : sa transaction serait refermée sous ses pieds.
+            if ($this->getDbTransactionDepth() > $transactionDepthBeforeBegin) {
+                try {
+                    $this->db->rollback();
+                } catch (\Throwable $rollbackError) {
+                    // un rollback qui lève ne doit pas sauter la persistance de secours ni les compteurs ci-dessous
+                }
+            }
+            // Rééquilibrage GARANTI : si un begin() imbriqué (ou un rollback qui lève) a laissé des niveaux ouverts, on les referme jusqu'à la
+            // profondeur d'entrée ; borné par la profondeur elle-même (jamais de boucle infinie sur une base qui ne décrémente pas).
+            for ($guard = 0; $guard < 10 && $this->getDbTransactionDepth() > $transactionDepthBeforeBegin; $guard++) {
+                try {
+                    $this->db->rollback();
+                } catch (\Throwable $rebalanceError) {
+                    break;
+                }
+            }
             $this->log("ImportProducts::syncProductAllImages - Error syncing product images: " . $e->getMessage(), LOG_ERR);
+            // Re-review 4 (HIGH A) : les médias déjà créés par Shopify sont connus du module même si le cycle est interrompu : persistés ici,
+            // APRÈS le rollback, avec creation_attempts + 1 (le plafond de création ne peut plus être contourné par une exception).
+            if ($createdBatchState !== null) {
+                $this->persistCreatedBatchOutsideCycleTransaction($createdBatchState, $dolParentProduct);
+            }
             if ($reachedImageUploadPhase) {
                 $this->log("ImportProducts::syncProductAllImages - ÉCHEC de création des médias pour le produit "
                     . $dolParentProduct->ref . " (Exception après le snapshot) : anciens médias Shopify PRÉSERVÉS"
@@ -12612,47 +19071,6 @@ class ImportProducts extends CommonObject
     }
 
     /**
-     * Delete ALL existing images of a Shopify product.
-     *
-     * ⚠️ CONSERVÉE pour compatibilité mais N'EST PLUS APPELÉE par syncProductAllImages() depuis
-     * la Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : elle listait ET
-     * supprimait la TOTALITÉ des médias, y compris un surplus non apparié (ajout manuel, vidéo),
-     * et le faisait AVANT toute création de remplaçant — exactement la fenêtre destructive visée
-     * par cette story. syncProductAllImages() calcule désormais lui-même la liste EXACTE à
-     * supprimer (les anciens médias effectivement remplacés, jamais plus) via
-     * deleteSpecificProductMedia() ci-dessous, uniquement APRÈS vérification de la création.
-     *
-     * @param string $shopifyProductId Shopify product ID
-     * @return bool Success status
-     */
-    private function deleteExistingProductImages($shopifyProductId)
-    {
-        $this->log("Starting deletion of existing images for product: " . $shopifyProductId, LOG_DEBUG);
-
-        // 1. Retrieve all existing images (with pagination)
-        // 2.6.9 : lecture FIABLE (null sur erreur), pour ne pas confondre une erreur Shopify avec « aucune image ».
-        $shopifyImages = $this->shopifyApi->getProductImagesChecked($shopifyProductId);
-        if ($shopifyImages === null) {
-            $this->log("Existing images of product " . $shopifyProductId . " unreadable: nothing deleted", LOG_WARNING);
-            return false;
-        }
-
-        if (empty($shopifyImages)) {
-            $this->log("No existing images found for product: " . $shopifyProductId, LOG_INFO);
-            return true;
-        }
-
-        $this->log("Found " . count($shopifyImages) . " existing images for product: " . $shopifyProductId, LOG_INFO);
-
-        $imagesIds = [];
-        foreach ($shopifyImages as $image) {
-            $imagesIds[] = $image->id;
-        }
-
-        return $this->deleteSpecificProductMedia($imagesIds, $shopifyProductId)['success'];
-    }
-
-    /**
      * Delete an EXPLICIT, pre-computed set of media IDs for a Shopify product, in batches.
      *
      * Story apparier-les-images-une-a-une-au-lieu-de-tout-detruire (AC1) : extrait de l'ancien
@@ -12674,6 +19092,24 @@ class ImportProducts extends CommonObject
     {
         if (empty($mediaIds)) {
             return array('success' => true, 'deletedIds' => [], 'errorCount' => 0);
+        }
+
+        // Story variante-image-restauration-echouee-sans-image (P7) : RELECTURE juste avant la suppression (une seule, avant le premier lot) : un candidat encore lié
+        // à UNE variante (n'importe lequel de ses médias) n'est jamais supprimé ; lecture impossible = rien supprimé. Réduit la course (cron, API manuelle, marchand)
+        // sans la supprimer : un lien posé entre cette relecture et productDeleteMedia reste possible (TOCTOU), d'où la garde amont (`hold`) conservée.
+        $linkedCandidates = $this->selectCandidatesLinkedToVariants($mediaIds, $shopifyProductId);
+        $skippedLinkedCount = count($linkedCandidates);
+        if ($skippedLinkedCount > 0) {
+            // Review R1 : LOG_INFO (et non WARNING à chaque cycle). Un candidat encore lié à une variante n'est JAMAIS supprimé, y compris un média FAILED encore
+            // lié (il n'affiche rien mais la variante en dépend : le supprimer la laisserait sans média) ; il reste dans les médias gardés (`media_pending_delete`)
+            // et devient VISIBLE par le LOG_WARNING borné de deletePendingStaleMedia() après VARIANT_MEDIA_PENDING_MAX_CYCLES cycles. Une lecture impossible
+            // est signalée en WARNING par selectCandidatesLinkedToVariants().
+            $this->log("ImportProducts::deleteSpecificProductMedia - produit Shopify " . $shopifyProductId . " : " . $skippedLinkedCount
+                . " média(s) encore lié(s) à une variante (ou lecture des variantes impossible) : suppression refusée, reprise au cycle suivant", LOG_INFO);
+            $mediaIds = array_values(array_diff($mediaIds, $linkedCandidates));
+            if (empty($mediaIds)) {
+                return array('success' => false, 'deletedIds' => [], 'errorCount' => $skippedLinkedCount);
+            }
         }
 
         $this->db->begin();
@@ -12730,7 +19166,7 @@ class ImportProducts extends CommonObject
                     if ($index < count($batches) - 1) {
                         usleep(500000); // 500ms
                     }
-                } catch (Exception $e) {
+                } catch (\Throwable $e) {
                     $this->log("Exception during deletion of batch " . ($index + 1) . ": " .
                         $e->getMessage(), LOG_ERR);
                     $errorCount++;
@@ -12742,11 +19178,12 @@ class ImportProducts extends CommonObject
 
             $this->db->commit();
             // If all deletions succeeded or no images were found
+            $errorCount += $skippedLinkedCount;
             return array('success' => ($errorCount == 0), 'deletedIds' => $deletedIds, 'errorCount' => $errorCount);
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->db->rollback();
             $this->log("Exception during deletion of images: " . $e->getMessage(), LOG_ERR);
-            return array('success' => false, 'deletedIds' => [], 'errorCount' => count($mediaIds));
+            return array('success' => false, 'deletedIds' => [], 'errorCount' => count($mediaIds) + $skippedLinkedCount);
         }
     }
 
@@ -13499,6 +19936,23 @@ class ImportProducts extends CommonObject
     }
 
     /**
+     * Synchronise le contenu d'UN produit demandé à la main (délégation pure à syncProduct() en mode manuel).
+     *
+     * Portage 2.6.11 (ADAPTE, hors liste du plan : seam de TEST) : en 2.7.0 cette méthode porte la redirection d'une déclinaison liée, exclue du portage ; ici elle ne fait
+     * que déléguer, SANS aucun changement de comportement. Elle permet aux tests de dev (ImageOrderPropagationTest) d'EXÉCUTER importProductsManual() (étape images, drainage
+     * des persistances de secours) sans la chaîne complète de syncProduct(), privée.
+     *
+     * @param object $parentProduct Produit Dolibarr parent
+     * @param array  $variants      Déclinaisons
+     * @return mixed Retour de syncProduct()
+     * @since 2.6.11
+     */
+    protected function syncProductForManualImport($parentProduct, array $variants)
+    {
+        return $this->syncProduct($parentProduct, $variants, '', true);
+    }
+
+    /**
      * Manual product synchronization with transaction handling and factorized logic
      *
      * @param array $productIds Array of product IDs to synchronize
@@ -13511,6 +19965,33 @@ class ImportProducts extends CommonObject
         $this->resetGoneCleanupRunState();
         // 2.6.9 : plafonds et état de réconciliation « variante - média » remis à zéro par passage.
         $this->resetVariantMediaCycleState();
+        // Review R2 (Edge R2-E9) : variantes dont l'id vient d'être (re)posé : propres au CYCLE (un objet réutilisé sur plusieurs cycles ne doit pas garder une variante « acquise » à jamais).
+        // Remis à zéro ICI et non dans resetVariantMediaCycleState() (méthode verbatim de dev-v2.7.0, que ses tests appellent après avoir posé la propriété).
+        $this->variantIdsAcquiredThisRun = array();
+        // Portage 2.6.11 (review R1, Edge E7) : les compteurs de REPORTS d'images sont ceux de CE passage (comme importProducts()) : un produit reporté (lecture tronquée, produit absent,
+        // budget de polling, lot en cours) n'est pas un renvoi réussi ; lus par forceFullImageResync() / doli2shopRunForceImageResyncAction() via $lastManualImagesDeferred.
+        $this->imagesDeferredPartialReadCount = 0;
+        $this->imagesDeferredPartialReadRefs = [];
+        $this->imagesProductMissingCount = 0;
+        $this->imagesProductMissingRefs = [];
+        $this->imagesPartialReadStuckCount = 0;
+        $this->imagesPartialReadStuckRefs = [];
+        $this->imagesPartialReadBlockedCount = 0;
+        $this->imagesStateWriteStuckCount = 0;
+        $this->imagesStateWriteStuckManualCount = 0;
+        $this->imagesStateWriteStuckRefs = [];
+        $this->imagesStateWriteRetriedCount = 0;
+        $this->imagesStateWriteRetriedRefs = [];
+        $this->imagesDeferredForBudgetCount = 0;
+        $this->imagesDeferredForBudgetRefs = [];
+        $this->imagesDeferredInFlightCount = 0;
+        $this->imagesDeferredInFlightRefs = [];
+        $this->lastManualImagesDeferred = 0;
+        $this->lastManualImagesBlocked = 0;
+        $this->lastManualImagesBlockedManual = 0;
+        $this->lastManualImagesStateRetried = 0;
+        // Re-review 6 (M2) : file de persistances de secours vidée AVANT la transaction de ce cycle (drainée si possible, sinon jetée).
+        $this->settleDeferredCreatedBatchPersistsAtCycleStart();
         // Task 2.5 : vider le cache d'images en début de cycle batch
         // (évite contamination inter-produits si la même instance est réutilisée)
         $this->clearImagesCache();
@@ -13548,7 +20029,7 @@ class ImportProducts extends CommonObject
                 $this->log("Found " . count($variants) . " variants for product " . $parentProduct->ref, LOG_DEBUG);
                 
                 // Synchronize the product (parent + variants)
-                $syncResult = $this->syncProduct($parentProduct, $variants, '', true);
+                $syncResult = $this->syncProductForManualImport($parentProduct, $variants);
                 if ($syncResult) {
                     $numSynced++;
                     $this->log("Successfully synchronized product: " . $parentProduct->ref, LOG_INFO);
@@ -13586,7 +20067,8 @@ class ImportProducts extends CommonObject
                             $this->syncProductAllImages($parentProductData['product']);
                         }
                         $this->log("Images synchronized for product: " . $parentProductData['product']->ref, LOG_DEBUG);
-                    } catch (Exception $e) {
+                    } catch (\Throwable $e) {
+                        // Re-review 6 (M1) : \Throwable (TypeError/Error PHP 8 compris), cohérent avec le catch de syncProductAllImages().
                         $this->log("Error syncing images for product " . $parentProductData['product']->ref . ": " . $e->getMessage(), LOG_ERR);
                         // Continue with next product instead of failing entire image sync
                     }
@@ -13595,6 +20077,8 @@ class ImportProducts extends CommonObject
                 $this->log("Image synchronization is disabled. Skipping all product images.", LOG_INFO);
             }
 
+            $this->refreshManualImagesDeferred();
+
             // Batch update collections with all pending product assignments (v2.0.33)
             // This was missing in manual sync but present in CRON sync (line 356-360)
             if (!empty($this->pendingCollectionAssignments)) {
@@ -13602,22 +20086,33 @@ class ImportProducts extends CommonObject
                 $this->batchUpdateCollections();
             }
 
-            // Commit transaction if we reach here
-            $this->db->commit();
+            // Commit transaction if we reach here. R5 (Edge E4 / Gap L1) : retour LU ; refusé = exception, le catch fait le ROLLBACK et abandonne les remises à zéro du compteur d'échecs.
+            if ($this->db->commit() <= 0) {
+                throw new \RuntimeException('COMMIT de l\'import manuel refusé par la base de données');
+            }
+            $this->markImageStateResetsCommitted();
             $this->log("Manual import transaction committed successfully", LOG_INFO);
             // 2.6.3 : nettoyages de mapping « produit Shopify supprimé » empilés pendant la transaction, exécutés maintenant
             // (profondeur 0 : le DELETE a sa propre transaction, jamais imbriquée dans celle-ci).
             $this->drainDeferredGoneCleanups();
+            // Re-review 5 (M2) : médias créés par un cycle d'images interrompu, persistés maintenant que la transaction englobante est close.
+            $this->drainDeferredCreatedBatchPersists();
             // 2.6.9 : etat de reconciliation ecrit apres le commit, hors transaction.
             $this->persistVariantMediaState();
             
         } catch (\Throwable $e) {
+            // Review R3 (Edge R3-E4) : le constat des images reportées / bloquées survit à toute sortie par exception (avant le rollback, qui pourrait lui-même lever).
+            $this->refreshManualImagesDeferred();
             // Rollback transaction on any error
             $this->db->rollback();
+            // Review R4 : remises à zéro du compteur d'échecs d'écriture d'état de la transaction annulée abandonnées (les échecs comptés restent, écrits par persistVariantMediaState()).
+            $this->discardImageStateResetsOfRolledBackCycle();
             $this->log("Exception during manual import, transaction rolled back: " . $e->getMessage(), LOG_ERR);
             $this->error = "Exception during manual synchronization: " . $e->getMessage();
             // 2.6.3 : demandes empilées avant l'échec exécutées quand même (le produit est confirmé supprimé côté Shopify).
             $this->drainDeferredGoneCleanups();
+            // Re-review 5 (M2) : le rollback externe ne doit PAS emporter la persistance des médias déjà créés chez Shopify.
+            $this->drainDeferredCreatedBatchPersists();
             // 2.6.9 : écrit aussi après un rollback.
             $this->persistVariantMediaState();
             return -1;
@@ -14835,7 +21330,7 @@ class ImportProducts extends CommonObject
      *                  Shopify (renvoi force) ; true/null = inconnu ou presente (on se fie a la memoire)
      * @return bool Success status
      * @since 2.0.33
-     * @version     2.6.9
+     * @version     2.6.10
      */
     private function uploadCategoryImageToCollection($collectionId, $categoryId, $categoryLabel, $shopifyCollectionHasImage = null)
     {

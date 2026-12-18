@@ -17,7 +17,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.11
  * @since       2.6.5
  * @link        https://doli2shop.ptitetete.org
  */
@@ -40,6 +40,9 @@ class ExpeditionAdoption
 
     /** Début de la ligne de marqueur écrite à l'adoption. */
     const NOTE_PREFIX_ADOPTED = '[Doli2Shop] Adopted manual shipment for Shopify fulfillment';
+
+    /** Marqueur de quarantaine d'un brouillon jugé incohérent (2.6.11) : jamais validé ni adopté par le module. */
+    const NOTE_MARKER_INCONSISTENT = '[Doli2Shop] INCOHERENT - ne pas valider';
 
     /** Marqueur d'appartenance à un fulfillment (suivi de l'identifiant). */
     const MARKER = 'fulfillment_id=';
@@ -477,7 +480,9 @@ class ExpeditionAdoption
     {
         $ids = array();
         foreach ($linked as $row) {
-            if (in_array((int) $row['status'], array(0, 1, 2), true) && !self::noteIsClaimed($row['note_private']) && empty($row['foreign'])) {
+            // 2.6.11 : un brouillon mis en quarantaine (marqueur INCOHERENT) n'est jamais adoptable, donc jamais validé par ce chemin
+            if (in_array((int) $row['status'], array(0, 1, 2), true) && !self::noteIsClaimed($row['note_private']) && empty($row['foreign'])
+                && strpos((string) $row['note_private'], self::NOTE_MARKER_INCONSISTENT) === false) {
                 $ids[] = (int) $row['id'];
             }
         }

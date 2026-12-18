@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.1.8
  * @link        https://doli2shop.ptitetete.org
  */
@@ -198,6 +198,55 @@ class OrderWebhookHandler
     protected function createSyncFlowPolicy()
     {
         return new SyncFlowPolicy($this->db);
+    }
+
+    /**
+     * Boutique courante pour les réglages par boutique : [rowid, boutique par défaut ?] (rowid 0 = chemin historique).
+     *
+     * @return array{0:int,1:bool}
+     * @since  2.6.14
+     */
+    private function currentStoreScope(): array
+    {
+        $storeId = (int) ($this->currentStore->rowid ?? 0);
+        $isDefault = ($storeId <= 0) || !empty($this->currentStore->is_default);
+        return array($storeId, $isDefault);
+    }
+
+    /**
+     * Réglages par boutique (fabrique protégée, surchargeable en test).
+     *
+     * @return StoreSettings
+     * @since  2.6.14
+     */
+    protected function createStoreSettings()
+    {
+        require_once dirname(__FILE__) . '/../../class/storesettings.class.php';
+        return new StoreSettings($this->db);
+    }
+
+    /**
+     * Tags d'exclusion des commandes de la boutique courante (2.6.14, D6 : secondaire sans repli global).
+     *
+     * @return string[]
+     * @since  2.6.14
+     */
+    private function getCurrentStoreOrderExcludedTags(): array
+    {
+        list($storeId, $isDefault) = $this->currentStoreScope();
+        return doli2shopGetOrderExcludedTags(($storeId > 0 && !$isDefault) ? $this->createStoreSettings() : null, $storeId, $isDefault);
+    }
+
+    /**
+     * Recopie des tags Shopify en note privée activée pour la boutique courante (2.6.14, AC24) ?
+     *
+     * @return bool
+     * @since  2.6.14
+     */
+    private function isOrderTagsToPrivateNoteEnabled(): bool
+    {
+        list($storeId, $isDefault) = $this->currentStoreScope();
+        return doli2shopOrderTagsToPrivateNoteEnabled(($storeId > 0 && !$isDefault) ? $this->createStoreSettings() : null, $storeId, $isDefault);
     }
 
     /**
@@ -595,6 +644,12 @@ class OrderWebhookHandler
                     $this->lastActionResult = 'skipped';
                     $this->log("handleOrderCreate - Order Shopify #" . $shopifyOrderId
                         . " NOT imported: order reception disabled", LOG_INFO);
+                } elseif ($orderManager->lastSkipReason === ShopifyOrderManager::SKIP_REASON_EXCLUDED_BY_TAG) {
+                    // 2.6.14 (commandes-tag-shopify-exclusion-import, AC6) : tag d'exclusion de la boutique sur la commande
+                    // RELUE chez Shopify : acquitté, badge dédié, jamais un échec (16 caractères : tient dans varchar(20)).
+                    $this->lastActionResult = 'skipped_excluded';
+                    $this->log("handleOrderCreate - Order Shopify #" . $shopifyOrderId
+                        . " NOT imported: excluded by tag", LOG_INFO);
                 } elseif ($orderManager->lastSkipReason === 'unpaid') {
                     $this->lastActionResult = 'skipped_unpaid';
                     $this->log("handleOrderCreate - Order Shopify #" . $shopifyOrderId
@@ -671,9 +726,11 @@ class OrderWebhookHandler
      * @param  array         $data                Corps du webhook (non fiable)
      * @param  bool          $forceReadback       Relecture forcée
      * @param  bool          $shippingFlowAllowed Flux d'expédition Shopify -> Dolibarr autorisé pour la boutique
+     * @param  bool          $tagsToPrivateNote   2.6.14 (AC24) : recopie des tags en note privée activée (sinon les tags du corps
+     *                                            ne déclenchent plus de relecture : ils ne seraient pas écrits)
      * @return bool
      */
-    public static function needsReadback($topic, $localOrder, array $data, $forceReadback = false, $shippingFlowAllowed = true)
+    public static function needsReadback($topic, $localOrder, array $data, $forceReadback = false, $shippingFlowAllowed = true, $tagsToPrivateNote = true)
     {
         switch ($topic) {
             case 'orders/paid':
@@ -690,7 +747,7 @@ class OrderWebhookHandler
                     return true;
                 }
                 return self::bodyNoteDiffersFromLocal($localOrder, $data)
-                    || self::bodyTagsNotYetRecorded($localOrder, $data)
+                    || ($tagsToPrivateNote && self::bodyTagsNotYetRecorded($localOrder, $data))
                     || self::needsFulfillmentReadback($localOrder, $data, false, $shippingFlowAllowed);
 
             case 'orders/fulfilled':
@@ -753,6 +810,25 @@ class OrderWebhookHandler
         // 2.6.3 : `note_public` est écrite NEUTRALISÉE ; la comparer à la note brute du corps la réécrirait à chaque
         // `orders/updated` (donc une relecture et une écriture inutiles).
         return isset($data['note']) && $localOrder->note_public !== self::neutralizeOrderNote($data['note']);
+    }
+
+    /**
+     * 2.6.14 (commandes-tag-shopify-exclusion-import, D11) : tag d'exclusion porté par le CORPS d'un `orders/fulfilled` /
+     * `orders/partially_fulfilled` sur une commande INCONNUE (fonction PURE de décision). Le corps ne sert qu'à NE PAS créer
+     * d'erreur pour une commande que le module n'importe pas : aucune valeur n'en est écrite ; un corps faux masque au pire
+     * l'erreur d'une commande jamais importée.
+     *
+     * @param  array    $data         Corps du webhook (non fiable ; `tags` : chaîne séparée par des virgules)
+     * @param  string[] $excludedTags Tags d'exclusion de la boutique
+     * @return string|null            Tag d'exclusion correspondant, null sinon (liste vide : null sans lire le corps)
+     * @since  2.6.14
+     */
+    public static function bodyExclusionTagOfUnknownOrder(array $data, array $excludedTags)
+    {
+        if (empty($excludedTags)) {
+            return null;
+        }
+        return doli2shopOrderTagsMatchExclusion($data['tags'] ?? null, $excludedTags);
     }
 
     /**
@@ -1364,8 +1440,11 @@ class OrderWebhookHandler
             return $refundOutcome;
         }
 
+        // 2.6.14 (AC24) : réglage de recopie des tags en note privée, lu une fois (sert aussi à la décision de relecture).
+        $tagsToPrivateNote = $this->isOrderTagsToPrivateNoteEnabled();
+
         // Relecture PARESSEUSE : aucun appel Shopify si rien ne serait écrit (note, tags, suivi déjà identiques).
-        if (!self::needsReadback('orders/updated', $order, is_array($data) ? $data : array(), $this->forceReadback, $shippingAllowed)) {
+        if (!self::needsReadback('orders/updated', $order, is_array($data) ? $data : array(), $this->forceReadback, $shippingAllowed, $tagsToPrivateNote)) {
             $this->log("handleOrderUpdated - No changes detected for order ID=" . $dolibarrOrderId . " (no read-back needed)", LOG_INFO);
             return 1;
         }
@@ -1387,8 +1466,9 @@ class OrderWebhookHandler
             $updated = true;
         }
 
-        // Mettre à jour les tags dans note_private (valeur RELUE, NEUTRALISÉE 2.6.3)
-        $neutralizedTags = self::neutralizeOrderTags($state['tags']);
+        // Mettre à jour les tags dans note_private (valeur RELUE, NEUTRALISÉE 2.6.3) ; 2.6.14 (AC24) : sauf si la recopie des
+        // tags en note privée est désactivée pour la boutique (réglage ORDER_TAGS_TO_PRIVATE_NOTE, activé par défaut).
+        $neutralizedTags = $tagsToPrivateNote ? self::neutralizeOrderTags($state['tags']) : array();
         if (!empty($neutralizedTags)) {
             $tagLine = '[Shopify tags: ' . implode(', ', $neutralizedTags) . ']';
 
@@ -1686,8 +1766,18 @@ class OrderWebhookHandler
         $dolibarrOrderId = $this->findDolibarrOrderId($shopifyOrderId);
 
         if (!$dolibarrOrderId) {
-            $this->log("handleOrderFulfilled - No Dolibarr order found for Shopify order " . $shopifyOrderId . ", marked as error (polling may catch later)", LOG_WARNING);
             $this->lastObjectType = 'commande';
+            // 2.6.14 (commandes-tag-shopify-exclusion-import, D11/AC16) : commande inconnue dont le CORPS porte un tag d'exclusion
+            // de la boutique : jamais importée par le module, l'expédition n'a rien à suivre. Le corps ne sert ici qu'à NE PAS
+            // créer d'erreur (aucune écriture, aucune relecture) ; sans tag correspondant, comportement inchangé (-1).
+            $excludedTag = self::bodyExclusionTagOfUnknownOrder(is_array($data) ? $data : array(), $this->getCurrentStoreOrderExcludedTags());
+            if ($excludedTag !== null) {
+                $this->lastActionResult = 'skipped_excluded';
+                $this->log("handleOrderFulfilled - Unknown Shopify order " . $shopifyOrderId . " carries exclusion tag \""
+                    . doli2shopNeutralizeForLog($excludedTag, 100) . "\": not imported by design, skipped", LOG_INFO);
+                return 1;
+            }
+            $this->log("handleOrderFulfilled - No Dolibarr order found for Shopify order " . $shopifyOrderId . ", marked as error (polling may catch later)", LOG_WARNING);
             return -1;
         }
 

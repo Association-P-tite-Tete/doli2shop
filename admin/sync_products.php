@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.0.22
  * @link        https://doli2shop.ptitetete.org
  */
@@ -84,7 +84,7 @@ $defaultCategoryId = isset($config->dolibarr_procate) ? (int) $config->dolibarr_
 // ajax/search_products.php — avant cette story, cet écran filtrait "catégorie exacte" (cp.fk_categorie
 // = $defaultCategoryId), plus restrictif que le CRON qui traite l'arbre : un produit rangé dans une
 // sous-catégorie était invisible ici ("aucun produit à synchroniser") tout en étant déjà poussé par
-// le CRON — symptôme confirmé sur données de production (dossier client, 23/08/2026).
+// le CRON — symptôme confirmé sur données de production (dossier d'un client, 23/08/2026).
 // CRITICAL 1 (code review 63-19) : ce calcul tournait auparavant SANS aucun try/catch, AVANT
 // llxHeader() — une catégorie cyclique dans fk_parent (corruption/migration/saisie manuelle)
 // faisait dépasser `cte_max_recursion_depth` côté MySQL 8+, et l'exception résultante rendait

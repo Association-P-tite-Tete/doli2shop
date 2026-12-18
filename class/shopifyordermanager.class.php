@@ -9,7 +9,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category    class
- * @version     2.6.9
+ * @version     2.6.13
  * @since       2.0.0
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert .steinbacher@xivtech.de>
@@ -47,6 +47,8 @@ require_once dirname(__FILE__) . '/customerlinkrepository.class.php'; // Story 6
 require_once dirname(__FILE__) . '/orderimportfailure.class.php';      // 2.6.3 : commandes en échec d'import (raison, tentatives, état)
 require_once dirname(__FILE__) . '/syncflowpolicy.class.php';          // 2.6.3 : réglage « recevoir les commandes » (tous les chemins d'import)
 require_once dirname(__FILE__) . '/expeditionadoption.class.php';      // 2.6.5 : reprise d'une expédition créée à la main par le fulfillment Shopify
+require_once dirname(__FILE__) . '/expeditiondraftguard.class.php';     // 2.6.11 : relecture des lignes, quarantaine d'un brouillon incohérent, marqueur de refus
+require_once dirname(__FILE__) . '/coretransactionguard.class.php';     // 2.6.13 : transaction restée ouverte par un valid() refusé (cœurs 18/23)
 
 /**
  * 68-14a (2.6.3) : l'utilisateur de traitement des webhooks est inutilisable (inexistant, désactivé, externe, autre entité).
@@ -122,6 +124,52 @@ class ShopifyOrderManager
      * 2.6.3 : valeur de $lastSkipReason quand la réception des commandes est désactivée.
      */
     public const SKIP_REASON_ORDER_IMPORT_DISABLED = 'order_import_disabled';
+
+    /**
+     * 2.6.14 (story commandes-tag-shopify-exclusion-import) : valeur de $lastSkipReason quand la commande porte un tag
+     * d'exclusion de la boutique. Refus posé AVANT la création du tiers ; jamais un échec (famille SKIP_REASONS des échecs).
+     */
+    public const SKIP_REASON_EXCLUDED_BY_TAG = 'excluded_by_tag';
+
+    /**
+     * 2.6.14 : commandes écartées par tag lors du dernier catchupMissingOrders() (hors du tableau retourné, dont les clés
+     * sont figées) : filtre de la liste, plus les refus de la porte du point unique (défense en profondeur).
+     *
+     * @var int
+     */
+    public $lastExcludedByTagCount = 0;
+
+    /**
+     * 2.6.14 : numéros (#1234, ou identifiant à défaut) des commandes écartées par tag au dernier catchupMissingOrders(),
+     * 20 au plus (journal de passage et sortie du cron).
+     *
+     * @var string[]
+     */
+    public $lastExcludedByTagOrders = array();
+
+    /**
+     * 2.6.14 (correctif de review 2e passe, Edge L1) : ids des commandes déjà comptées écartées par tag dans la passe (une commande
+     * vue par la fenêtre puis reprise par le lot de relance n'est comptée et citée qu'une fois).
+     *
+     * @var array<string,bool>
+     */
+    private $lastExcludedByTagIds = array();
+
+    /**
+     * 2.6.14 (correctifs de review 3e passe, Blind M1) : borne dure de lecture (10 x maxChecked) atteinte au dernier
+     * catchupMissingOrders() : nombre de commandes lues à l'arrêt, 0 sinon. Dit en sortie du cron (les commandes situées au-delà
+     * attendent une passe suivante, retard possible de plusieurs jours : story rattrapage-commandes-exclues-par-tag-cout-de-lecture).
+     *
+     * @var int
+     */
+    public $lastHardReadLimitReached = 0;
+
+    /**
+     * 2.6.14 : tag d'exclusion (tel que configuré) qui a écarté la commande du dernier processSingleOrderFromWebhook(), null sinon.
+     *
+     * @var string|null
+     */
+    private $lastExclusionMatchedTag = null;
 
     /**
      * Rattrapage des contacts d'adresse : âge (jours) à partir duquel une commande introuvable chez Shopify est signalée
@@ -2415,6 +2463,32 @@ class ShopifyOrderManager
     }
 
     /**
+     * Pré-contrôle de la réparation des expéditions de kits (2.6.12) : un entrepôt de stock est-il résolu pour cette commande ? (Sans entrepôt, une
+     * expédition recréée ne décrémenterait RIEN alors que la suppression de la faussée a remis le stock.) Lecture seule.
+     *
+     * @param  Commande|null $order Commande
+     * @return bool
+     * @since  2.6.12
+     */
+    public function canResolveStockWarehouse($order = null)
+    {
+        return (int) $this->resolveWarehouseIdForStock($order) > 0;
+    }
+
+    /**
+     * 2.6.13 : entrepôt de stock de la recréation (même résolution que la création d'expédition) : prédiction du décrément d'une expédition
+     * recréée avant toute suppression (contrôle de stock de la réparation des kits).
+     *
+     * @param  Commande|null $order Commande
+     * @return int Entrepôt (0 : aucun résolu)
+     * @since  2.6.13
+     */
+    public function stockWarehouseOf($order = null)
+    {
+        return (int) $this->resolveWarehouseIdForStock($order);
+    }
+
+    /**
      * Résout l'entrepôt à passer à Facture::validate() pour le mouvement de stock.
      *
      * Dolibarr ne décrémente le stock sur validation de facture (STOCK_CALCULATE_ON_BILL)
@@ -3116,6 +3190,15 @@ class ShopifyOrderManager
      */
     public $lastExpeditionOutcome = 'skipped';
 
+    /** @var string 2.6.13 : message du cœur au dernier `valid()` refusé par validateAndCloseShipment() ('' : aucun) ; jamais perdu (la raison du registre le porte) */
+    public $lastValidationError = '';
+
+    /** @var string 2.6.13 : message du cœur à la dernière clôture d'expédition refusée par validateAndCloseShipment() ('' : aucune) */
+    public $lastCloseError = '';
+
+    /** @var bool Vrai si la DERNIÈRE relecture des lignes d'une expédition créée a été impossible (aucune mémorisation de refus dans ce cas) */
+    private $lastReadbackUnreadable = false;
+
     /**
      * Délai d'attente (secondes) du verrou `doli2shop_expedition_order_<id>` ; propriété protégée pour que le test de
      * concurrence à deux connexions réelles puisse le raccourcir.
@@ -3156,11 +3239,15 @@ class ShopifyOrderManager
      * @param  bool|null $linesFromFulfillment True : the expedition carries the lines of the fulfillment ; false : all the
      *                                         order lines ; null (default) : same as $isPartial. With several active
      *                                         fulfillments each one carries ITS lines, never the whole order.
+     * @param  bool      $repairMode           2.6.12 : mode RÉPARATION des expéditions de kits faussées (défaut false = comportement
+     *                                         inchangé pour le cron et les webhooks) : saute la création de facture et le classement
+     *                                         « facturée » de postExpeditionActions() (la réparation n'écrit jamais une facture) ;
+     *                                         la clôture de la commande est conservée.
      * @return int                             Expedition ID (>0), 0 (skipped), or negative on error
      * @since  2.2.0
-     * @version     2.6.9
+     * @version     2.6.14
      */
-    public function createExpeditionFromFulfillment($order, $fulfillmentData, $user, $isPartial = false, $linesFromFulfillment = null)
+    public function createExpeditionFromFulfillment($order, $fulfillmentData, $user, $isPartial = false, $linesFromFulfillment = null, $repairMode = false)
     {
         global $conf;
 
@@ -3268,6 +3355,16 @@ class ShopifyOrderManager
                     . (!empty($trackingNumber) ? ' (tracking ' . $trackingNumber . ')' : ''),
                 $this->getStoreId() > 0 ? $this->getStoreId() : null
             );
+            return 0;
+        }
+
+        // 2.6.11 : un refus déjà constaté pour CE fulfillment (lignes écrites par le cœur différentes du plan) n'est plus rejoué : ni réouverture
+        // de la commande, ni création / suppression à chaque passage du CRON ou nouvel essai du webhook. Visible dans le journal d'actions.
+        $draftGuard = new ExpeditionDraftGuard($this->db, $this->entity);
+        $refusalConst = ExpeditionDraftGuard::refusalConstName($order->id, $fulfillmentId, $trackingNumber);
+        if ($draftGuard->hasRefusal($refusalConst)) {
+            $this->log("createExpeditionFromFulfillment - Expedition of order #" . $order->id . " (fulfillment "
+                . ($fulfillmentId !== '' ? $fulfillmentId : '(no id)') . ") was refused earlier (inconsistent lines): not retried automatically (constant " . $refusalConst . ")", LOG_INFO);
             return 0;
         }
 
@@ -3384,29 +3481,20 @@ class ShopifyOrderManager
                 $this->log("createExpeditionFromFulfillment - fulfillment without identifier: no manual expedition adoption for order #" . $order->id, LOG_DEBUG);
             }
 
-            // Création du RESTE à expédier : plafond par ligne (commandé - remboursé - déjà couvert par les expéditions non annulées, brouillons compris)
-            $remainingPlan = $this->computeRemainingToShip($order, true);
-            if ($remainingPlan === null) {
+            // Création du RESTE à expédier : plafond par ligne (commandé - remboursé - déjà couvert par les expéditions non annulées, brouillons
+            // compris). 2.6.12 : le plan est calculé par previewExpeditionPlan(), UNE seule définition partagée avec la réparation des
+            // expéditions de kits faussées (le plan que le code écrit est celui que la détection reconstruit).
+            $plan = $this->previewExpeditionPlan(
+                $order, $fulfillmentData, $isPartial, $linesFromFulfillment, array(), null, array('lines' => $expedition->lines, 'unresolved' => $unresolvedLines)
+            );
+            if ($plan === null) {
                 $this->errors[] = "Could not read the quantities already covered by the expeditions of order #" . $order->id;
                 $this->log("createExpeditionFromFulfillment - Cannot read the expeditions of order #" . $order->id . " (loadExpeditions failed), no expedition created", LOG_ERR);
                 return -1;
             }
-            $productLineCounts = array();
-            foreach ($order->lines as $candidateOrderLine) {
-                $candidateProduct = isset($candidateOrderLine->fk_product) ? (int) $candidateOrderLine->fk_product : 0;
-                if ($candidateProduct > 0) {
-                    $productLineCounts[$candidateProduct] = (isset($productLineCounts[$candidateProduct]) ? $productLineCounts[$candidateProduct] : 0) + 1;
-                }
-            }
-            $hasProductOnSeveralLines = !empty($productLineCounts) && max($productLineCounts) > 1;
-            if ($hasProductOnSeveralLines && $useFulfillmentLines && isset($fulfillmentData['line_items']) && is_array($fulfillmentData['line_items'])) {
-                // 2.6.5 (Edge M1) : la quantité d'un produit présent sur plusieurs lignes de commande est RÉPARTIE sur le reste de chaque
-                // ligne (première d'abord) ; reconstruction sur le reste réel (expéditions non annulées retranchées).
-                $expedition->lines = array();
-                // LOW-3 : le décompte des lignes sans produit vient de la dernière construction (celle qui fait foi)
-                $unresolvedLines = (int) $this->buildPartialExpeditionLines($expedition, $order, $fulfillmentData['line_items'], $warehouseId, $remainingPlan['remaining']);
-            }
-            $linesWereCapped = $this->capExpeditionLinesToRemaining($expedition, $order, $remainingPlan);
+            $expedition->lines = $plan['lines'];
+            $unresolvedLines = (int) $plan['unresolved'];
+            $linesWereCapped = (bool) $plan['capped'];
             if (empty($expedition->lines) || count($expedition->lines) == 0) {
                 $fulfillmentLabel = $fulfillmentId !== '' ? $fulfillmentId : '(no id)';
                 if (!empty($unmatchedManualIds)) {
@@ -3504,6 +3592,29 @@ class ShopifyOrderManager
             $this->log("createExpeditionFromFulfillment - Building expedition with " . $lineCount . " lines, total qty=" . $totalQty
                 . ($useFulfillmentLines ? " (fulfillment lines)" : " (full)") . " for order #" . $order->id, LOG_DEBUG);
 
+            // 2.6.11 : jamais de ligne sans `fk_elementdet` envoyée au cœur (regroupement des kits sous une clé nulle : quantités
+            // reportées sur la première ligne, stock décrémenté sur les mauvais produits)
+            $badLineKey = $this->findExpeditionLineWithoutElementDet($expedition->lines);
+            if ($badLineKey !== null) {
+                $this->errors[] = "Expedition lines of order #" . $order->id . " refused: line " . $badLineKey . " has no fk_elementdet";
+                $this->log("createExpeditionFromFulfillment - Refused to create the expedition of order #" . $order->id
+                    . " (fulfillment " . ($fulfillmentId !== '' ? $fulfillmentId : '(no id)') . ") : line #" . $badLineKey
+                    . " has no fk_elementdet (order line id), the core would regroup the lines under a null key", LOG_ERR);
+                return -1;
+            }
+            // Plan = lignes que le CŒUR écrira (même règle que Expedition::create() : ligne de service ignorée sauf STOCK_SUPPORTS_SERVICES /
+            // SHIPMENT_SUPPORTS_SERVICES), sinon un service rattaché à un produit ferait diverger toute commande qui le porte
+            $writtenLines = array();
+            $stockSupportsServices = !empty(getDolGlobalString('STOCK_SUPPORTS_SERVICES'));
+            $shipmentSupportsServices = !empty(getDolGlobalString('SHIPMENT_SUPPORTS_SERVICES'));
+            foreach ($expedition->lines as $plannedLine) {
+                if (ExpeditionDraftGuard::coreWritesLine($plannedLine, $stockSupportsServices, $shipmentSupportsServices)) {
+                    $writtenLines[] = $plannedLine;
+                }
+            }
+            $plannedByOrderLine = ExpeditionAdoption::foldLineQuantities($writtenLines);
+            $orderStatusBeforeCreate = isset($order->statut) ? (int) $order->statut : 0;
+
             // 2.6.5 (M2) : la commande clôturée n'est rouverte qu'ICI, juste avant la première écriture qui l'exige.
             if (!$this->reopenClosedOrderIfNeeded($order, $user, $orderWasReopened)) {
                 return 0;
@@ -3529,6 +3640,21 @@ class ShopifyOrderManager
                 return -1;
             }
 
+            // 2.6.11 : relecture des lignes écrites par le cœur AVANT toute validation (aucun mouvement de stock tant qu'elles divergent).
+            // Relecture impossible = REFUS aussi : on ne valide pas ce qu'on ne peut pas vérifier.
+            // Refus MÉMORISÉ seulement pour une divergence CONSTATÉE et un fulfillment identifié ; relecture impossible : brouillon retiré, ERR,
+            // -1, rien de mémorisé (nouvel essai au passage suivant).
+            $this->lastReadbackUnreadable = false;
+            $divergence = $this->describeCreatedLinesDivergence($expeditionId, $plannedByOrderLine);
+            if ($divergence !== '') {
+                $memorizeRefusal = !$this->lastReadbackUnreadable && $fulfillmentId !== '';
+                $this->refuseInconsistentExpedition($expeditionId, $order, $divergence, $fulfillmentId, $refusalConst, $orderStatusBeforeCreate, $memorizeRefusal);
+                if ($orderWasReopened) {
+                    $this->reCloseReopenedOrder($order, $user);
+                }
+                return -1;
+            }
+
             // Validate then close the expedition (this decrements stock if stock management is active)
             $this->validateAndCloseShipment($expedition, $user, $order, $expeditionId, false);
 
@@ -3541,7 +3667,7 @@ class ShopifyOrderManager
             // POST-ACTIONS : Facturation + Clôture commande
             // Non-bloquant : l'expédition est créée, les post-actions sont best-effort
             // ================================================================
-            $this->postExpeditionActions($order, $user, $isPartial);
+            $this->postExpeditionActions($order, $user, $isPartial, $repairMode);
 
             return $expeditionId;
 
@@ -3693,6 +3819,107 @@ class ShopifyOrderManager
     }
 
     /**
+     * Quantité déjà couverte par les expéditions NON ANNULÉES de la commande (brouillons compris), par ligne de commande, SANS les
+     * expéditions écartées. Même lecture que `Commande::loadExpeditions(0)` du cœur (statut >= 0, lignes rattachées à une ligne de la commande).
+     *
+     * @param  Commande $order                 Commande
+     * @param  int[]    $excludeExpeditionIds  Expéditions écartées
+     * @return array<int,float>|null null si la lecture échoue
+     * @since  2.6.12
+     */
+    private function loadShippedQuantitiesByLine($order, array $excludeExpeditionIds)
+    {
+        $adoption = new ExpeditionAdoption($this->db, (int) $this->entity);
+        $column = $adoption->detectLineColumn();
+        if (empty($column)) {
+            return null;
+        }
+        $exclude = array();
+        foreach ($excludeExpeditionIds as $excludedId) {
+            if ((int) $excludedId > 0) {
+                $exclude[] = (int) $excludedId;
+            }
+        }
+        $sql = "SELECT ed." . $column . " AS order_line_id, SUM(ed.qty) AS shipped_qty FROM " . MAIN_DB_PREFIX . "expedition e"
+            . " INNER JOIN " . MAIN_DB_PREFIX . "expeditiondet ed ON ed.fk_expedition = e.rowid"
+            . " INNER JOIN " . MAIN_DB_PREFIX . "commandedet cd ON cd.rowid = ed." . $column
+            . " WHERE cd.fk_commande = " . ((int) $order->id) . " AND e.fk_statut >= 0"
+            . (!empty($exclude) ? " AND e.rowid NOT IN (" . implode(',', $exclude) . ")" : "")
+            . " GROUP BY ed." . $column;
+        $resql = $this->db->query($sql);
+        if (!$resql) {
+            $this->log("loadShippedQuantitiesByLine - SQL error: " . $this->db->lasterror(), LOG_ERR);
+            return null;
+        }
+        $shipped = array();
+        while ($obj = $this->db->fetch_object($resql)) {
+            $shipped[(int) $obj->order_line_id] = (float) $obj->shipped_qty;
+        }
+        $this->db->free($resql);
+        return $shipped;
+    }
+
+    /**
+     * PLAN d'une expédition pour un fulfillment : les lignes que le module envoie au cœur, plafonnées au reste à expédier. SANS effet de bord
+     * (ni validation de commande brouillon, ni adoption, ni réouverture, ni verrou, ni écriture) : c'est la définition UNIQUE du plan, appelée
+     * par createExpeditionFromFulfillment() (après l'adoption) ET par la détection des expéditions de kits faussées (KitExpeditionRepair).
+     *
+     * @param  Commande   $order                 Commande avec lignes chargées
+     * @param  array      $fulfillmentData       Fulfillment Shopify (format REST-like : line_items, id, suivi)
+     * @param  bool       $isPartial             Fulfillment partiel
+     * @param  bool|null  $linesFromFulfillment  true : lignes du fulfillment ; false : toutes les lignes de la commande ; null : comme $isPartial
+     * @param  int[]      $excludeExpeditionIds  Expéditions écartées de la couverture (la détection écarte l'expédition examinée)
+     * @param  array|null $extraCovered          Quantité par ligne de commande ajoutée à la couverture (plans corrigés des expéditions précédentes)
+     * @param  array|null $prebuilt              array('lines' => lignes déjà construites, 'unresolved' => int) : la création a déjà construit les lignes
+     *                                           (pour la recherche d'adoption) et ne les reconstruit pas ; null : construites ici
+     * @return array{lines:array,capped:bool,unresolved:int,warehouseId:int}|null null si les expéditions de la commande ne se lisent pas
+     * @since  2.6.12
+     */
+    public function previewExpeditionPlan($order, array $fulfillmentData, $isPartial, $linesFromFulfillment, array $excludeExpeditionIds = array(), $extraCovered = null, $prebuilt = null)
+    {
+        if (empty($order->lines) || count($order->lines) == 0) {
+            $order->fetch_lines();
+        }
+        $fulfillmentData = doli2shopNeutralizeFulfillmentTracking($fulfillmentData);
+        $warehouseId = $this->resolveWarehouseIdForStock($order);
+        $holder = new \stdClass(); // simple porteur de lignes : jamais d'Expedition du cœur instanciée pour un plan
+        $holder->lines = array();
+        $useFulfillmentLines = ($linesFromFulfillment === null) ? (bool) $isPartial : (bool) $linesFromFulfillment;
+        $unresolvedLines = 0;
+        if (is_array($prebuilt)) {
+            $holder->lines = $prebuilt['lines'];
+            $unresolvedLines = (int) $prebuilt['unresolved'];
+        } elseif ($useFulfillmentLines && isset($fulfillmentData['line_items']) && is_array($fulfillmentData['line_items'])) {
+            $capacityPlan = $this->computeRemainingToShip($order, false);
+            $unresolvedLines = (int) $this->buildPartialExpeditionLines($holder, $order, $fulfillmentData['line_items'], $warehouseId, $capacityPlan['remaining']);
+        } else {
+            $this->buildFullExpeditionLines($holder, $order, $warehouseId);
+        }
+
+        $remainingPlan = $this->computeRemainingToShip($order, true, null, $excludeExpeditionIds, $extraCovered);
+        if ($remainingPlan === null) {
+            return null;
+        }
+        $productLineCounts = array();
+        foreach ($order->lines as $candidateOrderLine) {
+            $candidateProduct = isset($candidateOrderLine->fk_product) ? (int) $candidateOrderLine->fk_product : 0;
+            if ($candidateProduct > 0) {
+                $productLineCounts[$candidateProduct] = (isset($productLineCounts[$candidateProduct]) ? $productLineCounts[$candidateProduct] : 0) + 1;
+            }
+        }
+        $hasProductOnSeveralLines = !empty($productLineCounts) && max($productLineCounts) > 1;
+        if ($hasProductOnSeveralLines && $useFulfillmentLines && isset($fulfillmentData['line_items']) && is_array($fulfillmentData['line_items'])) {
+            // 2.6.5 (Edge M1) : la quantité d'un produit présent sur plusieurs lignes de commande est RÉPARTIE sur le reste de chaque
+            // ligne (première d'abord) ; reconstruction sur le reste réel (expéditions non annulées retranchées).
+            $holder->lines = array();
+            // LOW-3 : le décompte des lignes sans produit vient de la dernière construction (celle qui fait foi)
+            $unresolvedLines = (int) $this->buildPartialExpeditionLines($holder, $order, $fulfillmentData['line_items'], $warehouseId, $remainingPlan['remaining']);
+        }
+        $capped = $this->capExpeditionLinesToRemaining($holder, $order, $remainingPlan);
+        return array('lines' => $holder->lines, 'capped' => (bool) $capped, 'unresolved' => $unresolvedLines, 'warehouseId' => (int) $warehouseId);
+    }
+
+    /**
      * Reste à expédier par ligne : commandé - remboursé (règle 2.6.3) - déjà couvert. Lignes physiques ; les lignes libres
      * (type 0 sans produit : remises globales, articles non reliés) sont plafonnées elles aussi mais ne comptent pas comme
      * « physiques » (une expédition qui ne porterait qu'elles n'est jamais créée).
@@ -3702,13 +3929,27 @@ class ShopifyOrderManager
      *                                   false : reste = commandé - remboursé
      * @param  array|null $coveredForRefunds Quantité couverte par ligne qui borne le remboursé retranché (voir computeRefundAdjustedQuantities) ;
      *                                   null : les expéditions lues (si $subtractShipped), sinon aucune
+     * @param  int[]      $excludeExpeditionIds 2.6.12 : expéditions écartées de la couverture (réparation)
+     * @param  array|null $extraCovered 2.6.12 : quantité ajoutée à la couverture, par ligne de commande (plans corrigés des expéditions précédentes)
      * @return array{remaining:array<int,float>,physical:int[],shipped:array<int,float>}|null null si la lecture des expéditions échoue
      * @since  2.6.5
      */
-    private function computeRemainingToShip($order, $subtractShipped, $coveredForRefunds = null)
+    private function computeRemainingToShip($order, $subtractShipped, $coveredForRefunds = null, array $excludeExpeditionIds = array(), $extraCovered = null)
     {
         $shipped = array();
-        if ($subtractShipped && is_object($order) && method_exists($order, 'loadExpeditions')) {
+        if ($subtractShipped && (!empty($excludeExpeditionIds) || is_array($extraCovered))) {
+            // 2.6.12 : couverture calculée SANS certaines expéditions (réparation : l'expédition fausse ne se retranche pas elle-même), plus
+            // la quantité des plans corrigés des expéditions précédentes ($extraCovered)
+            $shipped = $this->loadShippedQuantitiesByLine($order, $excludeExpeditionIds);
+            if ($shipped === null) {
+                return null;
+            }
+            if (is_array($extraCovered)) {
+                foreach ($extraCovered as $lineKey => $qty) {
+                    $shipped[(int) $lineKey] = (isset($shipped[(int) $lineKey]) ? $shipped[(int) $lineKey] : 0.0) + (float) $qty;
+                }
+            }
+        } elseif ($subtractShipped && is_object($order) && method_exists($order, 'loadExpeditions')) {
             $loaded = $order->loadExpeditions(0);
             if ($loaded !== null && $loaded < 0) {
                 return null;
@@ -3915,6 +4156,28 @@ class ShopifyOrderManager
                 . " : ligne(s) sans entrepôt (le cœur décidera du mouvement de stock)", LOG_WARNING);
         }
 
+        // 2.6.11 : un brouillon qui va être VALIDÉ (donc mouvement de stock) repasse le même contrôle de cohérence que la Phase 2 du CRON,
+        // AVANT toute écriture, y compris la réouverture d'une commande close (lecture seule). Doute : aucune adoption ni validation, aucune écriture sur l'expédition, signalé une seule fois au journal.
+        if ($statusBefore === 0) {
+            $adoptionInconsistency = $this->describeAdoptableDraftInconsistency((int) $expeditionId, (int) $order->id);
+            if ($adoptionInconsistency !== '') {
+                $this->errors[] = "Manual draft expedition #" . $expeditionId . " of order #" . $order->id . " not adopted: its lines look inconsistent with the order (" . $adoptionInconsistency . ")";
+                $this->log("createExpeditionFromFulfillment - manual draft expedition #" . $expeditionId . " of order #" . $order->id
+                    . " NOT adopted nor validated: its lines look inconsistent with the order (" . $adoptionInconsistency . "). Nothing was modified: check it manually", LOG_ERR);
+                ActionLogger::logOnce(
+                    $this->db,
+                    $this->entity,
+                    ActionLogger::TYPE_EXPEDITION_REFUSED,
+                    'shipping',
+                    (int) $expeditionId,
+                    ActionLogger::RESULT_ERROR,
+                    'Brouillon d\'expédition #' . ((int) $expeditionId) . ' non adopté (commande #' . ((int) $order->id) . ') : lignes incohérentes avec la commande (' . $adoptionInconsistency . '). Rien n\'a été modifié : à vérifier, puis valider ou supprimer à la main.',
+                    $this->getStoreId() > 0 ? $this->getStoreId() : null
+                );
+                return -1;
+            }
+        }
+
         // Statut 0 ou 1 : valid()/setClosed() vont avoir lieu, la commande close est rouverte ICI ; statut 2 : en-tête seulement.
         if ($statusBefore !== 2 && !$this->reopenClosedOrderIfNeeded($order, $user, $orderWasReopened)) {
             return -2;
@@ -4009,6 +4272,8 @@ class ShopifyOrderManager
      */
     private function validateAndCloseShipment($expedition, $user, $order, $expeditionId, $skipValidate)
     {
+        $this->lastValidationError = '';
+        $this->lastCloseError = '';
         $validResult = 0;
         $expeditionCheck = null;
         if (!$skipValidate) {
@@ -4016,8 +4281,13 @@ class ShopifyOrderManager
             // 2.6.3 : décision du droit par l'exécuteur unique (`shipment_validate`) ; la fermeture ENVELOPPE le bloc existant tel quel
             // (1er appel, FIX B de re-fetch, retry notrigger=1) : une seule pose et une seule restauration.
             $coreRun = doli2shopRunCoreOperation($user, 'shipment_validate', function () use (&$expedition, &$expeditionCheck, &$validResult, $user, $expeditionId) {
+                $levelBefore = CoreTransactionGuard::level($this->db);
                 $validResult = $expedition->valid($user);
                 if ($validResult < 0) {
+                    // 2.6.13 : les cœurs 18/23 laissent la transaction OUVERTE sur un refus de stock (`return -2;` sans rollback) : elle est refermée
+                    // AVANT la relecture, sinon le statut 1 encore visible dans ce processus passerait pour « validation aboutie » (puis tout serait annulé)
+                    $this->lastValidationError = (string) ($expedition->error ?: implode('; ', (array) $expedition->errors));
+                    CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, $validResult);
                     // FIX B: après un valid() en échec, re-fetch depuis la base pour connaître l'état réel.
                     // valid() peut avoir partiellement abouti (statut en base >= 1) sans retourner >= 0
                     // (ex. conflit trigger tiers). Ne pas re-valider dans ce cas → continuer vers setClosed().
@@ -4035,8 +4305,11 @@ class ShopifyOrderManager
                         // Statut 0 en base : retry sur l'objet re-fetché avec notrigger=1
                         $this->log("createExpeditionFromFulfillment - Expedition #" . $expeditionId
                             . " still statut=0 in DB — retrying valid(notrigger=1)", LOG_WARNING);
+                        $retryLevel = CoreTransactionGuard::level($this->db);
                         $validResult = $expeditionCheck->valid($user, 1);  // notrigger=1 (Expedition::valid signature: $user, $notrigger)
                         if ($validResult < 0) {
+                            $this->lastValidationError = (string) ($expeditionCheck->error ?: implode('; ', (array) $expeditionCheck->errors) ?: $this->lastValidationError);
+                            CoreTransactionGuard::settleAfterCall($this->db, $retryLevel, $validResult);
                             $this->log("createExpeditionFromFulfillment - Expedition #" . $expeditionId
                                 . " validation failed even with notrigger=1: "
                                 . ($expeditionCheck->error ?: 'Unknown') . " — left as draft, will be retried by catchup cron (Phase 2)", LOG_WARNING);
@@ -4050,6 +4323,7 @@ class ShopifyOrderManager
             }, 'ShopifyOrderManager::createExpeditionFromFulfillment', array($this, 'logCoreOperation'));
             if (!$coreRun['performed']) {
                 // Non exécuté : code distinct de « < 0 » ET de « >= 0 » (setClosed() ne s'exécute JAMAIS sur un brouillon)
+                $this->lastValidationError = 'valid() not called: ' . (string) $coreRun['abstainReason'];
                 $this->logCoreOperationAbstention($coreRun, 'shipment_validate', 'createExpeditionFromFulfillment');
                 $this->log("createExpeditionFromFulfillment - Expedition #" . $expeditionId
                     . " left as draft (no valid() call, no setClosed()) — non-blocking", LOG_WARNING);
@@ -4066,7 +4340,13 @@ class ShopifyOrderManager
         // 2.6.3 : sur les cœurs 18/23, setClosed() appelle Commande::cloture() avec `global $user` (droit de clôture de commande) :
         // exécuteur `shipment_close` (décision et pose sur $GLOBALS['user']) ; l'expédition est close dans tous les cas.
         $closeRun = doli2shopRunCoreOperation($user, 'shipment_close', function () use ($expedition) {
-            return $expedition->setClosed();
+            $levelBefore = CoreTransactionGuard::level($this->db);
+            $closeCallResult = $expedition->setClosed();
+            if ($closeCallResult < 0) {
+                $this->lastCloseError = (string) ($expedition->error ?: implode('; ', (array) $expedition->errors));
+            }
+            CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, $closeCallResult); // 2.6.13 : transaction restée ouverte par un refus de clôture
+            return $closeCallResult;
         }, 'ShopifyOrderManager::createExpeditionFromFulfillment', array($this, 'logCoreOperation'));
         $closeResult = $closeRun['performed'] ? $closeRun['result'] : 0;
         if ($closeResult < 0) {
@@ -4080,6 +4360,53 @@ class ShopifyOrderManager
     }
 
     /**
+     * 2.6.13 : reprise de la réparation des kits sur une expédition recréée restée en BROUILLON (stock insuffisant à ce moment-là) ou validée non
+     * close (règle de stock à la clôture). PASSE PAR validateAndCloseShipment() (UN seul exécuteur de `valid()` et de `setClosed()` dans ce fichier) :
+     * `valid()` d'un brouillon ; relecture du statut EN BASE ; `setClosed()` seulement si le statut est >= 1 (jamais sur un brouillon : le cœur 24
+     * valide d'abord, IGNORE le refus de ce `valid()` et ferme quand même la COMMANDE, `expedition.class.php` 24 `:2956`). Garde de transaction
+     * (cœurs 18/23). Ni facture ni notification : l'APPELANT suspend le module Workflow et le module Notification (CoreSideEffectSuspension).
+     *
+     * @param  int  $expeditionId Expédition recréée
+     * @param  User $user         Utilisateur
+     * @return array{status:int,message:string} status : statut EN BASE après la reprise (-9 : illisible) ; message : message du cœur au refus ('' : aucun)
+     * @since  2.6.13
+     */
+    public function resumeRecreatedShipment($expeditionId, $user)
+    {
+        $expeditionId = (int) $expeditionId;
+        $expedition = new Expedition($this->db);
+        if ($expedition->fetch($expeditionId) <= 0) {
+            return array('status' => -9, 'message' => 'shipment not readable');
+        }
+        $status = $this->readExpeditionStatus($expeditionId);
+        if ($status !== 0 && $status !== 1) {
+            return array('status' => $status, 'message' => '');
+        }
+        $order = new Commande($this->db);
+        $originId = (int) ($expedition->origin_id ?? 0);
+        if ($originId > 0) {
+            $order->fetch($originId);
+        }
+        $this->validateAndCloseShipment($expedition, $user, $order, $expeditionId, $status === 1);
+        return array('status' => $this->readExpeditionStatus($expeditionId), 'message' => trim($this->lastValidationError . ' ' . $this->lastCloseError));
+    }
+
+    /**
+     * @param  int $expeditionId Expédition
+     * @return int Statut EN BASE (-9 : lecture impossible ou expédition absente)
+     * @since  2.6.13
+     */
+    private function readExpeditionStatus($expeditionId)
+    {
+        $resql = $this->db->query("SELECT fk_statut FROM " . MAIN_DB_PREFIX . "expedition WHERE rowid = " . ((int) $expeditionId));
+        $obj = $resql ? $this->db->fetch_object($resql) : null;
+        if ($resql) {
+            $this->db->free($resql);
+        }
+        return $obj ? (int) $obj->fk_statut : -9;
+    }
+
+    /**
      * Post-expedition actions: create invoice + close order if fully shipped.
      *
      * Non-blocking: failures are logged but do not affect the expedition result.
@@ -4088,16 +4415,17 @@ class ShopifyOrderManager
      * @param  Commande $order     The Dolibarr order
      * @param  User     $user      Dolibarr user
      * @param  bool     $isPartial Whether this was a partial fulfillment
+     * @param  bool     $repairMode 2.6.12 : réparation des expéditions de kits faussées : ni facture créée ni commande classée facturée
      * @return void
      * @since  2.2.0
      */
-    private function postExpeditionActions($order, $user, $isPartial)
+    private function postExpeditionActions($order, $user, $isPartial, $repairMode = false)
     {
         global $conf;
 
         try {
             // 1) Auto-create invoice if not already exists and setting enabled (Story 2.2 + 12.1)
-            if ($this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)) {
+            if (!$repairMode && $this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)) {
                 $invoiceResult = $this->createInvoiceFromOrder($order, $user);
                 if ($invoiceResult > 0) {
                     $this->log("postExpeditionActions - Invoice #" . $invoiceResult
@@ -4112,7 +4440,7 @@ class ShopifyOrderManager
             }
 
             // 2) Classify order as billed if invoice exists
-            if ($this->storeSettings->getInt($this->getStoreId(), 'AUTO_CLASSIFY_BILLED', 1)) {
+            if (!$repairMode && $this->storeSettings->getInt($this->getStoreId(), 'AUTO_CLASSIFY_BILLED', 1)) {
                 $this->classifyOrderBilledIfInvoiced($order, $user);
             }
 
@@ -4124,7 +4452,7 @@ class ShopifyOrderManager
             // Note: Expedition::setClosed() peut déjà fermer la commande en interne,
             // la tentative est idempotente (skip si déjà clôturée). Logique centralisée
             // dans attemptAutoCloseOrder() — partagée avec le flux orders/paid (Story 38.1).
-            $this->attemptAutoCloseOrder($order, $user, 'orders/fulfilled');
+            $this->attemptAutoCloseOrder($order, $user, 'orders/fulfilled', $repairMode);
         } catch (\Throwable $e) {
             $this->log("postExpeditionActions - Exception for order #" . $order->id
                 . ": " . $e->getMessage(), LOG_WARNING);
@@ -4145,10 +4473,11 @@ class ShopifyOrderManager
      * @param  Commande $order          Commande Dolibarr (re-fetch pour un état frais)
      * @param  User     $user           Utilisateur Dolibarr
      * @param  string   $triggerContext Contexte déclencheur pour les logs (ex. topic webhook)
+     * @param  bool     $repairMode     2.6.12 : réparation des expéditions de kits : clôture SANS trigger (`ORDER_CLOSE` : le module Workflow du cœur créerait une facture)
      * @return int  >0 = clôturée, 0 = non tentée/skip, <0 = échec cloture()
      * @since  2.3.0
      */
-    private function attemptAutoCloseOrder($order, $user, $triggerContext = '')
+    private function attemptAutoCloseOrder($order, $user, $triggerContext = '', $repairMode = false)
     {
         $ctx = ($triggerContext !== '') ? ' (triggered by ' . $triggerContext . ')' : '';
 
@@ -4175,8 +4504,8 @@ class ShopifyOrderManager
         }
 
         // 2.6.3 : droit de clôture décidé par l'exécuteur unique (`commande->order_advance->close` sous permissions avancées)
-        $closeRun = doli2shopRunCoreOperation($user, 'order_close', function () use ($order, $user) {
-            return $order->cloture($user);
+        $closeRun = doli2shopRunCoreOperation($user, 'order_close', function () use ($order, $user, $repairMode) {
+            return $repairMode ? $order->cloture($user, 1) : $order->cloture($user);
         }, 'ShopifyOrderManager::attemptAutoCloseOrder', array($this, 'logCoreOperation'));
         if (!$closeRun['performed']) {
             $this->logCoreOperationAbstention($closeRun, 'order_close', 'attemptAutoCloseOrder');
@@ -4475,6 +4804,28 @@ class ShopifyOrderManager
                     }
                 }
             }
+            if (empty($matchedOrderLines) && $shopifySku !== '' && $shopifySku !== null) {
+                // 2.6.13 : l'essai 2 de findDolibarrProductFromShopifyIds() (product_id) rend tout produit mappé sans variante, qui peut n'être AUCUNE
+                // ligne de la commande (variante supprimée chez Shopify) ; la fonction ne tente alors jamais le SKU. Repli : le SKU, seulement quand le
+                // produit déjà résolu ne tombe sur aucune ligne ; variante et produit restent prioritaires quand ils tombent sur une ligne.
+                // R1 : seulement quand le produit est introuvable OU absent de la commande (aucune ligne ci-dessus), jamais quand variante ou produit
+                // tombent sur une ligne (comportement de la 2.6.12 inchangé) ; un SKU AMBIGU (plusieurs produits de même référence visibles) n'est pas résolu
+                $skuProductId = $this->findUniqueDolibarrProductBySku($shopifySku);
+                if ($skuProductId > 0 && $skuProductId !== (int) $dolibarrProductId) {
+                    foreach ($order->lines as $orderLine) {
+                        if ($orderLine->fk_product == $skuProductId) {
+                            $matchedOrderLines[] = $orderLine;
+                            $dolibarrProductId = $skuProductId;
+                            if ($capacity === null) {
+                                break;
+                            }
+                        }
+                    }
+                    if (!empty($matchedOrderLines)) {
+                        $this->log("buildPartialExpeditionLines - fulfillment line matched by SKU fallback (variant/product ids resolved to a product absent from the order): product #" . $skuProductId, LOG_WARNING);
+                    }
+                }
+            }
 
             if (!empty($matchedOrderLines)) {
                 $matchedOrderLine = $matchedOrderLines[0];
@@ -4521,6 +4872,227 @@ class ShopifyOrderManager
     }
 
     /**
+     * Première ligne d'expédition à créer SANS `fk_elementdet` > 0 (ou dont `fk_elementdet` diffère de `origin_line_id`).
+     *
+     * @param  array $lines Lignes (ExpeditionLigne) à envoyer au cœur
+     * @return int|null     Rang de la ligne fautive, null si toutes sont conformes
+     * @since  2.6.11
+     */
+    private function findExpeditionLineWithoutElementDet(array $lines)
+    {
+        foreach ($lines as $index => $line) {
+            $elementDet = isset($line->fk_elementdet) ? (int) $line->fk_elementdet : 0;
+            $originLine = isset($line->origin_line_id) ? (int) $line->origin_line_id : 0;
+            if ($elementDet <= 0 || $elementDet !== $originLine) {
+                return (int) $index;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Quantités écrites par le cœur pour une expédition, par ligne de commande (`expeditiondet`, lignes rattachées à une ligne de
+     * commande : les lignes des composants d'un kit n'en portent pas). Surchargeable par les tests (relecture simulée).
+     *
+     * @param  int $expeditionId Expédition créée
+     * @return array<int,float>|null Quantité par ligne de commande ; null si la lecture échoue
+     * @since  2.6.11
+     */
+    protected function readCreatedExpeditionLines($expeditionId)
+    {
+        $guard = new ExpeditionDraftGuard($this->db, $this->entity);
+        return $guard->readLineQuantities($expeditionId);
+    }
+
+    /**
+     * Refus d'une expédition dont les lignes divergent (ou ne se relisent pas) : jamais de validation, donc aucun mouvement de stock.
+     * Supprime le brouillon (SQL complet) ; si la suppression échoue, le MET EN QUARANTAINE (marqueur ajouté à la note, rien d'autre
+     * modifié : ni validé ni adopté par le module). Divergence constatée avec identifiant de fulfillment (`$memorizeRefusal`) : mémorise
+     * le refus (plus de nouvel essai automatique) et l'écrit dans le journal d'actions, ce DERNIER seulement si la mémorisation a réussi.
+     *
+     * @param  int    $expeditionId            Brouillon créé par ce processus
+     * @param  object $order                   Commande
+     * @param  string $divergence              Écart constaté
+     * @param  string $fulfillmentId           Identifiant du fulfillment ('' si illisible)
+     * @param  string $refusalConst            Constante du marqueur de refus
+     * @param  int    $orderStatusBeforeCreate Statut de la commande avant create()
+     * @param  bool   $memorizeRefusal         true : divergence constatée ET fulfillment identifié
+     * @return void
+     * @since  2.6.11
+     */
+    private function refuseInconsistentExpedition($expeditionId, $order, $divergence, $fulfillmentId, $refusalConst, $orderStatusBeforeCreate, $memorizeRefusal = true)
+    {
+        $guard = new ExpeditionDraftGuard($this->db, $this->entity);
+        $fulfillmentLabel = $fulfillmentId !== '' ? $fulfillmentId : '(no id)';
+        $this->errors[] = "Expedition " . $expeditionId . " of order #" . $order->id . " refused: the lines written by the core differ from the plan (" . $divergence . ")";
+        $this->log("createExpeditionFromFulfillment - Expedition " . $expeditionId . " of order #" . $order->id
+            . " (fulfillment " . $fulfillmentLabel . ") : lines written by the core differ from the plan ("
+            . $divergence . "), no validation, no stock movement", LOG_ERR);
+        if ($this->deleteDraftExpeditionRows($expeditionId, (int) $order->id, $orderStatusBeforeCreate)) {
+            $this->log("createExpeditionFromFulfillment - Inconsistent expedition " . $expeditionId . " deleted", LOG_ERR);
+        } else {
+            $quarantined = $guard->quarantineDraft($expeditionId);
+            $this->log("createExpeditionFromFulfillment - Could not delete the inconsistent expedition " . $expeditionId . " : "
+                . ($quarantined ? "put in quarantine (marker added to the note, nothing else changed), the module will never validate nor adopt it; delete it manually"
+                    : "QUARANTINE FAILED TOO, delete it manually, the catch-up cron checks its lines before any validation"), LOG_ERR);
+        }
+        $orderLabel = isset($order->ref) ? $order->ref : '#' . $order->id;
+        $storeIdForLog = $this->getStoreId() > 0 ? $this->getStoreId() : null;
+        if (!$memorizeRefusal) {
+            $this->log("createExpeditionFromFulfillment - Refusal of order #" . $order->id . " (fulfillment " . $fulfillmentLabel
+                . ") NOT memorized (" . ($fulfillmentId === '' ? "no fulfillment id" : "lines unreadable") . "): the next pass will try again", LOG_WARNING);
+            // Visible au journal d'actions, une seule fois par commande et motif (message sans détail variable)
+            ActionLogger::logOnce(
+                $this->db,
+                $this->entity,
+                ActionLogger::TYPE_EXPEDITION_REFUSED,
+                'commande',
+                (int) $order->id,
+                ActionLogger::RESULT_ERROR,
+                'Expédition refusée pour la commande ' . $orderLabel . ' : '
+                    . ($fulfillmentId === '' ? 'lignes divergentes et fulfillment sans identifiant' : 'relecture des lignes écrites impossible')
+                    . '. Brouillon retiré, aucun stock modifié, nouvel essai au prochain passage : à vérifier (consulter le journal Dolibarr).',
+                $storeIdForLog
+            );
+            return;
+        }
+        // Le passage suivant s'arrête au marqueur (createExpeditionFromFulfillment), sous le verrou de la commande
+        if (!$guard->recordRefusal($refusalConst, 'order ' . (int) $order->id . ' fulfillment ' . $fulfillmentLabel)) {
+            $this->log("createExpeditionFromFulfillment - Refusal of order #" . $order->id . " (fulfillment " . $fulfillmentLabel
+                . ") could not be memorized: the next pass will try again", LOG_ERR);
+            ActionLogger::logOnce(
+                $this->db,
+                $this->entity,
+                ActionLogger::TYPE_EXPEDITION_REFUSED,
+                'commande',
+                (int) $order->id,
+                ActionLogger::RESULT_ERROR,
+                'Expédition refusée pour la commande ' . $orderLabel . ' : marqueur de refus non écrit. Brouillon retiré, aucun stock modifié, nouvel essai au prochain passage : à vérifier (consulter le journal Dolibarr).',
+                $storeIdForLog
+            );
+            return;
+        }
+        // Constante au DÉBUT du message : la limite de 500 caractères du journal ne doit jamais la tronquer
+        ActionLogger::log(
+            $this->db,
+            $this->entity,
+            ActionLogger::TYPE_EXPEDITION_REFUSED,
+            'commande',
+            (int) $order->id,
+            ActionLogger::RESULT_ERROR,
+            'Pour lever ce refus : supprimer la constante ' . $refusalConst . ' (Accueil > Configuration > Divers). Expédition refusée pour la commande '
+                . $orderLabel . ' (fulfillment ' . $fulfillmentLabel . ') : aucune expédition créée, stock inchangé, plus de nouvel essai automatique. Lignes écrites par Dolibarr'
+                . ' différentes du plan (' . $divergence . ').',
+            $storeIdForLog
+        );
+    }
+
+    /**
+     * Supprime par SQL (transaction) l'expédition BROUILLON que ce processus vient de créer et que la relecture a jugée fausse. Pas
+     * d'`Expedition::delete()` : sa signature diverge entre les cœurs 18 (`delete($notrigger)`) et 23/24 (`delete($user, ...)`), cf. la
+     * sentinelle de CoreMethodSignatureFixtureTest. Refuse toute expédition qui n'est pas un brouillon de l'entité courante (aucun
+     * mouvement de stock ne peut exister : rien n'a été validé) ; supprime aussi les extrafields des lignes et de l'en-tête, les contacts
+     * et les liens ; vérifie que le DELETE final a bien supprimé le brouillon. L'événement d'agenda créé par le trigger SHIPPING_CREATE
+     * d'un autre module reste (aucun trigger de suppression n'est joué). Remet la commande à « validée » si elle y était avant create().
+     *
+     * @param  int $expeditionId            Expédition créée par ce processus
+     * @param  int $orderId                 Commande source
+     * @param  int $orderStatusBeforeCreate Statut de la commande avant create() (1 = validée)
+     * @return bool true si l'expédition et ses lignes ont été supprimées
+     * @since  2.6.11
+     */
+    protected function deleteDraftExpeditionRows($expeditionId, $orderId = 0, $orderStatusBeforeCreate = 0)
+    {
+        global $conf;
+
+        $expeditionId = (int) $expeditionId;
+        $orderId = (int) $orderId;
+        if ($expeditionId <= 0) {
+            return false;
+        }
+        $prefix = MAIN_DB_PREFIX;
+        $lineIds = "SELECT rowid FROM " . $prefix . "expeditiondet WHERE fk_expedition = " . $expeditionId;
+        $this->db->begin();
+        $ok = true;
+        $draft = $this->db->query("SELECT rowid FROM " . $prefix . "expedition WHERE rowid = " . $expeditionId
+            . " AND fk_statut = 0 AND entity = " . ((int) $conf->entity));
+        if (!$draft || $this->db->num_rows($draft) !== 1) {
+            $ok = false;
+        }
+        if ($draft) {
+            $this->db->free($draft);
+        }
+        $statements = array(
+            "DELETE FROM " . $prefix . "expeditiondet_batch WHERE fk_expeditiondet IN (" . $lineIds . ")",
+            "DELETE FROM " . $prefix . "expeditiondet_extrafields WHERE fk_object IN (" . $lineIds . ")",
+            "DELETE FROM " . $prefix . "expeditiondet WHERE fk_expedition = " . $expeditionId,
+            "DELETE FROM " . $prefix . "element_contact WHERE element_id = " . $expeditionId
+                . " AND fk_c_type_contact IN (SELECT rowid FROM " . $prefix . "c_type_contact WHERE element = 'shipping')",
+            "DELETE FROM " . $prefix . "element_element WHERE (targettype = 'shipping' AND fk_target = " . $expeditionId . ") OR (sourcetype = 'shipping' AND fk_source = " . $expeditionId . ")",
+            "DELETE FROM " . $prefix . "expedition_extrafields WHERE fk_object = " . $expeditionId,
+        );
+        foreach ($statements as $statement) {
+            if ($ok && !$this->db->query($statement)) {
+                $this->log("deleteDraftExpeditionRows - SQL error: " . $this->db->lasterror(), LOG_ERR);
+                $ok = false;
+            }
+        }
+        if ($ok) {
+            $final = $this->db->query("DELETE FROM " . $prefix . "expedition WHERE rowid = " . $expeditionId . " AND fk_statut = 0 AND entity = " . ((int) $conf->entity));
+            if (!$final) {
+                $this->log("deleteDraftExpeditionRows - SQL error: " . $this->db->lasterror(), LOG_ERR);
+                $ok = false;
+            } elseif ((int) $this->db->affected_rows($final) !== 1) {
+                $this->log("deleteDraftExpeditionRows - expedition " . $expeditionId . " not deleted (no longer a draft of this entity?), rollback", LOG_ERR);
+                $ok = false;
+            }
+        }
+        if ($ok && $this->db->commit() > 0) {
+            if ($orderId > 0 && $orderStatusBeforeCreate === 1) {
+                // Même règle que Expedition::delete() du cœur : commande « expédition en cours » sans aucune expédition restante = « validée »
+                $this->db->query("UPDATE " . $prefix . "commande SET fk_statut = 1 WHERE rowid = " . $orderId . " AND fk_statut = 2 AND entity = " . ((int) $conf->entity)
+                    . " AND NOT EXISTS (SELECT 1 FROM " . $prefix . "element_element ee WHERE ee.sourcetype = 'commande' AND ee.fk_source = " . $orderId . " AND ee.targettype = 'shipping')");
+            }
+            return true;
+        }
+        $this->db->rollback();
+        return false;
+    }
+
+    /**
+     * Contrôle de cohérence d'un brouillon manuel qui va être adopté puis validé (même contrôle que la Phase 2 du CRON). Point d'appui des
+     * tests (surchargeable).
+     *
+     * @param  int $expeditionId Brouillon
+     * @param  int $orderId      Commande
+     * @return string '' si cohérent, sinon description de l'incohérence
+     * @since  2.6.11
+     */
+    protected function describeAdoptableDraftInconsistency($expeditionId, $orderId)
+    {
+        $guard = new ExpeditionDraftGuard($this->db, $this->entity);
+        return $guard->describeDraftInconsistency($expeditionId, $orderId);
+    }
+
+    /**
+     * Compare les lignes écrites par le cœur au plan (quantité par ligne de commande).
+     *
+     * @param  int   $expeditionId Expédition créée
+     * @param  array $planned      Plan : quantité par ligne de commande ({@see ExpeditionAdoption::foldLineQuantities()})
+     * @return string '' si identiques ; sinon description de l'écart (relecture impossible : REFUS, on ne valide pas ce qu'on ne peut pas vérifier)
+     * @since  2.6.11
+     */
+    protected function describeCreatedLinesDivergence($expeditionId, array $planned)
+    {
+        $written = $this->readCreatedExpeditionLines($expeditionId);
+        if ($written === null) {
+            $this->lastReadbackUnreadable = true;
+            $this->log("createExpeditionFromFulfillment - Expedition " . ((int) $expeditionId) . " : lines written by the core could not be read back, expedition refused", LOG_ERR);
+        }
+        return ExpeditionDraftGuard::describeDivergence($planned, $written);
+    }
+
+    /**
      * Create a single expedition line from an order line.
      *
      * @param  object $orderLine   The source order line
@@ -4536,6 +5108,11 @@ class ShopifyOrderManager
         $line->qty = $qty;
         $line->entrepot_id = $warehouseId;
         $line->origin_line_id = isset($orderLine->id) ? $orderLine->id : 0;
+        // 2.6.11 : le cœur 23/24 regroupe les lignes d'un KIT par `fk_elementdet` (Expedition::create()) ; sans lui, toutes les lignes
+        // partagent la clé nulle et la quantité cumulée atterrit sur la première ligne (comme Expedition::addline() : id de la ligne
+        // de commande, type 'order'). Sans effet sur le cœur 18 (qui lit `origin_line_id`).
+        $line->fk_elementdet = $line->origin_line_id;
+        $line->element_type = 'order';
         $line->rang = isset($orderLine->rang) ? $orderLine->rang : 0;
         return $line;
     }
@@ -4679,6 +5256,29 @@ class ShopifyOrderManager
         return $this->vatSourceCodeCache[$cacheKey];
     }
 
+    /**
+     * R1 : produit Dolibarr dont la référence est EXACTEMENT ce SKU, seulement s'il est unique parmi les produits visibles de l'entité.
+     *
+     * @param  string $sku SKU Shopify
+     * @return int Identifiant du produit ; 0 : aucun, ou plusieurs (ambigu : jamais deviné)
+     */
+    private function findUniqueDolibarrProductBySku($sku)
+    {
+        if ($sku === '' || $sku === null) {
+            return 0;
+        }
+        $resql = $this->db->query("SELECT rowid FROM " . MAIN_DB_PREFIX . "product WHERE ref = '" . $this->db->escape((string) $sku) . "' AND entity IN (" . getEntity('product') . ") LIMIT 2");
+        if (!$resql) {
+            return 0;
+        }
+        $ids = array();
+        while ($obj = $this->db->fetch_object($resql)) {
+            $ids[] = (int) $obj->rowid;
+        }
+        $this->db->free($resql);
+        return count($ids) === 1 ? $ids[0] : 0;
+    }
+
     public function findDolibarrProductFromShopifyIds($shopifyVariantId, $shopifyProductId, $shopifySku)
     {
         global $conf;
@@ -4705,7 +5305,10 @@ class ShopifyOrderManager
             $sql = "SELECT fk_product FROM " . MAIN_DB_PREFIX . "doli2shop_products";
             $sql .= " WHERE shopifyProductId = '" . $this->db->escape($shopifyProductId) . "'";
             $sql .= " AND (shopifyVariantId IS NULL OR shopifyVariantId = '')";
+            // 2.6.11 : une déclinaison dont l'id a été remis à NULL (variante retirée) n'est PAS un produit simple ; ligne la plus ancienne en premier (résultat déterministe).
+            $sql .= " AND (fk_product_parent IS NULL OR fk_product_parent = 0)";
             $sql .= " AND entity = " . ((int) $conf->entity);
+            $sql .= " ORDER BY id ASC";
 
             $resql = $this->db->query($sql);
             if ($resql && $this->db->num_rows($resql) > 0) {
@@ -6157,7 +6760,7 @@ class ShopifyOrderManager
      * @param string $shopifyStatus Statut fulfillment Shopify (FULFILLED, PARTIALLY_FULFILLED, UNFULFILLED, FULFILLMENT_NOT_REQUIRED...)
      * @return string Valeur locale dolOrderFulfillment
      * @since 2.0.0
-     * @version     2.6.9 Story 51-2 : ajout mapping FULFILLMENT_NOT_REQUIRED
+     * @version     2.6.14 Story 51-2 : ajout mapping FULFILLMENT_NOT_REQUIRED
      */
     private function mapFulfillmentStatus($shopifyStatus)
     {
@@ -7846,6 +8449,7 @@ class ShopifyOrderManager
     {
         $this->lastFailureReadError = false;
         $this->lastImportOrderName = '';
+        $this->lastExclusionMatchedTag = null;
 
         try {
             $result = $this->processSingleOrderFromWebhookCore($shopifyOrderId, $shopifyOrderData);
@@ -7856,10 +8460,96 @@ class ShopifyOrderManager
             throw $throwable;
         }
 
+        // 2.6.14 (AC10, correctif de review Acceptance L-1) : ligne INFO de la commande écartée par tag, écrite ICI pour porter le
+        // préfixe exact `ShopifyOrderManager::processSingleOrderFromWebhook - ` ; aucune donnée personnelle, tag neutralisé.
+        if ((int) $result === 0 && $this->lastSkipReason === self::SKIP_REASON_EXCLUDED_BY_TAG && $this->lastExclusionMatchedTag !== null) {
+            $this->log("Order " . doli2shopNeutralizeForLog((string) $shopifyOrderId, 50)
+                . " (" . doli2shopNeutralizeForLog($this->lastImportOrderName, 50) . ") NOT imported: excluded by tag \""
+                . doli2shopNeutralizeForLog($this->lastExclusionMatchedTag, 100) . "\" (storeId=" . $this->getStoreId() . ")", LOG_INFO);
+        }
+
         // 2.6.3 : POINT UNIQUE d'enregistrement et de résolution des échecs d'import, selon le retour (jamais bloquant).
         $this->recordImportOutcome((string) $shopifyOrderId, (int) $result);
 
         return $result;
+    }
+
+    /**
+     * Tags d'exclusion des commandes de la boutique courante (D6) : boutique par défaut = constante de l'ENTITÉ du
+     * gestionnaire (lue par la configuration chargée pour cette entité), secondaire = sa propre ligne, sans repli global.
+     *
+     * @return string[]
+     * @since  2.6.14
+     */
+    public function getOrderExcludedTags(): array
+    {
+        return $this->readOrderExcludedTags()['tags'];
+    }
+
+    /**
+     * Comme getOrderExcludedTags(), en disant si les réglages de la boutique ont pu être LUS (correctif de review Edge M1) :
+     * `readable` = false (erreur SQL des réglages d'une secondaire) ne vaut jamais « liste vide » pour un appelant qui décide
+     * d'un import (fail-closed, D3).
+     *
+     * @return array{tags: string[], readable: bool}
+     * @since  2.6.14
+     */
+    public function readOrderExcludedTags(): array
+    {
+        $defaultStoreRawValue = (is_object($this->config) && isset($this->config->order_excluded_tags)) ? (string) $this->config->order_excluded_tags : null;
+        $isDefaultStore = ($this->shopifyApi !== null) ? $this->shopifyApi->isDefaultStore() : true;
+        return doli2shopReadOrderExcludedTags($this->storeSettings, $this->getStoreId(), $isDefaultStore, $defaultStoreRawValue);
+    }
+
+    /**
+     * Porte des tags d'exclusion du point unique (D1 à D3) : null = la commande continue ; 0 = écartée par tag
+     * (lastSkipReason = excluded_by_tag, journal INFO sans donnée personnelle) ; -1 = liste non vide et tags illisibles
+     * (fail-closed : échec transitoire ouvert, jamais un import). Liste vide : null sans lire les tags (D2).
+     *
+     * @param  object $order          Nœud de la commande
+     * @param  string $shopifyOrderId Identifiant Shopify
+     * @return int|null
+     * @since  2.6.14
+     */
+    private function evaluateOrderExclusionByTag($order, string $shopifyOrderId): ?int
+    {
+        $this->lastExclusionMatchedTag = null;
+        $excluded = $this->readOrderExcludedTags();
+        if (!$excluded['readable']) {
+            // Correctif de review Edge M1 : réglages de la boutique illisibles (erreur SQL) = jamais « liste vide » : refus
+            // TRANSITOIRE (échec ouvert, relancé), jamais un import d'une commande peut-être exclue.
+            $this->lastFailureReadError = true;
+            $this->error = "Order " . doli2shopNeutralizeForLog($shopifyOrderId, 50) . " : réglages de la boutique illisibles (tags d'exclusion, storeId="
+                . $this->getStoreId() . ") : commande non importée, nouvelle tentative au rattrapage";
+            $this->errors[] = $this->error;
+            $this->log("Order " . doli2shopNeutralizeForLog($shopifyOrderId, 50) . " NOT imported: store settings unreadable (order exclusion tags), transient failure (storeId="
+                . $this->getStoreId() . ")", LOG_WARNING);
+            return -1;
+        }
+        $excludedTags = $excluded['tags'];
+        if (empty($excludedTags)) {
+            return null;
+        }
+        $orderTags = (is_object($order) && property_exists($order, 'tags')) ? $order->tags : null;
+        if (!is_array($orderTags)) {
+            // Correctif de review Blind L5 : anomalie de LECTURE Shopify (transitoire) : le lot de relance s'arrête sans
+            // consommer `auto_tries`, comme pour toute erreur de lecture.
+            $this->lastFailureReadError = true;
+            $this->error = "Order " . doli2shopNeutralizeForLog($shopifyOrderId, 50) . " : tags Shopify illisibles alors que des tags d'exclusion sont configurés (storeId="
+                . $this->getStoreId() . ") : commande non importée, nouvelle tentative au rattrapage";
+            $this->errors[] = $this->error;
+            $this->log("Order " . doli2shopNeutralizeForLog($shopifyOrderId, 50) . " NOT imported: Shopify tags unreadable while exclusion tags are configured, transient failure (storeId="
+                . $this->getStoreId() . ")", LOG_WARNING);
+            return -1;
+        }
+        $matchedTag = doli2shopOrderTagsMatchExclusion($orderTags, $excludedTags);
+        if ($matchedTag === null) {
+            return null;
+        }
+        $this->lastSkipReason = self::SKIP_REASON_EXCLUDED_BY_TAG;
+        // Journal AC10 écrit par la façade processSingleOrderFromWebhook() (préfixe exact `ShopifyOrderManager::processSingleOrderFromWebhook`).
+        $this->lastExclusionMatchedTag = $matchedTag;
+        return 0;
     }
 
     /**
@@ -8035,6 +8725,14 @@ class ShopifyOrderManager
             $this->log("processSingleOrderFromWebhook - Fetched order: name=" . $order->name
                 . " financialStatus=" . ($order->displayFinancialStatus ?? '')
                 . " fulfillmentStatus=" . ($order->displayFulfillmentStatus ?? ''), LOG_INFO);
+
+            // 2.6.14 (commandes-tag-shopify-exclusion-import, D1-D3) : PORTE UNIQUE des tags d'exclusion, après la lecture de la
+            // commande (nœud relu ou pré-lu) et AVANT toute création de tiers. orderExists() est plus haut : une commande déjà
+            // importée n'est jamais touchée par un tag (engagement n° 4).
+            $exclusionVerdict = $this->evaluateOrderExclusionByTag($order, (string) $shopifyOrderId);
+            if ($exclusionVerdict !== null) {
+                return $exclusionVerdict;
+            }
 
             // Créer ou mettre à jour le client
             // Story 66-6 : l'identité se construit depuis customer, puis billingAddress, puis
@@ -8683,6 +9381,11 @@ class ShopifyOrderManager
         );
 
         $this->lastRetryCounters = array('attempted' => 0, 'resolved' => 0, 'still_failing' => 0, 'skipped' => 0, 'stopped' => false);
+        // 2.6.14 (D13) : remis à zéro à CHAQUE passe (une instance sert plusieurs passes)
+        $this->lastExcludedByTagCount = 0;
+        $this->lastExcludedByTagOrders = array();
+        $this->lastExcludedByTagIds = array();
+        $this->lastHardReadLimitReached = 0;
         $attemptedOrderIds = array();     // 2.6.3 : ids passés à processSingleOrderFromWebhook() dans la passe (exclus du lot de relance)
         $windowReadFailed = false;        // 2.6.3 : lecture de la fenêtre en échec = pas de lot de relance
         $receptionCutDuringPass = false;  // 2.6.3 : réception coupée en cours de passe = pas de lot de relance
@@ -8730,7 +9433,29 @@ class ShopifyOrderManager
             if ($maxChecked < 1) {
                 $maxChecked = 500;
             }
+            // 2.6.14 (D13, Validate V2) : les commandes écartées par tag ne consomment pas $maxChecked (liste triée par updated_at
+            // croissant : des centaines d'écartées en tête affameraient les commandes normales plus récentes) ; borne dure de lecture.
+            $hardMaxRead = 10 * $maxChecked;
+            // 2.6.14 (D13) : tags d'exclusion lus UNE fois par passe ; liste vide = aucun filtre, aucune lecture de `tags` (D2).
+            $catchupExcluded = $this->readOrderExcludedTags();
+            $catchupExcludedTags = $catchupExcluded['tags'];
+            if (!$catchupExcluded['readable']) {
+                // Correctif de review Edge M1 : réglages de la boutique illisibles = passe abandonnée AVANT toute lecture Shopify
+                // (fail-closed : aucune commande importée sans savoir si elle est exclue) ; cron en erreur, lot de relance non joué.
+                $this->log("ShopifyOrderManager::catchupMissingOrders - Store settings unreadable (order exclusion tags, storeId=" . $this->getStoreId()
+                    . "), catchup pass skipped (transient)", LOG_WARNING);
+                $counters['failed']++;
+                $windowReadFailed = true;
+                $this->errors[] = 'Store settings unreadable (order exclusion tags)';
+            }
+            // Correctifs de review, 2e passe (Blind H1, Acceptance H1/H2, Edge M1/M2) : AUCUN filtre de tag n'est envoyé à Shopify.
+            // La recherche Shopify ne distingue pas une commande DÉJÀ importée (qui doit garder son rattrapage facture/paiement,
+            // AC14) d'une commande à écarter, et une commande cachée par Shopify n'est ni comptée ni citée (D10 c). L'exclusion
+            // est décidée par le seul filtre de liste ci-dessous, APRÈS orderExists() ; coût de lecture borné par $hardMaxRead
+            // (story 2.7.1 rattrapage-commandes-exclues-par-tag-cout-de-lecture).
 
+            // Lecture de la fenêtre seulement si les réglages ont été lus (corps de boucle non réindenté : diff minimal)
+            if ($catchupExcluded['readable']) {
             do {
                 $response = $this->shopifyApi->getOrdersWithPagination($params, $cursor, $batchSize);
 
@@ -8759,6 +9484,15 @@ class ShopifyOrderManager
                         // v2.2.0: Rattrapage facture/paiement pour commandes existantes incomplètes
                         global $user;
                         $this->catchUpInvoiceAndPayment($shopifyOrderId, $user);
+                        continue;
+                    }
+
+                    // 2.6.14 (D13) : filtre de LISTE des tags d'exclusion, APRÈS orderExists() (une commande importée garde son
+                    // rattrapage facture/paiement) et AVANT les webhooks en attente et `missing` : aucun appel Shopify, aucun
+                    // usleep, ni `missing` ni `failed`. Tags absents ou illisibles du nœud : la porte du point unique décide (D3).
+                    if (!empty($catchupExcludedTags) && isset($order->tags) && is_array($order->tags)
+                        && doli2shopOrderTagsMatchExclusion($order->tags, $catchupExcludedTags) !== null) {
+                        $this->recordCatchupExcludedByTag((string) $shopifyOrderId, (string) $shopifyOrderName);
                         continue;
                     }
 
@@ -8807,6 +9541,11 @@ class ShopifyOrderManager
                         $receptionCutDuringPass = true;
                         $this->log("ShopifyOrderManager::catchupMissingOrders - Order reception disabled during the pass, catchup stopped", LOG_INFO);
                         break 2;
+                    } elseif ($result === 0 && $this->lastSkipReason === self::SKIP_REASON_EXCLUDED_BY_TAG) {
+                        // 2.6.14 (D13, défense en profondeur) : la porte du point unique a écarté la commande malgré le filtre de
+                        // liste (tags absents du nœud de liste) : ni `failed` ni `missing` (déjà compté plus haut : décrémenté).
+                        $counters['missing']--;
+                        $this->recordCatchupExcludedByTag((string) $shopifyOrderId, (string) $shopifyOrderName);
                     } else {
                         $counters['failed']++;
                         $importErrors = implode(', ', $this->errors);
@@ -8819,9 +9558,15 @@ class ShopifyOrderManager
                     usleep(500000);
                 }
 
-                // Verifier limite globale
-                if ($counters['checked'] >= $maxChecked) {
+                // Verifier limite globale (2.6.14 : hors commandes écartées par tag, borne dure 10 x)
+                if (($counters['checked'] - $this->lastExcludedByTagCount) >= $maxChecked) {
                     $this->log("ShopifyOrderManager::catchupMissingOrders - Max checked limit reached (" . $maxChecked . "), stopping", LOG_INFO);
+                    break;
+                }
+                if ($counters['checked'] >= $hardMaxRead) {
+                    $this->log("ShopifyOrderManager::catchupMissingOrders - Hard read limit reached (" . $hardMaxRead . " orders read, "
+                        . $this->lastExcludedByTagCount . " excluded by tag), stopping", LOG_WARNING);
+                    $this->lastHardReadLimitReached = (int) $counters['checked'];
                     break;
                 }
 
@@ -8832,6 +9577,7 @@ class ShopifyOrderManager
                     break;
                 }
             } while (true);
+            }
 
             // 2.6.3 : relance d'un lot d'échecs ouverts, hors fenêtre (après la boucle de fenêtre, jamais si sa lecture a échoué).
             if (!$windowReadFailed && !$receptionCutDuringPass) {
@@ -8851,6 +9597,13 @@ class ShopifyOrderManager
 
         $elapsedMs = (int) round((microtime(true) - $startTime) * 1000);
 
+        // 2.6.14 (D10 c, décision Q4) : UNE ligne INFO par passe pour les commandes écartées par tag, avec leurs numéros.
+        if ($this->lastExcludedByTagCount > 0) {
+            $this->log("ShopifyOrderManager::catchupMissingOrders - " . $this->lastExcludedByTagCount . " order(s) excluded by tag (storeId="
+                . $this->getStoreId() . "): " . implode(', ', $this->lastExcludedByTagOrders)
+                . ($this->lastExcludedByTagCount > count($this->lastExcludedByTagOrders) ? ', ...' : ''), LOG_INFO);
+        }
+
         if ($counters['missing'] == 0) {
             $this->log("ShopifyOrderManager::catchupMissingOrders - No missing orders found (" . $counters['checked'] . " checked) in " . $elapsedMs . "ms", LOG_DEBUG);
         } else {
@@ -8863,6 +9616,29 @@ class ShopifyOrderManager
         }
 
         return $counters;
+    }
+
+    /**
+     * Compte une commande écartée par tag dans la passe de rattrapage courante (2.6.14, D13) : compteur, numéro (20 au plus),
+     * ligne DEBUG par commande (la ligne INFO est écrite une fois par passe).
+     *
+     * @param  string $shopifyOrderId   Identifiant Shopify
+     * @param  string $shopifyOrderName Numéro (#1234), '' si inconnu
+     * @return void
+     * @since  2.6.14
+     */
+    private function recordCatchupExcludedByTag(string $shopifyOrderId, string $shopifyOrderName): void
+    {
+        if (isset($this->lastExcludedByTagIds[$shopifyOrderId])) {
+            return; // Correctif de review 2e passe (Edge L1) : déjà comptée dans la passe (fenêtre puis lot de relance)
+        }
+        $this->lastExcludedByTagIds[$shopifyOrderId] = true;
+        $this->lastExcludedByTagCount++;
+        $label = doli2shopNeutralizeForLog($shopifyOrderName !== '' ? $shopifyOrderName : $shopifyOrderId, 50);
+        if (count($this->lastExcludedByTagOrders) < 20) {
+            $this->lastExcludedByTagOrders[] = $label;
+        }
+        $this->log("ShopifyOrderManager::catchupMissingOrders - Order " . doli2shopNeutralizeForLog($shopifyOrderId, 50) . " (" . $label . ") excluded by tag, not imported", LOG_DEBUG);
     }
 
     /**
@@ -8936,6 +9712,11 @@ class ShopifyOrderManager
                     $this->lastRetryCounters['resolved']++;
                 } else {
                     $this->lastRetryCounters['skipped']++;
+                    if ($result === 0 && $skipReason === self::SKIP_REASON_EXCLUDED_BY_TAG) {
+                        // Correctif de review Edge L4 : un échec ouvert dont la commande est désormais exclue est dit avec les autres
+                        // commandes écartées de la passe (compteur, numéros, sortie du cron).
+                        $this->recordCatchupExcludedByTag((string) $failedOrderId, (string) $this->lastImportOrderName);
+                    }
                 }
 
                 // Rate limiting entre deux relances (même cadence que la boucle de fenêtre)

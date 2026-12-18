@@ -8,7 +8,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category    class
- * @version     2.6.9
+ * @version     2.6.11
  * @since       2.0.0
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert.steinbacher@xivtech.de>
@@ -25,6 +25,7 @@ if (defined('DOL_DOCUMENT_ROOT')) {
     require_once dirname(__FILE__) . '/sqlutils.class.php';
     require_once dirname(__FILE__) . '/LoggerTrait.php';
     require_once dirname(__FILE__) . '/CronHelperTrait.php';
+    require_once dirname(__FILE__) . '/networkbudget.class.php';
 
     // Include compatibility functions for older Dolibarr versions
     require_once dirname(__FILE__) . '/../lib/compatibility.lib.php';
@@ -73,6 +74,21 @@ class ShopifyApi
     use LoggerTrait;
     use CronHelperTrait;
 
+    /** @var bool 2.7.0 : la dernière lecture de getProductImages() était-elle incomplète ? (voir wasLastProductImagesReadPartial()) */
+    private $lastProductImagesReadPartial = false;
+
+    /** @var int|null Points de débit GraphQL disponibles (`extensions.cost.throttleStatus.currentlyAvailable`) lus sur la DERNIÈRE réponse ; null = inconnu. */
+    private $lastThrottleAvailable = null;
+
+    /** @var bool 2.7.0 (re-review 3) : la dernière lecture de getProductImages() a-t-elle trouvé le produit ABSENT (`data.product` nul) ? */
+    private $lastProductImagesProductMissing = false;
+
+    /** @var bool Portage 2.6.11 (review R2, Blind H1 = Edge E2 ; ADAPTE) : la page en échec de la dernière lecture tronquée de getProductImages() l'était À CAUSE de la limitation de débit (erreurs GraphQL toutes THROTTLED) ? Capturé AU MOMENT de la lecture, jamais déduit d'une valeur périmée du seau. */
+    private $lastProductImagesReadThrottled = false;
+
+    /** @var bool Portage 2.6.11 (review R1 du lot 4, Edge M2 ; ADAPTE) : la dernière lecture de la réconciliation « variante - média » (getProductImagesChecked(), getProductVariantsMedia() ou getVariantCurrentMedia()) a-t-elle échoué À CAUSE de la limitation de débit (erreurs GraphQL toutes THROTTLED) ? Capturé au moment de la lecture, jamais déduit d'une valeur périmée du seau. */
+    private $lastVariantsMediaReadThrottled = false;
+
     /**
      * États d'une lecture d'existence (2.6.3) : une absence n'est « confirmée » que sur une
      * réponse GraphQL exploitable qui dit explicitement `null` ; tout le reste est « inconnu ».
@@ -80,6 +96,15 @@ class ShopifyApi
     const PRESENCE_PRESENT = 'present';
     const PRESENCE_ABSENT = 'absent_confirmed';
     const PRESENCE_UNKNOWN = 'unknown';
+
+    /**
+     * Restauration du seau de débit GraphQL (points/s) : estime le débit disponible après une pause proactive. Volontairement PESSIMISTE : la page
+     * shopify.dev (rate-limits) documente 100 points/s pour le plan Standard (le 50 de l'exemple de réponse est « illustratif ») ; sous-estimer le débit
+     * rend la pause plus longue, jamais plus courte, donc sûre (re-review R2).
+     *
+     * @since 2.7.0
+     */
+    const THROTTLE_RESTORE_POINTS_PER_SECOND = 50;
 
     /**
      * Marge de sécurité (secondes) soustraite à l'échéance persistée après un refresh direct
@@ -196,6 +221,43 @@ class ShopifyApi
      * @var array<string,bool> hostname boutique => true si `exclusion` est indisponible
      */
     private static $sourcesExclusionUnsupported = [];
+
+    /**
+     * Points de débit GraphQL disponibles après la dernière réponse reçue (null : jamais lu). Sert à ne pas DÉTACHER le média d'une variante
+     * (2 à 3 mutations enchaînées) quand le seau est presque vide (story variante-image-restauration-echouee-sans-image, V9).
+     *
+     * @return int|null
+     * @since 2.7.0
+     */
+    public function getLastThrottleAvailable()
+    {
+        return $this->lastThrottleAvailable;
+    }
+
+    /**
+     * La dernière lecture de la réconciliation « variante - média » (getProductImagesChecked(), getProductVariantsMedia() ou getVariantCurrentMedia()) a-t-elle échoué parce que Shopify répondait THROTTLED ?
+     * Lu par la réconciliation « variante - média » : une lecture limitée en débit arrête les produits suivants du cycle (ils ne relisent pas, et chaque lecture
+     * THROTTLED coûte ~7 s de reprises dans executeGraphQL()).
+     *
+     * @return bool
+     * @since 2.6.11
+     */
+    public function wasLastVariantsMediaReadThrottled()
+    {
+        return $this->lastVariantsMediaReadThrottled === true;
+    }
+
+    /**
+     * La dernière relecture ciblée d'une variante (getVariantCurrentMedia()) a-t-elle rendu null parce que la variante n'EXISTE PAS chez Shopify (`node: null`) ? Distinct d'une lecture en échec
+     * (erreur, THROTTLED, réseau) : la variante supprimée n'a plus de média à lui trouver (review R2 du lot 4, Blind M4).
+     *
+     * @return bool
+     * @since 2.6.11
+     */
+    public function wasLastVariantReadAbsent()
+    {
+        return $this->lastVariantReadAbsent === true;
+    }
 
     /**
      * Clé de scoping boutique pour self::$sourcesFieldUnsupported.
@@ -317,6 +379,27 @@ class ShopifyApi
 
     /** @var array Error messages */
     public $errors = array();
+
+    /** Variantes lues par page par getProductVariantsMedia() (coût demandé : 304 points, cf. la méthode). @since 2.7.0 */
+    const VARIANTS_MEDIA_PAGE_SIZE = 50;
+
+    /** Médias lus par variante dans la page de variantes : 2 suffisent à voir une anomalie (une variante Shopify ne porte qu'un média) ; au-delà, relecture paginée. @since 2.7.0 */
+    const VARIANT_MEDIA_PEEK = 2;
+
+    /** Médias par page de la relecture ciblée des médias d'UNE variante (coût demandé : 54 points). @since 2.7.0 */
+    const VARIANT_MEDIA_FOLLOWUP_PAGE_SIZE = 50;
+
+    /** Pages au plus de la relecture ciblée des médias d'une variante (au-delà : lecture abandonnée = null, rien n'est supprimé). @since 2.7.0 */
+    const VARIANT_MEDIA_FOLLOWUP_MAX_PAGES = 20;
+
+    /** @var bool Posé par getVariantLinkedMediaIds() quand sa dernière lecture a été limitée en débit (THROTTLED). */
+    private $variantLinkedMediaThrottled = false;
+
+    /** @var bool Le dernier getVariantLinkedMediaIds() a reçu `node: null` (variante inexistante chez Shopify). @since 2.6.11 */
+    private $variantLinkedMediaAbsent = false;
+
+    /** @var bool La dernière relecture ciblée (getVariantCurrentMedia()) a rendu null parce que la variante n'existe pas chez Shopify. @since 2.6.11 */
+    private $lastVariantReadAbsent = false;
 
     /**
      * Constructor
@@ -2685,6 +2768,9 @@ class ShopifyApi
                 if (isset($decoded->errors) && is_array($decoded->errors)) {
                     foreach ($decoded->errors as $gqlError) {
                         if (isset($gqlError->message) && stripos($gqlError->message, 'Throttled') !== false) {
+                            // 2.7.0 (review R1) : un THROTTLED ne laisse jamais une valeur « haute » périmée : débit annoncé par la réponse, sinon 0.
+                            $this->lastThrottleAvailable = isset($decoded->extensions->cost->throttleStatus->currentlyAvailable)
+                                ? (int) $decoded->extensions->cost->throttleStatus->currentlyAvailable : 0;
                             if ($attempt < $maxRetries) {
                                 $waitSeconds = (int) pow(2, $attempt); // 1s, 2s, 4s
                                 $this->log("Shopify GraphQL throttled, retry " . ($attempt + 1) . "/" . $maxRetries . " after " . $waitSeconds . "s", LOG_WARNING);
@@ -2707,11 +2793,15 @@ class ShopifyApi
                 // Story 7.3 AC4: Proactive sleep when bucket is running low (non-throttled responses)
                 if (isset($decoded->extensions->cost->throttleStatus->currentlyAvailable)) {
                     $available = (int) $decoded->extensions->cost->throttleStatus->currentlyAvailable;
+                    $this->lastThrottleAvailable = $available;
                     if ($available < 100) {
                         $sleepMs = (int) ((100 - $available) * 10);
                         $sleepMs = min($sleepMs, 2000); // Cap at 2 seconds
                         $this->log("GraphQL throttle: " . $available . " points remaining, sleeping " . $sleepMs . "ms", LOG_WARNING);
                         usleep($sleepMs * 1000);
+                        // 2.7.0 (review R1) : la valeur mémorisée est rafraîchie APRÈS la pause (restauration du seau au rythme de base de 50 points/s),
+                        // sinon la garde de détachement (< 100 points) lirait une valeur antérieure à l'attente.
+                        $this->lastThrottleAvailable = $available + (int) floor(($sleepMs / 1000) * self::THROTTLE_RESTORE_POINTS_PER_SECOND);
                     }
                 }
 
@@ -2896,6 +2986,10 @@ class ShopifyApi
     /**
      * Execute productSet mutation to create or update a product
      *
+     * Hotfix 2.6.10 : la réponse porte les 100 premières variantes (`variants(first: 100)`) AVEC `pageInfo` ; au-delà, l'appelant
+     * lit la suite par completeProductSetVariants() (pagination par curseur). Coût GraphQL demandé : 10 (mutation) + variantes
+     * 100 x (1 + inventoryItem 1) + 2 + collections 10 x 1 + 2 = 230 points selon le calculateur de test (plafond Shopify : 1 000).
+     *
      * @param array $productData Product data for mutation
      * @param bool $synchronous Whether to execute synchronously or asynchronously
      * @return object Response from Shopify
@@ -2912,7 +3006,7 @@ class ShopifyApi
                         name
                         values
                     }
-                    variants(first: 50) {
+                    variants(first: 100) {
                         nodes {
                             id
                             sku
@@ -2924,6 +3018,10 @@ class ShopifyApi
                                 countryCodeOfOrigin
                             }
                             inventoryPolicy
+                        }
+                        pageInfo {
+                            hasNextPage
+                            endCursor
                         }
                     }
                     collections(first: 10) {
@@ -2955,13 +3053,88 @@ class ShopifyApi
     }
 
     /**
+     * Limite Shopify de variantes par produit (« By default, stores have a limit of 2048 product variants for each product »).
+     * Au-delà, le module refuse l'envoi avec une erreur claire (jamais de troncature silencieuse). Hotfix 2.6.10.
+     */
+    const SHOPIFY_MAX_VARIANTS_PER_PRODUCT = 2048;
+
+    /**
+     * Taille des lots d'écriture de variantes/stock : Shopify borne les tableaux en entrée à 250 éléments
+     * (« Input arguments that accept an array have a maximum size of 250 ») ; 100 = valeur sûre. Hotfix 2.6.10.
+     */
+    const VARIANT_WRITE_BATCH_SIZE = 100;
+
+    /** Taille d'une page de lecture de variantes (coût d'une page : voir chaque méthode). Hotfix 2.6.10. */
+    const VARIANTS_PAGE_SIZE = 100;
+
+    /** Plafond de pages de lecture de variantes : 25 x 100 = 2 500 > 2 048 ; au-delà la lecture est déclarée incomplète. */
+    const VARIANTS_READ_MAX_PAGES = 25;
+
+    /**
      * Update inventory and other variant-specific fields using productVariantsBulkUpdate
+     *
+     * Hotfix 2.6.10 : la liste est découpée en lots de VARIANT_WRITE_BATCH_SIZE (100) ; un produit de 120 variantes partait
+     * en UN appel de 120 éléments, refusé en bloc au-delà de 250 (stock et champs de TOUTES les variantes non poussés).
+     * La première réponse en erreur (`errors` GraphQL ou `userErrors`) est rendue telle quelle et ARRÊTE la série : l'appelant
+     * rejoue la liste entière (mutation idempotente : mêmes valeurs cibles). Succès : la dernière réponse, avec les
+     * `productVariants` de tous les lots cumulés.
      *
      * @param string $productId Shopify product ID
      * @param array $variants Variant data for update
      * @return object Response from Shopify
      */
     public function productVariantsBulkUpdate($productId, $variants)
+    {
+        $variants = array_values((array) $variants);
+        if (count($variants) <= self::VARIANT_WRITE_BATCH_SIZE) {
+            return $this->productVariantsBulkUpdateBatch($productId, $variants);
+        }
+
+        $chunks = array_chunk($variants, self::VARIANT_WRITE_BATCH_SIZE);
+        $this->log('ShopifyApi::productVariantsBulkUpdate - ' . count($variants) . ' variante(s) découpée(s) en ' . count($chunks)
+            . ' lot(s) de ' . self::VARIANT_WRITE_BATCH_SIZE . ' pour le produit ' . $productId, LOG_INFO);
+        $allProductVariants = [];
+        $response = null;
+        foreach ($chunks as $chunkIndex => $chunk) {
+            $response = $this->productVariantsBulkUpdateBatch($productId, $chunk);
+            $hasTopLevelError = !is_object($response) || isset($response->errors);
+            $hasUserErrors = is_object($response) && isset($response->data->productVariantsBulkUpdate)
+                && !empty($response->data->productVariantsBulkUpdate->userErrors);
+            if (!$hasTopLevelError && !$hasUserErrors && !isset($response->data->productVariantsBulkUpdate)) {
+                // R1-L6 : réponse sans `data.productVariantsBulkUpdate` (ni `errors`, ni `userErrors`) : jamais comptée comme un succès de
+                // lot — l'appelant ne lit que `errors` et `userErrors`, on lui rend donc une erreur de premier niveau explicite.
+                $this->log('ShopifyApi::productVariantsBulkUpdate - lot ' . ($chunkIndex + 1) . '/' . count($chunks)
+                    . ' sans données de mutation pour le produit ' . $productId . ' : traité comme un échec de lot, série arrêtée', LOG_ERR);
+                return (object) array('errors' => array((object) array('message' => 'Réponse productVariantsBulkUpdate sans données (lot '
+                    . ($chunkIndex + 1) . '/' . count($chunks) . ')')));
+            }
+            if ($hasTopLevelError || $hasUserErrors) {
+                $this->log('ShopifyApi::productVariantsBulkUpdate - lot ' . ($chunkIndex + 1) . '/' . count($chunks)
+                    . ' en erreur pour le produit ' . $productId . ' : série arrêtée, la liste entière sera rejouée par l\'appelant', LOG_WARNING);
+                return $response;
+            }
+            if (isset($response->data->productVariantsBulkUpdate->productVariants) && is_array($response->data->productVariantsBulkUpdate->productVariants)) {
+                $allProductVariants = array_merge($allProductVariants, $response->data->productVariantsBulkUpdate->productVariants);
+            }
+        }
+        if (is_object($response) && isset($response->data->productVariantsBulkUpdate) && is_object($response->data->productVariantsBulkUpdate)) {
+            $response->data->productVariantsBulkUpdate->productVariants = $allProductVariants;
+        }
+
+        return $response;
+    }
+
+    /**
+     * Un lot (au plus VARIANT_WRITE_BATCH_SIZE éléments) de productVariantsBulkUpdate. Coût : 17 points MESURÉS par le calculateur de
+     * test (qui ne multiplie pas une liste sans `first`) ; ESTIMATION manuelle, non mesurée, du coût demandé réel (10 de mutation +
+     * 100 variantes x 4 de retour : variante, inventoryItem, measurement, weight) : environ 410 points, à confirmer par
+     * `extensions.cost.requestedQueryCost` sur la boutique de test. Garantie testée : taille de lot <= 100 et 100 x 4 + 10 <= 1 000.
+     *
+     * @param string $productId Shopify product ID
+     * @param array $variants Lot de variantes
+     * @return object Response from Shopify
+     */
+    private function productVariantsBulkUpdateBatch($productId, $variants)
     {
         $query = 'mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
             productVariantsBulkUpdate(productId: $productId, variants: $variants) {
@@ -4139,6 +4312,89 @@ class ShopifyApi
     }
 
     /**
+     * Cherche une variante par SKU EXACT dans les pages de variantes d'un produit, à partir d'un curseur (hotfix 2.6.10).
+     * CODE MORT dans le hotfix (aucun appelant, R1-M1) : les deux recherches de repli par produit parent
+     * (searchVariantThroughParentProduct(), elle-même sans appelant, et diagnosticProductSearch()) restent à l'identique de la
+     * 2.6.9 — leur continuation de pagination coûtait jusqu'à ~109 000 points pour un SKU absent (cas normal d'une création),
+     * et la recherche exacte est déjà couverte par `productVariants(query: "sku:...")`. Le branchement, avec budget global de
+     * pages, est prévu par la story declinaisons-au-dela-de-50-tous-les-plafonds (2.7.0). Helper conservé et testé (comparaison
+     * stricte de chaînes). Pages de VARIANTS_PAGE_SIZE, plafond VARIANTS_READ_MAX_PAGES. Coût demandé par page : 104 points.
+     *
+     * @param string $productGid   gid du produit
+     * @param string $sku          SKU exact recherché
+     * @param string $afterCursor  Curseur de la première page à lire
+     * @return object|null Nœud variante (id, legacyResourceId, sku, product{id legacyResourceId title handle}) ou null
+     *                     (introuvable OU lecture incomplète : un avertissement est journalisé, jamais de faux positif)
+     * @since 2.6.10
+     */
+    private function findVariantBySkuInProductPages($productGid, $sku, $afterCursor)
+    {
+        $queryText = 'query findVariantBySkuInProductPages($productId: ID!, $first: Int!, $afterCursor: String) {
+            product(id: $productId) {
+                id
+                legacyResourceId
+                title
+                handle
+                variants(first: $first, after: $afterCursor) {
+                    edges {
+                        node {
+                            id
+                            legacyResourceId
+                            sku
+                        }
+                    }
+                    pageInfo {
+                        hasNextPage
+                        endCursor
+                    }
+                }
+            }
+        }';
+
+        $cursor = $afterCursor;
+        try {
+            for ($page = 1; $page <= self::VARIANTS_READ_MAX_PAGES; $page++) {
+                $response = $this->executeGraphQL([
+                    'query' => $queryText,
+                    'variables' => array('productId' => $productGid, 'first' => self::VARIANTS_PAGE_SIZE, 'afterCursor' => $cursor),
+                ]);
+                if (!is_object($response) || isset($response->errors) || !isset($response->data->product->variants->edges)
+                    || !is_array($response->data->product->variants->edges)) {
+                    $this->log("findVariantBySkuInProductPages - page " . $page . " illisible pour " . $productGid . " : recherche interrompue", LOG_WARNING);
+                    return null;
+                }
+                $product = $response->data->product;
+                foreach ($product->variants->edges as $variantEdge) {
+                    $variant = isset($variantEdge->node) ? $variantEdge->node : null;
+                    if (is_object($variant) && isset($variant->sku) && $variant->sku === $sku) {
+                        $variant->product = (object) array(
+                            'id' => $product->id ?? null,
+                            'legacyResourceId' => $product->legacyResourceId ?? null,
+                            'title' => $product->title ?? '',
+                            'handle' => $product->handle ?? '',
+                        );
+                        return $variant;
+                    }
+                }
+                $pageInfo = isset($product->variants->pageInfo) ? $product->variants->pageInfo : null;
+                if (!is_object($pageInfo) || empty($pageInfo->hasNextPage)) {
+                    return null;
+                }
+                $cursor = (isset($pageInfo->endCursor) && is_string($pageInfo->endCursor) && $pageInfo->endCursor !== '') ? $pageInfo->endCursor : null;
+                if ($cursor === null) {
+                    $this->log("findVariantBySkuInProductPages - pagination sans curseur pour " . $productGid . " : recherche interrompue", LOG_WARNING);
+                    return null;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->log("findVariantBySkuInProductPages - exception pour " . $productGid . " : " . $e->getMessage(), LOG_WARNING);
+            return null;
+        }
+        $this->log("findVariantBySkuInProductPages - plafond de " . self::VARIANTS_READ_MAX_PAGES . " pages atteint pour " . $productGid . " : recherche interrompue", LOG_WARNING);
+        return null;
+    }
+
+    /**
      * Strategy P2: Search products by handle (URL-friendly identifier)
      *
      * @param string $handle Product handle to search for
@@ -4548,6 +4804,46 @@ class ShopifyApi
     }
 
     /**
+     * 2.7.0 : la dernière lecture de getProductImages() s'est-elle interrompue (page en erreur ou réponse inattendue) ?
+     * Quand c'est le cas, la liste rendue est incomplète : un média « absent » n'est peut-être qu'à la page non lue.
+     * Faux avant tout appel.
+     *
+     * @return bool
+     * @since 2.7.0
+     */
+    public function wasLastProductImagesReadPartial()
+    {
+        return $this->lastProductImagesReadPartial === true;
+    }
+
+    /**
+     * 2.7.0 (re-review 3) : la dernière lecture de getProductImages() a-t-elle trouvé le produit Shopify ABSENT (réponse valide dont
+     * `data.product` vaut `null`, sans erreur GraphQL) ? Distinct d'une lecture PARTIELLE (page en erreur : le produit existe, la liste est
+     * incomplète). Dans ce cas wasLastProductImagesReadPartial() vaut aussi true (liste non fiable) : l'appelant qui ne connaît pas ce
+     * cas garde donc le comportement prudent. Faux avant tout appel.
+     *
+     * @return bool
+     * @since 2.7.0
+     */
+    public function wasLastProductImagesProductMissing()
+    {
+        return $this->lastProductImagesProductMissing === true;
+    }
+
+    /**
+     * Portage 2.6.11 (review R2, Blind H1 = Edge E2) : la dernière lecture de getProductImages() s'est-elle interrompue À CAUSE de la limitation de débit (la réponse de la page en échec ne
+     * porte que des erreurs THROTTLED, après les nouvelles tentatives d'executeGraphQL()) ? Distinct d'une lecture partielle pour une autre cause (erreur GraphQL, HTTP 5xx, réponse
+     * inattendue). Signal pris sur CETTE lecture : jamais l'état du seau, qui peut dater d'un appel antérieur. Faux avant tout appel et pour une lecture complète.
+     *
+     * @return bool
+     * @since 2.6.11
+     */
+    public function wasLastProductImagesReadThrottled()
+    {
+        return $this->lastProductImagesReadThrottled === true;
+    }
+
+    /**
      * Get all product images with pagination
      *
      * @param string $productId Shopify product ID
@@ -4558,6 +4854,9 @@ class ShopifyApi
         $allImages = [];
         $hasNextPage = true;
         $cursor = null;
+        $this->lastProductImagesReadPartial = false;
+        $this->lastProductImagesProductMissing = false;
+        $this->lastProductImagesReadThrottled = false;
 
         $this->log("Récupération de toutes les images pour le produit: " . $productId, LOG_DEBUG);
 
@@ -4615,6 +4914,16 @@ class ShopifyApi
                 }
             } else {
                 // In case of error or unexpected response, stop the loop
+                // 2.7.0 : la liste rendue est INCOMPLÈTE (une page n'a pas pu être lue) : signalé à l'appelant qui en tire une décision
+                // destructive (wasLastProductImagesReadPartial()), sans changer la signature ni le retour de cette méthode.
+                $this->lastProductImagesReadPartial = true;
+                // Portage 2.6.11 (review R2, Blind H1 = Edge E2) : cause de l'interruption, capturée ici (réponse de la page en échec).
+                $this->lastProductImagesReadThrottled = isset($response->errors) && self::graphQLErrorsAreThrottle($response->errors);
+                // Re-review 3 : produit ABSENT (première page, réponse valide sans erreur GraphQL, `product` nul) ≠ page en erreur.
+                if ($cursor === null && !isset($response->errors) && isset($response->data) && is_object($response->data)
+                    && property_exists($response->data, 'product') && $response->data->product === null) {
+                    $this->lastProductImagesProductMissing = true;
+                }
                 $this->log("Error or unexpected response while retrieving images, stopping pagination", LOG_WARNING);
                 if (isset($response->errors)) {
                     $this->log("GraphQL Errors: " . json_encode($response->errors), LOG_ERR);
@@ -5049,25 +5358,46 @@ class ShopifyApi
 
     /**
      * Lit le média rattaché à chaque variante d'un produit (`ProductVariant.media`, la lecture non dépréciée).
-     * Pagination `variants(first:100)`. Rend `null` sur TOUTE erreur (erreur GraphQL, produit introuvable, page
-     * illisible) — JAMAIS `[]` : un tableau vide signifierait « aucune variante », et l'appelant associerait à l'aveugle.
+     * Pagination `variants(first:50, after:cursor)` (`pageInfo`/`cursor`). Rend `null` sur TOUTE erreur (erreur GraphQL, produit
+     * introuvable, page illisible) — JAMAIS `[]` : un tableau vide signifierait « aucune variante », et l'appelant associerait à l'aveugle.
+     *
+     * COÛT DEMANDÉ (2.7.0, review R1 : la version `variants(first: 100) { media(first: 10) }` demandait ~1 304 points, au-dessus du plafond
+     * de 1 000 points par requête, REFUSÉE AVANT exécution). Règles de la doc Shopify « GraphQL Admin API rate limits », section « Cost
+     * calculation » (https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits) : champ scalaire/enum 0, objet 1, connexion
+     * « dimensionnée par first/last » (lecture prudente : 2 + first × coût du nœud, `pageInfo` = 1), un seul plafond de 1 000 points par requête
+     * « appliqué avant l'exécution d'après le coût DEMANDÉ ». Cette requête : product 1 + variants (2 + 50 × (variante 1 + media (2 + 2 × 1 + pageInfo 1)) + pageInfo 1)
+     * = 304 points (le test `ShopifyApiMediaMutationReturnReadGuardTest` calcule ce coût sur les requêtes réellement émises ; seuil du module : 500).
+     *
+     * Une variante Shopify ne porte qu'UN média : `media(first: 2)` suffit à voir l'anomalie (2 médias liés), et `pageInfo.hasNextPage`
+     * déclenche, pour CETTE variante seule, une relecture paginée et bornée (54 points par page, 20 pages au plus) qui rend la liste COMPLÈTE.
+     * Une relecture impossible rend `null` pour tout le produit (l'appelant ne supprime alors rien).
+     *
+     * Le retour reste « le PREMIER média » (compatibilité) ; la liste COMPLÈTE des médias liés de chaque variante est rendue dans
+     * `$allMediaByVariant` (variantId => string[]). Une variante à plusieurs médias liés n'est ainsi plus vue par son seul premier média
+     * (suppression de média, story variante-image-restauration-echouee-sans-image, P7).
      *
      * @param string $productId Identifiant du produit Shopify
+     * @param array|null $allMediaByVariant Sortie : variantId (nu) => id des médias (gid complets) liés, dans l'ordre Shopify ([] = aucun)
      * @return array<string,string|null>|null variantId (nu, sans gid) => id du média (gid complet) ou null (aucun média) ;
      *         null si la lecture a échoué
      * @since 2.6.9
      */
-    public function getProductVariantsMedia($productId)
+    public function getProductVariantsMedia($productId, &$allMediaByVariant = null)
     {
+        $allMediaByVariant = [];
+        $this->lastVariantsMediaReadThrottled = false;
         $query = '
         query getProductVariantsMedia($productId: ID!, $first: Int!, $afterCursor: String) {
             product(id: $productId) {
                 variants(first: $first, after: $afterCursor) {
                     nodes {
                         id
-                        media(first: 1) {
+                        media(first: ' . self::VARIANT_MEDIA_PEEK . ') {
                             nodes {
                                 id
+                            }
+                            pageInfo {
+                                hasNextPage
                             }
                         }
                     }
@@ -5086,13 +5416,14 @@ class ShopifyApi
             $guard++;
             $response = $this->executeGraphQL([
                 'query' => $query,
-                'variables' => ['productId' => 'gid://shopify/Product/' . $productId, 'first' => 100, 'afterCursor' => $cursor],
+                'variables' => ['productId' => 'gid://shopify/Product/' . $productId, 'first' => self::VARIANTS_MEDIA_PAGE_SIZE, 'afterCursor' => $cursor],
             ]);
             if (
                 !is_object($response) || !empty($response->errors) || !isset($response->data->product)
                 || !is_object($response->data->product) || !isset($response->data->product->variants->nodes)
                 || !is_array($response->data->product->variants->nodes)
             ) {
+                $this->lastVariantsMediaReadThrottled = is_object($response) && !empty($response->errors) && self::graphQLErrorsAreThrottle($response->errors);
                 $this->log("getProductVariantsMedia - lecture illisible pour le produit " . $productId, LOG_WARNING);
                 return null;
             }
@@ -5103,13 +5434,33 @@ class ShopifyApi
                 }
                 $variantKey = substr($node->id, (int) strrpos($node->id, '/') + 1);
                 $mediaId = null;
-                if (isset($node->media->nodes) && is_array($node->media->nodes) && !empty($node->media->nodes)) {
-                    $first = $node->media->nodes[0];
-                    if (is_object($first) && isset($first->id) && is_string($first->id) && $first->id !== '') {
-                        $mediaId = $first->id;
+                $linkedMediaIds = [];
+                if (isset($node->media->nodes) && is_array($node->media->nodes)) {
+                    foreach ($node->media->nodes as $mediaNode) {
+                        if (is_object($mediaNode) && isset($mediaNode->id) && is_string($mediaNode->id) && $mediaNode->id !== '') {
+                            $linkedMediaIds[] = $mediaNode->id;
+                        }
                     }
+                    if (!empty($node->media->pageInfo->hasNextPage)) {
+                        // Plus de médias liés que la fenêtre de lecture : relecture paginée de CETTE variante (liste complète, bornée).
+                        $linkedMediaIds = $this->getVariantLinkedMediaIds($node->id);
+                        if ($linkedMediaIds === null) {
+                            $this->lastVariantsMediaReadThrottled = $this->variantLinkedMediaThrottled;
+                            $this->log("getProductVariantsMedia - médias liés de la variante " . $variantKey . " illisibles (produit " . $productId . ")", LOG_WARNING);
+                            return null;
+                        }
+                    }
+                    if (!empty($linkedMediaIds)) {
+                        $mediaId = $linkedMediaIds[0];
+                    }
+                } else {
+                    // Réponse sans erreur mais SANS `media` : lecture illisible, jamais « aucun média » (une variante lue vide serait réparée par
+                    // une association, et ses médias déclarés non liés deviendraient supprimables). Re-review R2 : null pour tout le produit.
+                    $this->log("getProductVariantsMedia - médias de la variante " . $variantKey . " absents de la réponse (produit " . $productId . ") : lecture illisible", LOG_WARNING);
+                    return null;
                 }
                 $result[$variantKey] = $mediaId;
+                $allMediaByVariant[$variantKey] = $linkedMediaIds;
             }
             $pageInfo = isset($response->data->product->variants->pageInfo) ? $response->data->product->variants->pageInfo : null;
             $hasNext = is_object($pageInfo) && !empty($pageInfo->hasNextPage);
@@ -5127,6 +5478,129 @@ class ShopifyApi
             return null;
         }
         return $result;
+    }
+
+    /**
+     * Médias ACTUELLEMENT liés à UNE variante, par une requête CIBLÉE sur cette variante (`node(id:)`, 54 points au plus par page) au lieu de relire
+     * toutes les variantes du produit (304 points la page de 50 variantes). Sert à l'échelle de restauration d'image de variante (review R1 du lot 4,
+     * Edge M3 : une relecture par erreur ALREADY_HAS_MEDIA coûtait 304 à 608 points).
+     *
+     * @param string $variantKey Identifiant NU de la variante Shopify (sans préfixe gid)
+     * @return string[]|null Identifiants (gid) des médias liés dans l'ordre Shopify ([] = aucun) ; null si la lecture est impossible (erreur, THROTTLED : voir wasLastVariantsMediaReadThrottled() ; variante inexistante : voir wasLastVariantReadAbsent())
+     * @since 2.6.11
+     */
+    public function getVariantCurrentMedia($variantKey)
+    {
+        $this->lastVariantsMediaReadThrottled = false;
+        $this->lastVariantReadAbsent = false;
+        // Identifiant NU attendu ; un gid complet n'est jamais préfixé deux fois (review R2 du lot 4, Blind M4).
+        $variantGid = (strpos((string) $variantKey, 'gid://') === 0) ? (string) $variantKey : 'gid://shopify/ProductVariant/' . $variantKey;
+        $ids = $this->getVariantLinkedMediaIds($variantGid);
+        if ($ids === null) {
+            $this->lastVariantsMediaReadThrottled = $this->variantLinkedMediaThrottled;
+            $this->lastVariantReadAbsent = $this->variantLinkedMediaAbsent;
+        }
+        return $ids;
+    }
+
+    /**
+     * Liste COMPLÈTE (paginée, bornée) des médias liés à UNE variante : relecture ciblée déclenchée par `hasNextPage` de getProductVariantsMedia().
+     * Coût demandé par page : node 1 + media (2 + 50 × 1 + pageInfo 1) = 54 points.
+     *
+     * @param string $variantGid Identifiant complet de la variante (gid://shopify/ProductVariant/…)
+     * @return string[]|null Identifiants (gid) des médias liés, dans l'ordre Shopify ; null si la lecture est impossible ou dépasse la borne
+     * @since 2.7.0
+     */
+    private function getVariantLinkedMediaIds($variantGid)
+    {
+        $this->variantLinkedMediaThrottled = false;
+        $this->variantLinkedMediaAbsent = false;
+        $query = '
+        query getVariantLinkedMedia($variantId: ID!, $first: Int!, $afterCursor: String) {
+            node(id: $variantId) {
+                ... on ProductVariant {
+                    media(first: $first, after: $afterCursor) {
+                        nodes {
+                            id
+                        }
+                        pageInfo {
+                            hasNextPage
+                            endCursor
+                        }
+                    }
+                }
+            }
+        }';
+        $ids = [];
+        $cursor = null;
+        for ($page = 1; $page <= self::VARIANT_MEDIA_FOLLOWUP_MAX_PAGES; $page++) {
+            $response = $this->executeGraphQL([
+                'query' => $query,
+                'variables' => ['variantId' => $variantGid, 'first' => self::VARIANT_MEDIA_FOLLOWUP_PAGE_SIZE, 'afterCursor' => $cursor],
+            ]);
+            if (is_object($response) && !empty($response->errors) && self::graphQLErrorsAreThrottle($response->errors)) {
+                $this->variantLinkedMediaThrottled = true; // lu par readProductVariantsWithMedia() : limitation de débit = REPORT, jamais un refus (R2, Blind 4)
+                return null;
+            }
+            if (is_object($response) && empty($response->errors) && isset($response->data) && is_object($response->data) && property_exists($response->data, 'node') && $response->data->node === null) {
+                $this->variantLinkedMediaAbsent = true; // review R2 du lot 4 (Blind M4) : `node: null` = variante inexistante, pas une lecture en échec
+                return null;
+            }
+            if (
+                !is_object($response) || !empty($response->errors) || !isset($response->data->node)
+                || !is_object($response->data->node) || !isset($response->data->node->media->nodes)
+                || !is_array($response->data->node->media->nodes)
+            ) {
+                return null;
+            }
+            foreach ($response->data->node->media->nodes as $mediaNode) {
+                if (is_object($mediaNode) && isset($mediaNode->id) && is_string($mediaNode->id) && $mediaNode->id !== '') {
+                    $ids[] = $mediaNode->id;
+                }
+            }
+            $pageInfo = isset($response->data->node->media->pageInfo) ? $response->data->node->media->pageInfo : null;
+            if (!is_object($pageInfo) || empty($pageInfo->hasNextPage)) {
+                return $ids;
+            }
+            $cursor = isset($pageInfo->endCursor) ? $pageInfo->endCursor : null;
+            if ($cursor === null) {
+                return null;
+            }
+        }
+        return null; // plus de 20 pages de médias liés à une seule variante : illisible, l'appelant ne supprime rien
+    }
+
+    /**
+     * Une erreur GraphQL de premier niveau est-elle UNIQUEMENT une limite de débit (message « Throttled » ou extensions.code THROTTLED) ?
+     * Plus étroit que isTransientGraphQLErrors() (qui accepte aussi les erreurs serveur) : seul le THROTTLED est un REPORT sans échec.
+     *
+     * @param mixed $errors `errors` d'une réponse GraphQL
+     * @return bool
+     * @since 2.7.0
+     */
+    public static function graphQLErrorsAreThrottle($errors)
+    {
+        if (is_string($errors) || is_object($errors)) {
+            $errors = array($errors);
+        }
+        if (!is_array($errors) || empty($errors)) {
+            return false;
+        }
+        foreach ($errors as $error) {
+            if (is_string($error)) {
+                $throttle = (bool) preg_match('/throttled/i', $error);
+            } elseif (is_object($error)) {
+                $message = isset($error->message) ? (string) $error->message : '';
+                $code = (isset($error->extensions) && is_object($error->extensions) && isset($error->extensions->code)) ? strtoupper((string) $error->extensions->code) : '';
+                $throttle = (bool) preg_match('/throttled/i', $message) || $code === 'THROTTLED';
+            } else {
+                $throttle = false;
+            }
+            if (!$throttle) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -5169,6 +5643,7 @@ class ShopifyApi
         $all = [];
         $cursor = null;
         $guard = 0;
+        $this->lastVariantsMediaReadThrottled = false;
         do {
             $guard++;
             $response = $this->executeGraphQL([
@@ -5180,6 +5655,7 @@ class ShopifyApi
                 || !is_object($response->data->product) || !isset($response->data->product->media->nodes)
                 || !is_array($response->data->product->media->nodes)
             ) {
+                $this->lastVariantsMediaReadThrottled = is_object($response) && !empty($response->errors) && self::graphQLErrorsAreThrottle($response->errors);
                 $this->log("getProductImagesChecked - lecture illisible pour le produit " . $productId, LOG_WARNING);
                 return null;
             }
@@ -5270,7 +5746,9 @@ class ShopifyApi
                     $severity = 'failure';
                     if ($code === 'MEDIA_IS_NOT_ATTACHED_TO_VARIANT') {
                         $severity = 'harmless';
-                    } elseif ($code === 'NON_READY_MEDIA' || $code === 'THROTTLED') {
+                    } elseif ($code === 'NON_READY_MEDIA' || $code === 'THROTTLED' || $code === 'MEDIA_CANNOT_BE_MODIFIED') {
+                        // MEDIA_CANNOT_BE_MODIFIED (doc MediaUserErrorCode : « currently being modified by another operation ») est
+                        // TRANSITOIRE : un report, jamais une tentative comptée (story variante-image-restauration-echouee-sans-image, V2).
                         $severity = 'deferred';
                     }
                     $errors[] = [
@@ -5305,6 +5783,27 @@ class ShopifyApi
             }
         }
         return $worst;
+    }
+
+    /**
+     * Les erreurs rendues par extractMediaUserErrors() sont-elles DÉTERMINISTES (réessayer immédiatement ne changera rien) ? Vrai dès
+     * qu'un code est INVALID, MEDIA_DOES_NOT_EXIST* ou PRODUCT_VARIANT_DOES_NOT_EXIST_ON_PRODUCT. Sert à l'échelle de restauration
+     * d'une variante détachée : un code déterministe n'est pas réessayé (story variante-image-restauration-echouee-sans-image, V9).
+     *
+     * @param array $mediaErrors Liste rendue par extractMediaUserErrors()
+     * @return bool
+     * @since 2.7.0
+     */
+    public static function mediaErrorsAreDeterministic(array $mediaErrors)
+    {
+        foreach ($mediaErrors as $mediaError) {
+            $code = isset($mediaError['code']) ? $mediaError['code'] : null;
+            if ($code === 'INVALID' || $code === 'PRODUCT_VARIANT_DOES_NOT_EXIST_ON_PRODUCT'
+                || (is_string($code) && strpos($code, 'MEDIA_DOES_NOT_EXIST') === 0)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -5825,14 +6324,28 @@ class ShopifyApi
         return false;
     }
 
+    /**
+     * Lit TOUTES les variantes d'un produit Shopify (stock, rattrapage de stock, trigger de stock temps réel).
+     *
+     * Hotfix 2.6.10 : paginée par `pageInfo` + curseur, pages de VARIANTS_PAGE_SIZE (100), au plus VARIANTS_READ_MAX_PAGES pages
+     * (2 500 > 2 048, limite Shopify). AVANT : `variants(first: 50)` sans pagination, les variantes 51 et suivantes n'avaient
+     * jamais leur stock poussé, sans aucun signal. Coût GraphQL demandé par page : 2 + 100 x (1 variante + inventoryItem 1
+     * + product 1) + produit = 304 points (plafond 1 000).
+     *
+     * Contrat inchangé : une liste VIDE signifie « produit disparu OU lecture impossible » (la sonde
+     * cleanupGoneShopifyProductMapping() tranche). Une lecture INCOMPLÈTE (page en échec, curseur absent, plafond de pages) rend
+     * aussi `[]` avec un avertissement : jamais une liste tronquée présentée comme complète.
+     *
+     * @param string $productId ID numérique du produit Shopify
+     * @return array<int,object> Variantes (id, legacyResourceId, sku, inventoryItemId, tracked, inventoryQuantity, inventoryPolicy, product)
+     */
     public function getProductVariants($productId)
     {
         $this->log("Getting variants for Shopify product: " . $productId, LOG_DEBUG);
 
-        $query = [
-            'query' => 'query getProductVariants($productId: ID!) {
+        $queryText = 'query getProductVariants($productId: ID!, $first: Int!, $afterCursor: String) {
                 product(id: $productId) {
-                    variants(first: 50) {
+                    variants(first: $first, after: $afterCursor) {
                         edges {
                             node {
                                 id
@@ -5852,19 +6365,43 @@ class ShopifyApi
                                 }
                             }
                         }
+                        pageInfo {
+                            hasNextPage
+                            endCursor
+                        }
                     }
                 }
-            }',
-            'variables' => [
-                'productId' => 'gid://shopify/Product/' . $productId
-            ]
-        ];
+            }';
+
+        $variants = [];
+        $cursor = null;
+        $hasNext = false;
+        $page = 0;
 
         try {
-            $response = $this->executeGraphQL($query);
+            do {
+                $page++;
+                $response = $this->executeGraphQL([
+                    'query' => $queryText,
+                    'variables' => [
+                        'productId' => 'gid://shopify/Product/' . $productId,
+                        'first' => self::VARIANTS_PAGE_SIZE,
+                        'afterCursor' => $cursor,
+                    ],
+                ]);
 
-            if (isset($response->data) && isset($response->data->product) && isset($response->data->product->variants)) {
-                $variants = [];
+                if (!isset($response->data) || !isset($response->data->product) || !isset($response->data->product->variants)
+                    || !isset($response->data->product->variants->edges) || !is_array($response->data->product->variants->edges)) {
+                    if ($page > 1) {
+                        $this->log("getProductVariants - page " . $page . " illisible pour le produit " . $productId . " : lecture incomplète abandonnée (liste vide rendue)", LOG_WARNING);
+                    }
+                    // R1-L3 : lecture abandonnée, PAS « plafond de pages » : `hasNext` (vrai à la page précédente) est remis à faux pour que
+                    // le message de plafond ci-dessous ne soit pas journalisé à tort.
+                    $hasNext = false;
+                    $variants = [];
+                    break;
+                }
+
                 foreach ($response->data->product->variants->edges as $edge) {
                     $variant = $edge->node;
                     $variants[] = (object)[
@@ -5884,11 +6421,30 @@ class ShopifyApi
                     ];
                 }
 
-                $this->log("Retrieved " . count($variants) . " variants for product " . $productId, LOG_DEBUG);
+                $pageInfo = $response->data->product->variants->pageInfo ?? null;
+                $hasNext = is_object($pageInfo) && !empty($pageInfo->hasNextPage);
+                if ($hasNext) {
+                    $cursor = (is_object($pageInfo) && isset($pageInfo->endCursor) && is_string($pageInfo->endCursor) && $pageInfo->endCursor !== '') ? $pageInfo->endCursor : null;
+                    if ($cursor === null) {
+                        $this->log("getProductVariants - pagination sans curseur pour le produit " . $productId . " : lecture incomplète abandonnée (liste vide rendue)", LOG_WARNING);
+                        return [];
+                    }
+                }
+            } while ($hasNext && $page < self::VARIANTS_READ_MAX_PAGES);
+
+            if ($hasNext) {
+                $this->log("getProductVariants - plus de " . self::VARIANTS_READ_MAX_PAGES . " pages (" . (self::VARIANTS_READ_MAX_PAGES * self::VARIANTS_PAGE_SIZE)
+                    . " variantes) pour le produit " . $productId . " : lecture incomplète abandonnée (liste vide rendue)", LOG_ERR);
+                return [];
+            }
+
+            if (!empty($variants)) {
+                $this->log("Retrieved " . count($variants) . " variants for product " . $productId . " (" . $page . " page(s))", LOG_DEBUG);
                 return $variants;
             }
         } catch (Exception $e) {
             $this->log("Error retrieving variants for product " . $productId . ": " . $e->getMessage(), LOG_ERR);
+            return [];
         }
 
         $this->log("No variants found for product " . $productId, LOG_DEBUG);
@@ -6184,6 +6740,114 @@ class ShopifyApi
     }
 
     /**
+     * Complète la liste des variantes renvoyée par la mutation productSet (hotfix 2.6.10).
+     *
+     * La réponse de productSet ne porte que les 100 premières variantes (`variants(first: 100)` + `pageInfo`). Si Shopify
+     * annonce une page suivante (`hasNextPage`), cette méthode lit la SUITE par pagination à curseur (`pageInfo` + `endCursor`),
+     * en lecture FRAÎCHE (jamais un cache : la mutation vient de changer l'état), avec les champs dont les consommateurs ont besoin
+     * (id, sku, inventoryItem, inventoryPolicy). Réponse sans `pageInfo` mais pleine (>= 100 nœuds) : jugée tronquée, lecture complète
+     * depuis le début. Coût GraphQL demandé par page : 2 + 100 x (1 variante + inventoryItem 1) + produit = 204 points.
+     *
+     * Résultat TRI-ÉTAT : `['status' => 'ok', 'nodes' => [...]]` (liste COMPLÈTE) ou `['status' => 'unknown', 'nodes' => [...partiel],
+     * 'reason' => ...]` (page en échec, curseur absent, plafond de pages) : l'appelant NE DOIT PAS présenter `nodes` comme complet.
+     * Aucune exception propagée.
+     *
+     * @param object $shopifyProduct Nœud `product` de la réponse productSet
+     * @return array{status:string,nodes:array,reason?:string}
+     * @since 2.6.10
+     */
+    public function completeProductSetVariants($shopifyProduct)
+    {
+        $nodes = (is_object($shopifyProduct) && isset($shopifyProduct->variants->nodes) && is_array($shopifyProduct->variants->nodes))
+            ? $shopifyProduct->variants->nodes : array();
+        $pageInfo = (is_object($shopifyProduct) && isset($shopifyProduct->variants->pageInfo) && is_object($shopifyProduct->variants->pageInfo))
+            ? $shopifyProduct->variants->pageInfo : null;
+        $productGid = (is_object($shopifyProduct) && isset($shopifyProduct->id) && is_string($shopifyProduct->id)) ? $shopifyProduct->id : '';
+
+        if ($pageInfo !== null) {
+            if (empty($pageInfo->hasNextPage)) {
+                return array('status' => 'ok', 'nodes' => $nodes);
+            }
+            $cursor = (isset($pageInfo->endCursor) && is_string($pageInfo->endCursor) && $pageInfo->endCursor !== '') ? $pageInfo->endCursor : null;
+            if ($cursor === null) {
+                $this->log("completeProductSetVariants - hasNextPage sans curseur pour " . $productGid . " : variantes incomplètes", LOG_ERR);
+                return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'no_cursor');
+            }
+        } else {
+            if (count($nodes) < self::VARIANTS_PAGE_SIZE) {
+                return array('status' => 'ok', 'nodes' => $nodes);
+            }
+            // Réponse pleine et sans pageInfo : on ne peut pas prouver qu'elle est complète, relecture intégrale.
+            $this->log("completeProductSetVariants - réponse de " . count($nodes) . " variante(s) sans pageInfo pour " . $productGid . " : relecture intégrale", LOG_WARNING);
+            $nodes = array();
+            $cursor = null;
+        }
+
+        if ($productGid === '') {
+            return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'no_product_id');
+        }
+
+        $queryText = 'query readProductSetVariantsTail($productId: ID!, $first: Int!, $afterCursor: String) {
+            product(id: $productId) {
+                id
+                variants(first: $first, after: $afterCursor) {
+                    nodes {
+                        id
+                        sku
+                        inventoryItem {
+                            id
+                            tracked
+                            requiresShipping
+                            harmonizedSystemCode
+                            countryCodeOfOrigin
+                        }
+                        inventoryPolicy
+                    }
+                    pageInfo {
+                        hasNextPage
+                        endCursor
+                    }
+                }
+            }
+        }';
+
+        try {
+            for ($page = 1; $page <= self::VARIANTS_READ_MAX_PAGES; $page++) {
+                $response = $this->executeGraphQL([
+                    'query' => $queryText,
+                    'variables' => array('productId' => $productGid, 'first' => self::VARIANTS_PAGE_SIZE, 'afterCursor' => $cursor),
+                ]);
+                if (!is_object($response) || isset($response->errors) || !isset($response->data->product->variants->nodes)
+                    || !is_array($response->data->product->variants->nodes) || !isset($response->data->product->variants->pageInfo)
+                    || !is_object($response->data->product->variants->pageInfo)) {
+                    $this->log("completeProductSetVariants - page " . $page . " illisible pour " . $productGid . " : variantes incomplètes", LOG_ERR);
+                    return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'page_unreadable');
+                }
+                $connection = $response->data->product->variants;
+                foreach ($connection->nodes as $node) {
+                    $nodes[] = $node;
+                }
+                if (empty($connection->pageInfo->hasNextPage)) {
+                    $this->log("completeProductSetVariants - " . count($nodes) . " variante(s) au total pour " . $productGid, LOG_INFO);
+                    return array('status' => 'ok', 'nodes' => $nodes);
+                }
+                $cursor = (isset($connection->pageInfo->endCursor) && is_string($connection->pageInfo->endCursor) && $connection->pageInfo->endCursor !== '')
+                    ? $connection->pageInfo->endCursor : null;
+                if ($cursor === null) {
+                    $this->log("completeProductSetVariants - pagination sans curseur (page " . $page . ") pour " . $productGid, LOG_ERR);
+                    return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'no_cursor');
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->log("completeProductSetVariants - exception pour " . $productGid . " : " . $e->getMessage(), LOG_ERR);
+            return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'exception');
+        }
+
+        $this->log("completeProductSetVariants - plafond de " . self::VARIANTS_READ_MAX_PAGES . " pages atteint pour " . $productGid, LOG_ERR);
+        return array('status' => 'unknown', 'nodes' => $nodes, 'reason' => 'page_cap');
+    }
+
+    /**
      * Plafond de pages lues par readProductVariantsForAttach() (10 x 250 = 2 500 variantes, au-delà de ce que
      * Shopify accepte par produit) : au-delà, la lecture est déclarée 'unknown', jamais « complète ».
      */
@@ -6201,7 +6865,7 @@ class ShopifyApi
      *               d'être trouvé : un null est incohérent, pas « vide »), page suivante en échec ou incomplète,
      *               plafond de pages atteint. Jamais d'exception propagée, et JAMAIS une liste vide présentée comme saine.
      *
-     * Ne remplace PAS getProductVariants() (50 variantes sans pagination, `[]` en erreur) : utilisée ailleurs.
+     * Ne remplace PAS getProductVariants() (stock, lecture paginée par pages de 100 depuis le hotfix 2.6.10, `[]` si produit absent ou lecture incomplète) : utilisée ailleurs.
      *
      * @param string $shopifyProductId ID du produit Shopify (numérique ou gid://shopify/Product/…)
      * @return array{status:string,variants:array,optionNames:array,reason?:string} `reason` = 'page_cap' si le plafond de pages est atteint
@@ -6495,6 +7159,36 @@ class ShopifyApi
         $this->log("Reordering " . count($mediaIds) . " media for product " . $productId, LOG_DEBUG);
 
         return $this->executeGraphQL(['query' => $query, 'variables' => $variables]);
+    }
+
+    /**
+     * Lit le succès d'une réponse de reorderProductMedia() (productReorderMedia).
+     *
+     * 2.7.0 (ordre des images propagé à Shopify, D4) : la mutation est asynchrone (elle rend un `job`) et peut échouer de
+     * trois façons que l'appelant ne doit pas confondre avec un succès : erreurs GraphQL de niveau racine (`errors`),
+     * `mediaUserErrors` non vide, `job` absent (rien n'a été planifié). Statique et sans état : lisible sans client.
+     *
+     * @param mixed $response Valeur retournée par reorderProductMedia()
+     * @return bool true seulement si Shopify a accepté le réordonnancement (job rendu, aucune erreur)
+     * @since 2.7.0
+     */
+    public static function isReorderMediaSuccessful($response)
+    {
+        if (!is_object($response)) {
+            return false;
+        }
+        if (!empty($response->errors)) {
+            return false;
+        }
+        if (!isset($response->data) || !is_object($response->data)
+            || !isset($response->data->productReorderMedia) || !is_object($response->data->productReorderMedia)) {
+            return false;
+        }
+        $payload = $response->data->productReorderMedia;
+        if (!empty($payload->mediaUserErrors)) {
+            return false;
+        }
+        return !empty($payload->job) && is_object($payload->job) && !empty($payload->job->id);
     }
 
     /**
@@ -7622,7 +8316,7 @@ GRAPHQL;
      * @param string $collectionId The collection ID (legacy resource ID)
      * @return object|null Collection details or null if not found
      * @since 2.0.31
-     * @version     2.6.9 Story 66-7 : détail des sources (inclusion.conditions) + repli par boutique
+     * @version     2.6.10 Story 66-7 : détail des sources (inclusion.conditions) + repli par boutique
      */
     public function getCollectionDetails($collectionId)
     {
@@ -7992,7 +8686,7 @@ GRAPHQL;
      * @param string $collectionId The collection ID (legacy resource ID)
      * @return bool True if Smart Collection, false if Manual Collection
      * @since 2.0.31
-     * @version     2.6.9 Story 66-7 : CollectionConditionsSource sans condition = MANUAL
+     * @version     2.6.10 Story 66-7 : CollectionConditionsSource sans condition = MANUAL
      */
     public function isSmartCollection($collectionId)
     {

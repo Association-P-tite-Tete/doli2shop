@@ -9,13 +9,13 @@
  * catégorie/entité (CRON, écran stats, sync manuelle, recherche produit, preview mort) — avec des
  * divergences qui rendaient le symptôme illisible pour l'utilisateur : un écran pouvait afficher
  * "aucun produit à synchroniser" pendant que le CRON en poussait des centaines (dossier support
- * client, confirmé sur données de production le 23/08/2026).
+ * d'un client, confirmé sur données de production le 23/08/2026).
  *
  * Ce helper centralise :
  *   - le calcul de l'ARBRE de catégories (racine + tous ses descendants), tranché comme LA
  *     définition qui fait foi (AC1) — c'est le comportement du CRON, en production depuis des
  *     années, préféré à la "catégorie exacte" des écrans (plus restrictive, source du symptôme
- *     d'un client : son produit témoin est dans une sous-catégorie, jamais dans la racine) ;
+ *     signalé par un client : son produit témoin est dans une sous-catégorie, jamais dans la racine) ;
  *   - le filtre `entity` sur `llx_categorie` PENDANT la traversée de l'arbre (AC2) — absent avant
  *     cette story sur le chemin CRON, ce qui faisait fuiter les catégories de toutes les entités
  *     sur une installation Multi Company.
@@ -35,7 +35,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.5.2
  * @link        https://doli2shop.ptitetete.org
  */
@@ -336,7 +336,7 @@ class ProductScopeHelper
     /**
      * Journalise un diagnostic quand le périmètre catégorie calculé nécessite une explication —
      * PARTAGÉ par les 4 sites (CRON, écran stats, sync manuelle, recherche produit) pour que le
-     * prochain dossier support identique à un client laisse une trace exploitable au premier
+     * prochain dossier support identique à celui d'un client laisse une trace exploitable au premier
      * coup d'œil dans les journaux, plutôt qu'un LOG_INFO invisible à toute supervision qui ne
      * regarde que WARNING/ERR.
      *

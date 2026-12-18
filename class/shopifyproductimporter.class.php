@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.1.6
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -4061,8 +4061,8 @@ class ShopifyProductImporter
      *
      * 🔑 AC4 — chemin DÉRIVÉ, jamais reconstruit par concaténation supposée : deux clients
      * Multicompany entité 2 observés donnent des `filepath` DIFFÉRENTS
-     * (`2/produit/X840085071K` chez un client, `produit/P46` chez un autre client
-     * Corses, cf. constat du 10/09/2026 dans la story) selon que Multicompany partage ou non les
+     * (`2/produit/X840085071K` chez un client, `produit/P46` chez un autre
+     * client, cf. constat du 10/09/2026 dans la story) selon que Multicompany partage ou non les
      * répertoires de documents entre entités. `$dir` (= `getProductImageDir($product)`, déjà
      * basé sur `$conf->product->multidir_output[$product->entity]`) porte déjà cette différence :
      * on se contente de lui retirer le préfixe `DOL_DATA_ROOT`, EXACTEMENT comme le fait le cœur

@@ -10,7 +10,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.0.20
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -184,7 +184,7 @@ class ProductSearch
             // admin/sync_products.php (même $defaultCategoryId que le bloc de stats de la même page) :
             // avant ce correctif, la recherche pouvait retrouver un produit qu'une sous-catégorie
             // plus profonde que le premier niveau laissait échapper au bloc de stats — la même
-            // classe de symptôme que le dossier client (confirmé sur données de production
+            // classe de symptôme que le dossier d'un client (confirmé sur données de production
             // le 23/08/2026), à l'intérieur d'une seule et même page.
             //
             // Story 63-19 (AC2) : entité tranchée en faveur de `$conf->entity` — aligné sur les

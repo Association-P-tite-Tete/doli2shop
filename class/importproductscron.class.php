@@ -8,7 +8,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category cron
- * @version     2.6.9
+ * @version     2.6.11
  * @since 2.0.1
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert.steinbacher@xivtech.de>
@@ -552,6 +552,27 @@ class ImportProductsCron extends CommonObject
             // HIGH (re-review 27/09/2026, point 1) : produits DIFFÉRÉS (budget de polling déjà
             // épuisé, ou lot précédent encore en cours) — ni échec ni réussite.
             'images_differees' => (int) ($importer->imagesDeferredForBudgetCount ?? 0),
+            // 2.7.0 (re-review) : lots en vol / lecture incomplète (distincts du budget), renvois pour l'ordre plafonnés.
+            'images_lot_en_cours' => (int) ($importer->imagesDeferredInFlightCount ?? 0),
+            'images_ordre_plafonne' => (int) ($importer->imagesOrderResendCappedCount ?? 0),
+            // 2.7.0 (re-review 3) : renvois pour l'ordre aboutis, lots en vol remplacés après 24 h (statut lu), créations plafonnées,
+            // produit Shopify introuvable, lecture partielle durable.
+            'images_ordre_renvoyees' => (int) ($importer->imagesResentForOrderCount ?? 0),
+            'images_lot_expire' => (int) ($importer->imagesInFlightExpiredCount ?? 0),
+            'images_creation_plafonnee' => (int) ($importer->imagesCreationCappedCount ?? 0),
+            'images_creation_abandonnee' => (int) ($importer->imagesCreationAbandonedCount ?? 0),
+            'images_produit_introuvable' => (int) ($importer->imagesProductMissingCount ?? 0),
+            'images_lecture_partielle_durable' => (int) ($importer->imagesPartialReadStuckCount ?? 0),
+            // Portage 2.6.11 (review R1, Edge E6) : produits reportés pour lecture TRONQUÉE des médias Shopify (borne en cycles, au plus IMAGE_PARTIAL_READ_MAX_DEFERRALS reports consécutifs par produit).
+            'images_lecture_tronquee_reportee' => (int) ($importer->imagesDeferredPartialReadCount ?? 0),
+            // Portage 2.6.11 (review R2, Edge R2-E3 ; R4) : produits BLOQUES dont l'etat des medias ne peut pas etre ecrit pour une cause DETERMINISTE (plus aucune mutation, action requise).
+            'images_etat_non_ecrit' => (int) ($importer->imagesStateWriteStuckCount ?? 0),
+            // Portage 2.6.11 (review R4, Blind L2) : produits au plafond d'echecs TRANSITOIRES d'ecriture d'etat (aucune mutation, ecriture retentee a chaque cycle, reprise seule).
+            'images_etat_ecriture_retentee' => (int) ($importer->imagesStateWriteRetriedCount ?? 0),
+            // 2.6.11 : balayage des médias obsolètes (photos retirées de Dolibarr, doublons) : supprimés, refusés (absence non confirmée), plafonnés.
+            'images_obsoletes_supprimees' => (int) ($importer->imagesObsoleteSweepDeletedCount ?? 0),
+            'images_obsoletes_refusees' => (int) ($importer->imagesObsoleteSweepRefusedCount ?? 0),
+            'images_obsoletes_plafonnees' => (int) ($importer->imagesObsoleteSweepCappedCount ?? 0),
             'stock_emplacement_plafonne' => (int) ($importer->stockLocationCappedCount ?? 0),
         ];
     }
@@ -729,11 +750,82 @@ class ImportProductsCron extends CommonObject
 
         // Story hash-images-survit-a-la-purge-et-bloque-le-renvoi (AC2/AC3) : même convention —
         // compteur remonté par ImportProducts::syncProductAllImages(), auparavant totalement
-        // silencieux (LOG_INFO noyé). C'est LE signal du symptôme d'un client
-        // (13/09/2026) : hash Dolibarr identique mais Shopify ne détenait plus les médias attendus.
+        // silencieux (LOG_INFO noyé). C'est LE signal du symptôme signalé par un client
+        // (septembre 2026) : hash Dolibarr identique mais Shopify ne détenait plus les médias attendus.
         if (!empty($importer->imagesResyncForcedCount)) {
             $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->imagesResyncForcedCount . ' produit(s) avec images renvoyées après divergence Shopify (hash identique mais médias absents/différents, voir logs LOG_WARNING)';
             $this->log("[IMAGES] " . $importer->imagesResyncForcedCount . " produit(s) avec renvoi d'images forcé après divergence Shopify pour store " . $storeLabel, LOG_WARNING);
+        }
+
+        // 2.7.0 : renvois dus à l'ORDRE (correspondance ordonnée absente au premier passage après la mise à jour, ou périmée) —
+        // distincts de la divergence Shopify ci-dessus. Information, pas alerte : le premier passage consomme du quota d'API Shopify.
+        if (!empty($importer->imagesResentForOrderCount)) {
+            $this->log("[IMAGES] " . $importer->imagesResentForOrderCount . " produit(s) avec images renvoyées pour (ré)enregistrer l'ordre (correspondance absente ou périmée) pour store " . $storeLabel, LOG_INFO);
+        }
+
+        // 2.6.11 : balayage des médias obsolètes — information (supprimés, plafonnés) ou alerte (refusés : absence non confirmée, rien supprimé).
+        if (!empty($importer->imagesObsoleteSweepDeletedCount)) {
+            $this->log("[IMAGES] " . $importer->imagesObsoleteSweepDeletedCount . " media(s) obsolete(s) supprime(s) chez Shopify (photo retiree de Dolibarr ou doublon) pour store " . $storeLabel, LOG_INFO);
+        }
+        if (!empty($importer->imagesObsoleteSweepCappedCount)) {
+            $this->log("[IMAGES] " . $importer->imagesObsoleteSweepCappedCount . " produit(s) avec des suppressions de medias obsoletes reportees au prochain cycle (plafond) pour store " . $storeLabel, LOG_INFO);
+        }
+        if (!empty($importer->imagesObsoleteSweepRefusedCount)) {
+            $refs = implode(', ', $importer->imagesObsoleteSweepRefusedRefs);
+            if ($importer->imagesObsoleteSweepRefusedCount > count($importer->imagesObsoleteSweepRefusedRefs)) {
+                $refs .= ' (+' . ($importer->imagesObsoleteSweepRefusedCount - count($importer->imagesObsoleteSweepRefusedRefs)) . ')';
+            }
+            $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->imagesObsoleteSweepRefusedCount . ' produit(s) dont le balayage des medias obsoletes est refuse (absence non confirmee, rien supprime) : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesObsoleteSweepRefusedCount . " produit(s) avec balayage des medias obsoletes refuse (absence non confirmee) pour store " . $storeLabel . " : " . $refs, LOG_WARNING);
+        }
+
+        // 2.7.0 (re-review) : renvoi pour l'ordre PLAFONNÉ (n'aboutit pas après 3 tentatives) — alerte, une cause est à corriger.
+        if (!empty($importer->imagesOrderResendCappedCount)) {
+            $refs = implode(', ', $importer->imagesOrderResendCappedRefs);
+            if ($importer->imagesOrderResendCappedCount > count($importer->imagesOrderResendCappedRefs)) {
+                $refs .= ' (+' . ($importer->imagesOrderResendCappedCount - count($importer->imagesOrderResendCappedRefs)) . ')';
+            }
+            $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->imagesOrderResendCappedCount
+                . ' produit(s) dont le renvoi des images pour l\'ordre n\'aboutit pas (plafonne apres 3 tentatives) : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesOrderResendCappedCount . " produit(s) avec renvoi pour l'ordre plafonne pour store " . $storeLabel . " : " . $refs, LOG_WARNING);
+        }
+
+        // 2.7.0 (re-review 3) : création de médias PLAFONNÉE (3 tentatives sans succès intégral pour le même contenu, tous chemins) — alerte.
+        if (!empty($importer->imagesCreationCappedCount)) {
+            $refs = implode(', ', $importer->imagesCreationCappedRefs);
+            if ($importer->imagesCreationCappedCount > count($importer->imagesCreationCappedRefs)) {
+                $refs .= ' (+' . ($importer->imagesCreationCappedCount - count($importer->imagesCreationCappedRefs)) . ')';
+            }
+            $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->imagesCreationCappedCount
+                . ' produit(s) dont la creation d\'images n\'aboutit pas (plafonnee apres 3 tentatives pour le meme contenu) : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesCreationCappedCount . " produit(s) avec creation d'images plafonnee pour store " . $storeLabel . " : " . $refs, LOG_WARNING);
+        }
+
+        // 2.7.0 (re-review 5, M1) : création de médias ABANDONNÉE (9 tentatives cumulées sans succès intégral, décroissance de 24 h comprise) — alerte ERR.
+        if (!empty($importer->imagesCreationAbandonedCount)) {
+            $refs = implode(', ', $importer->imagesCreationAbandonedRefs);
+            if ($importer->imagesCreationAbandonedCount > count($importer->imagesCreationAbandonedRefs)) {
+                $refs .= ' (+' . ($importer->imagesCreationAbandonedCount - count($importer->imagesCreationAbandonedRefs)) . ')';
+            }
+            $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->imagesCreationAbandonedCount
+                . ' produit(s) dont la creation d\'images est ABANDONNEE (9 tentatives cumulees sans succes, plus aucune creation automatique) : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesCreationAbandonedCount . " produit(s) avec creation d'images ABANDONNEE pour store " . $storeLabel . " : " . $refs, LOG_ERR);
+        }
+
+        // 2.7.0 (re-review 3) : produit Shopify absent/illisible, ou lecture des medias partielle durable (portage 2.6.11 : au-dela de IMAGE_PARTIAL_READ_MAX_DEFERRALS reports consecutifs, borne en cycles).
+        if (!empty($importer->imagesProductMissingCount)) {
+            $this->log("[IMAGES] " . $importer->imagesProductMissingCount . " produit(s) dont le produit Shopify est introuvable (aucune image envoyee) pour store " . $storeLabel . " : " . implode(', ', $importer->imagesProductMissingRefs), LOG_WARNING);
+        }
+        if (!empty($importer->imagesPartialReadStuckCount)) {
+            $this->log("[IMAGES] " . $importer->imagesPartialReadStuckCount . " produit(s) dont la lecture des medias Shopify reste partielle au-dela de " . ImportProducts::IMAGE_PARTIAL_READ_MAX_DEFERRALS . " reports consecutifs pour store " . $storeLabel . " : " . implode(', ', $importer->imagesPartialReadStuckRefs), LOG_ERR);
+        }
+        // Portage 2.6.11 (review R2, Edge R2-E3 ; R4) : produits dont l'etat des medias ne peut pas etre ecrit pour une cause deterministe : plus aucune mutation Shopify tant que la cause n'est pas corrigee.
+        if (!empty($importer->imagesStateWriteStuckCount)) {
+            $this->log("[IMAGES] " . $importer->imagesStateWriteStuckCount . " produit(s) BLOQUES (action requise) : etat des medias non ecrivable (cause deterministe : etat trop volumineux, ligne hors de la boutique) ; aucune mutation Shopify ni media retire pour store " . $storeLabel . " : " . implode(', ', $importer->imagesStateWriteStuckRefs), LOG_ERR);
+        }
+        // Portage 2.6.11 (review R4, Blind L2) : plafond d'echecs TRANSITOIRES (ImportProducts::IMAGE_STATE_WRITE_MAX_FAILURES) : l'ecriture d'etat est retentee a chaque cycle, aucun renvoi chez Shopify, reprise seule.
+        if (!empty($importer->imagesStateWriteRetriedCount)) {
+            $this->log("[IMAGES] " . $importer->imagesStateWriteRetriedCount . " produit(s) au plafond de " . ImportProducts::IMAGE_STATE_WRITE_MAX_FAILURES . " echecs consecutifs d'ecriture d'etat : ecriture retentee a chaque cycle, aucun renvoi chez Shopify, reprise automatique des qu'elle reussit pour store " . $storeLabel . " : " . implode(', ', $importer->imagesStateWriteRetriedRefs), LOG_WARNING);
         }
 
         // Même convention, pour le cas où le module ne trouve AUCUNE image à envoyer : l'abandon
@@ -773,6 +865,31 @@ class ImportProductsCron extends CommonObject
             $this->log("[IMAGES] " . $importer->imagesDeleteFailedCount . " produit(s) en echec de suppression pour store " . $storeLabel . " : " . $refs, LOG_ERR);
         }
 
+        // 2.7.0 (re-review) : produits reportes parce qu'un lot de medias deja cree est en cours de traitement (ou statut illisible),
+        // ou parce que la lecture des medias Shopify est incomplete — distincts du budget de polling ci-dessous.
+        if (!empty($importer->imagesDeferredInFlightCount)) {
+            $refs = implode(', ', $importer->imagesDeferredInFlightRefs);
+            if ($importer->imagesDeferredInFlightCount > count($importer->imagesDeferredInFlightRefs)) {
+                $refs .= ' (+' . ($importer->imagesDeferredInFlightCount - count($importer->imagesDeferredInFlightRefs)) . ')';
+            }
+            $this->output .= "\n" . '[INFO] Store ' . $storeLabel . ': ' . $importer->imagesDeferredInFlightCount
+                . ' produit(s) reporte(s) (lot de medias en cours de traitement ou statut illisible), priorite au prochain cycle : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesDeferredInFlightCount . " produit(s) reporte(s) (lot en cours ou statut illisible) pour store " . $storeLabel . " : " . $refs, LOG_INFO);
+        }
+
+        // Portage 2.6.11 (review R1, Edge E6) : produits reportes parce que la lecture des medias Shopify a ete TRONQUEE (debit epuise en cours de pagination) :
+        // aucune creation ni suppression ce cycle, nouvelle lecture au suivant (au plus IMAGE_PARTIAL_READ_MAX_DEFERRALS reports consecutifs par produit, puis comportement 2.6.10).
+        if (!empty($importer->imagesDeferredPartialReadCount)) {
+            $refs = implode(', ', $importer->imagesDeferredPartialReadRefs);
+            if ($importer->imagesDeferredPartialReadCount > count($importer->imagesDeferredPartialReadRefs)) {
+                $refs .= ' (+' . ($importer->imagesDeferredPartialReadCount - count($importer->imagesDeferredPartialReadRefs)) . ')';
+            }
+            $this->output .= "\n" . '[INFO] Store ' . $storeLabel . ': ' . $importer->imagesDeferredPartialReadCount
+                . ' produit(s) reporte(s) (lecture des medias Shopify tronquee), aucune image creee ni supprimee, nouvelle lecture au prochain cycle : ' . $refs;
+            $this->log("[IMAGES] " . $importer->imagesDeferredPartialReadCount . " produit(s) reporte(s) (lecture des medias Shopify tronquee) pour store " . $storeLabel . " : " . $refs, LOG_INFO);
+        }
+
+
         // HIGH (re-review 27/09/2026, point 1) : produits DIFFEREES (budget de polling deja
         // epuise, ou lot precedent encore en cours de traitement) - ni echec ni reussite, mais
         // traites en PRIORITE au prochain cycle.
@@ -782,7 +899,7 @@ class ImportProductsCron extends CommonObject
                 $refs .= ' (+' . ($importer->imagesDeferredForBudgetCount - count($importer->imagesDeferredForBudgetRefs)) . ')';
             }
             $this->output .= "\n" . '[INFO] Store ' . $storeLabel . ': ' . $importer->imagesDeferredForBudgetCount
-                . ' produit(s) differe(s) (budget de polling epuise ou lot precedent en cours), priorite au prochain cycle : ' . $refs;
+                . ' produit(s) differe(s) (budget de polling epuise), priorite au prochain cycle : ' . $refs;
             $this->log("[IMAGES] " . $importer->imagesDeferredForBudgetCount . " produit(s) differe(s) pour store " . $storeLabel . " : " . $refs, LOG_INFO);
         }
 

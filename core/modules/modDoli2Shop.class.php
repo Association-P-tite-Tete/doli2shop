@@ -10,7 +10,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       1.0.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -120,7 +120,8 @@ class modDoli2Shop extends DolibarrModules
             'doli2shop_customers',             // Story 66-6 — Lien client Shopify <-> tiers (entity, fk_store, id client)
             'doli2shop_cleanup_guard',         // 2.6.3 — Disjoncteur persisté de l'auto-nettoyage des mappings (entity, fk_store)
             'doli2shop_order_import_failures', // 2.6.3 — Commandes Shopify dont l'import a échoué (raison, tentatives, état)
-            'doli2shop_refunds'                // 2.6.3 — Remboursements Shopify traités (avoir, paiement négatif, état)
+            'doli2shop_refunds',               // 2.6.3 — Remboursements Shopify traités (avoir, paiement négatif, état)
+            'doli2shop_expedition_repairs'     // 2.6.12 — Registre de la réparation automatique des expéditions de kits faussées
             // Note: doli2shop_storedetails retiré - table dépréciée depuis v2.1.1, migrée vers llx_const
         );
         
@@ -436,6 +437,7 @@ class modDoli2Shop extends DolibarrModules
 			// entité) — les fichiers .sql historiques ne sont volontairement PAS modifiés
 			// (contenu figé chez les clients).
 			dol_include_once('/doli2shop/class/MigrationManager.class.php');
+			dol_include_once('/doli2shop/class/partialmappingcatchup.class.php');
 
 			try {
 				$migrationManager = new MigrationManager($this->db, $conf->entity);
@@ -701,17 +703,59 @@ class modDoli2Shop extends DolibarrModules
 					[
 						'version' => '2.6.3f_2.6.3g',
 						'file' => dol_buildpath('/doli2shop/sql/update_2.6.3f_2.6.3g.sql', 0)
+					],
+					// 2.6.11 (spec variantes-mapping-partiel-50-non-rattrape-par-le-cycle) — DML SEULE : remet
+					// last_content_sync a NULL sur les produits parents a au moins 50 declinaisons mappees dont une
+					// declinaison en vente n'a pas d'id Shopify (mapping partiel de la 2.6.9), pour que le cycle les
+					// renvoie une fois en contenu. Aucune dependance a la boutique par defaut (aucune lecture de
+					// llx_doli2shop_stores) : pas de conflit avec l'invariant migration/seeding. Une fois PAR ENTITE (comme
+					// l'historique) : MigrationManager pose @doli2shop_migration_entity que le fichier lit.
+					[
+						'version' => '2.6.10_2.6.11',
+						'file' => dol_buildpath('/doli2shop/sql/catchup_2.6.10_2.6.11.sql', 0)
+					],
+					// 2.6.12 (story expedition-kits-faussees-reparation-automatique) — DML SEULE : arme (etat 'pending') la reparation
+					// AUTOMATIQUE, une seule fois PAR ENTITE, des expeditions de kits faussees avant la 2.6.11. La table du registre
+					// (llx_doli2shop_expedition_repairs) vient de son fichier llx_*. Le fichier s'appelle catchup_* (jamais update_*) : une
+					// reactivation ne remet pas l'etat a 'pending' (historique par entite de MigrationManager).
+					[
+						'version' => '2.6.11_2.6.12',
+						'file' => dol_buildpath('/doli2shop/sql/catchup_2.6.11_2.6.12.sql', 0)
 					]
 				];
 
 				$allMigrationsSuccess = true;
 				foreach ($migrations as $migration) {
+					// Rattrapage 2.6.10_2.6.11 : (1) n'est jamais lancé si les tables du cœur qu'il lit manquent (sinon le
+					// fichier saute en silence et l'historique l'enregistre en succès : rattrapage perdu pour toujours) ; il
+					// reste non enregistré et sera retenté à l'activation suivante ; (2) son journal « N produit(s) marqué(s) »
+					// n'est écrit qu'après une exécution RÉUSSIE (pas de « 0 » après un échec).
+					$partialMappingPending = false;
+					if ($migration['version'] === PartialMappingCatchup::MIGRATION_VERSION) {
+						try {
+							$partialMappingPending = !$migrationManager->isMigrationApplied($migration['version']);
+						} catch (\Throwable $e) {
+							$partialMappingPending = false;
+						}
+						if ($partialMappingPending && PartialMappingCatchup::prerequisiteTablesPresent($this->db) !== true) {
+							$allMigrationsSuccess = false;
+							dol_syslog("Doli2Shop: migration " . $migration['version'] . " NON executee : table du coeur manquante ou presence illisible (llx_product, llx_product_attribute_combination ou llx_doli2shop_products) ; non enregistree, retentee a la prochaine activation", LOG_WARNING);
+							continue;
+						}
+					}
+
 					$success = $migrationManager->executeMigration($migration['version'], $migration['file']);
 					if (!$success) {
 						$allMigrationsSuccess = false;
 						dol_syslog("Doli2Shop: Migration {$migration['version']} failed", LOG_WARNING);
+					} elseif ($partialMappingPending) {
+						PartialMappingCatchup::reportAfterSuccessfulRun($this->db, (int) $conf->entity);
 					}
 				}
+
+				// Rattrapage 2.6.10_2.6.11 par entité : signale les AUTRES entités qui ont des produits mais pas encore leur
+				// enregistrement (le module ne marque jamais à travers les entités ; consigne : réactiver dans chacune).
+				PartialMappingCatchup::reportOtherEntitiesWithoutCatchup($this->db, (int) $conf->entity);
 
 				if ($allMigrationsSuccess) {
 					dol_syslog("Doli2Shop: All SQL migrations completed successfully", LOG_INFO);

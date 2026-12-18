@@ -11,7 +11,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       1.0.0
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -159,13 +159,22 @@ function doli2shopFormatRelativeTime($datetime)
  * « Forcer le renvoi complet » : état de `shopify_media_ids` (JSON décodé) remis à neuf pour qu'un lot READY ne soit pas réutilisé.
  * Invalide le hash composite (`hash` = null) — sinon le chemin « lot réutilisé » de ImportProducts::syncProductAllImages() réutilise
  * le lot et la création n'a jamais lieu — et efface les clés de réconciliation « variante - média » (`media_fp`, marqueur
- * `variants_linked_hash`, compteur `variants_link_attempts`), le renvoi unique `resend_done`, le compteur d'adoption `fp_adopt_attempts`, le compteur de reports `fp_adopt_deferrals`, les listes `fp_absent` et `fp_absent_pending`, le compteur de renvois `resend_attempts`, le marqueur `resend_partial` et la carte d'échecs d'adoption par id `fp_fail`. Toute autre clé (`ids`, clés inconnues d'une version future) est conservée.
+ * `variants_linked_hash`, compteur `variants_link_attempts`), le renvoi unique `resend_done`, le compteur d'adoption `fp_adopt_attempts`, le compteur de reports `fp_adopt_deferrals`, les listes `fp_absent` et `fp_absent_pending`, le compteur de renvois `resend_attempts`, le marqueur `resend_partial` et la carte d'échecs d'adoption par id `fp_fail` et (2.6.11, review R3) le compteur de reports pour lecture tronquée `partial_read_deferrals` (2.6.11, review R2 : aussi `partial_read_throttled` et `product_absent_deferrals` ; review R2 du balayage : aussi le refus mémorisé `sweep_refusal`, pour que le balayage se rouvre tout de suite) (jamais `variant_media_restore`, conservée).
  *
- * @param array $mediaState JSON décodé de `shopify_media_ids`
+ * Report dans 2.7.0 (amendement A6) : POINT UNIQUE de remise à zéro de l'UNION des clés. S'y ajoutent les clés de 2.7.0 (correspondance ordonnée
+ * `order`, `order_applied`, `order_candidate`, compteur de renvois pour l'ordre `order_resend_attempts`, horodatages de lot en vol
+ * `inflight_since` / `partial_read_since`, compteurs de création `creation_attempts`, `creation_attempt_at`, `creation_attempts_total`) : « hash nul
+ * mais ordre conservé » est exactement le défaut que le D6 de 2.7.0 a corrigé. Le jeton d'écriture `write_token` est REMPLACÉ par `$writeToken`
+ * (retiré si null). `ids` (preuve de provenance : les anciens médias du module sont supprimés une fois les nouveaux créés) et les clés
+ * inconnues d'une version future sont conservés.
+ *
+ * @param array       $mediaState JSON décodé de `shopify_media_ids`
+ * @param string|null $writeToken Jeton d'écriture de la remise à zéro (type `r…`, ImportProducts::newWriteToken(true)) ; null = clé retirée
+ * @param bool        $forceResend Poser `force_resend` (ligne lue par la synchronisation) ; false : lignes de repli et parent, remises à zéro sans le marqueur
  * @return array État remis à neuf
  * @since 2.6.9
  */
-function doli2shopResetMediaStateForForcedResend(array $mediaState)
+function doli2shopResetMediaStateForForcedResend(array $mediaState, $writeToken = null, $forceResend = true)
 {
     // JSON ancien « liste plate » (sans clé `ids`) : json_encode d'une liste augmentée de `hash` donnerait un objet {"0":...} ; l'état
     // est de toute façon lu comme vide par ImportProducts::decodeKnownModuleMediaIds(), on ne le touche pas.
@@ -173,7 +182,17 @@ function doli2shopResetMediaStateForForcedResend(array $mediaState)
         return $mediaState;
     }
     $mediaState['hash'] = null;
-    unset($mediaState['media_fp'], $mediaState['variants_linked_hash'], $mediaState['variants_link_attempts'], $mediaState['media_pending_delete'], $mediaState['media_pending_cycles'], $mediaState['resend_done'], $mediaState['fp_adopt_attempts'], $mediaState['fp_adopt_deferrals'], $mediaState['fp_absent'], $mediaState['fp_absent_pending'], $mediaState['resend_attempts'], $mediaState['resend_partial'], $mediaState['fp_fail']);
+    unset($mediaState['force_resend'], $mediaState['fp_budget_deferrals'], $mediaState['media_fp'], $mediaState['variants_linked_hash'], $mediaState['variants_link_attempts'], $mediaState['media_pending_delete'], $mediaState['media_pending_cycles'], $mediaState['resend_done'], $mediaState['fp_adopt_attempts'], $mediaState['fp_adopt_deferrals'], $mediaState['fp_absent'], $mediaState['fp_absent_pending'], $mediaState['resend_attempts'], $mediaState['resend_partial'], $mediaState['fp_fail'], $mediaState['partial_read_deferrals'], $mediaState['partial_read_throttled'], $mediaState['product_absent_deferrals'], $mediaState['sweep_refusal']);
+    // Clés de 2.7.0 (ordre, lots en vol, compteurs de création) : remises à zéro avec le hash.
+    unset($mediaState['order'], $mediaState['order_applied'], $mediaState['order_candidate'], $mediaState['order_resend_attempts'], $mediaState['inflight_since'], $mediaState['partial_read_since'], $mediaState['creation_attempts'], $mediaState['creation_attempt_at'], $mediaState['creation_attempts_total'], $mediaState['write_token']);
+    if (is_string($writeToken) && $writeToken !== '') {
+        $mediaState['write_token'] = $writeToken;
+        // A13 : « Forcer le renvoi complet » (appelé avec son jeton) est le SEUL renvoi complet voulu : sans ce marqueur, l'adoption par contenu
+        // reconnaîtrait les médias présents et rien ne serait renvoyé. Retiré par la création suivante (état neuf).
+        if ($forceResend) {
+            $mediaState['force_resend'] = true;
+        }
+    }
     return $mediaState;
 }
 
@@ -188,22 +207,141 @@ function doli2shopResetMediaStateForForcedResend(array $mediaState)
  * @param int    $productId   Produit Dolibarr (parent ou simple)
  * @param int    $storeId     Boutique courante (0 = chemin historique, sans filtre)
  * @param bool   $isDefaultStore La boutique courante est la boutique par défaut
+ * @param int[]  $extraProductIds Identifiants Dolibarr de déclinaisons connues de l'appelant, inclus même si `fk_product_parent` n'est pas renseigné (report 2.6.9 dans 2.7.0)
  * @return string
  * @since 2.6.9
  */
-function doli2shopBuildForcedResendMediaRowsSql($tablePrefix, $entity, $productId, $storeId, $isDefaultStore)
+function doli2shopBuildForcedResendMediaRowsSql($tablePrefix, $entity, $productId, $storeId, $isDefaultStore, array $extraProductIds = array())
 {
+    $extraScope = '';
+    $extraIds = array();
+    foreach ($extraProductIds as $extraProductId) {
+        if ((int) $extraProductId > 0) {
+            $extraIds[] = (int) $extraProductId;
+        }
+    }
+    if (!empty($extraIds)) {
+        $extraScope = " OR fk_product IN (" . implode(',', $extraIds) . ")";
+    }
     $storeScope = '';
     if ((int) $storeId > 0) {
         $storeScope = $isDefaultStore
             ? " AND (fk_store = " . (int) $storeId . " OR fk_store = 0)"
             : " AND fk_store = " . (int) $storeId;
     }
-    return "SELECT id, shopify_media_ids FROM " . $tablePrefix . "doli2shop_products"
-        . " WHERE (fk_product = " . (int) $productId . " OR fk_product_parent = " . (int) $productId . ")"
+    return "SELECT id, fk_product, shopify_media_ids FROM " . $tablePrefix . "doli2shop_products"
+        . " WHERE (fk_product = " . (int) $productId . " OR fk_product_parent = " . (int) $productId . $extraScope . ")"
         . " AND entity = " . (int) $entity . " AND shopify_media_ids IS NOT NULL AND shopify_media_ids <> ''"
         . " AND shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'"
         . $storeScope;
+}
+
+/**
+ * Expression régulière (MySQL/MariaDB) d'un entier décimal >= `$min` (sans zéro de tête, comme un entier JSON). Les seuils de l'alerte de santé viennent des
+ * constantes de ImportProducts : aucun seuil n'est écrit en dur dans le SQL.
+ *
+ * @param int $min Borne inférieure (>= 0)
+ * @return string Groupe `( ... )` à insérer dans une expression régulière
+ * @since 2.7.0
+ */
+function doli2shopRegexIntegerAtLeast($min)
+{
+    $digits = (string) max(0, (int) $min);
+    $length = strlen($digits);
+    $alternatives = array('[0-9]{' . ($length + 1) . ',}');
+    for ($position = 0; $position < $length; $position++) {
+        $digit = (int) $digits[$position];
+        if ($digit < 9) {
+            $rest = $length - $position - 1;
+            $alternatives[] = substr($digits, 0, $position) . '[' . ($digit + 1) . '-9]' . ($rest > 0 ? '[0-9]{' . $rest . '}' : '');
+        }
+    }
+    $alternatives[] = $digits;
+    return '(' . implode('|', $alternatives) . ')';
+}
+
+/**
+ * SQL des produits dont l'ADOPTION par contenu des images est reportée de façon chronique ou par le budget de téléchargement (décision D3, report 2.6.9 dans
+ * 2.7.0) : `fp_adopt_deferrals` > `$maxDeferrals` (reports imputables au produit : média pas READY, panne de transport durable) ou `fp_budget_deferrals`
+ * >= `$budgetWarn` (reports consécutifs dus au budget du cycle). Lecture seule, bornée à l'entité et à la boutique (`$fkStoreSql`, sur la colonne
+ * `d.fk_store`). Source UNIQUE de l'écran de santé (doli2shopDeferredAdoptionCheck()) : `count` et `refs` sont les requêtes SANS leur mot initial `SELECT `
+ * (l'appelant écrit `"SELECT " . $sql['count']`, ce qui garde le SELECT lisible au recensement des écritures) ; le compte et la liste partagent la même jointure
+ * `product` et comptent des PRODUITS (`COUNT(DISTINCT d.fk_product)`), pas des lignes d'état. Préfiltre `LIKE` avant chaque `REGEXP`.
+ *
+ * @param string $tablePrefix  Préfixe des tables (MAIN_DB_PREFIX)
+ * @param int    $entity       Entité courante
+ * @param string $fkStoreSql   Condition de boutique sur `d.fk_store` (déjà construite par l'appelant) ; '' = aucun filtre (chemin historique, `getStoreId()` = 0) ; parenthésée ici
+ * @param int    $maxDeferrals Plafond de reports chroniques (ImportProducts::IMAGE_ADOPTION_MAX_DEFERRALS) : alerte au-delà
+ * @param int    $budgetWarn   Seuil de reports budgétaires consécutifs (ImportProducts::IMAGE_ADOPTION_BUDGET_DEFERRALS_WARN) : alerte à partir de
+ * @param int    $limit        Nombre maximal de références rendues
+ * @return array{count:string,refs:string} Requêtes SQL sans leur `SELECT ` initial (compte de produits, références)
+ * @since 2.7.0
+ */
+function doli2shopBuildDeferredAdoptionSql($tablePrefix, $entity, $fkStoreSql, $maxDeferrals, $budgetWarn, $limit = 20)
+{
+    $chronicKey = '"fp_adopt_deferrals":';
+    $budgetKey = '"fp_budget_deferrals":';
+    $from = " FROM " . $tablePrefix . "doli2shop_products d INNER JOIN " . $tablePrefix . "product p ON p.rowid = d.fk_product";
+    // Portage 2.6.11 (review R1, Blind M3 ; ADAPTE) : condition de boutique vide (chemin historique, getStoreId() = 0 : aucun filtre) = aucune clause (jamais
+    // `AND  AND`, SQL invalide) ; toute condition fournie est PARENTHÉSÉE (un `OR` nu avalerait `d.entity = X` et compterait les lignes d'une autre entité).
+    $fkStoreSql = trim((string) $fkStoreSql);
+    $storeClause = $fkStoreSql === '' ? '' : " AND (" . $fkStoreSql . ")";
+    $where = " WHERE d.entity = " . (int) $entity . $storeClause
+        . " AND d.shopifyProductId NOT LIKE 'TEMP\\_LOCK\\_%'"
+        . " AND ((d.shopify_media_ids LIKE '%" . $chronicKey . "%' AND d.shopify_media_ids REGEXP '" . $chronicKey . doli2shopRegexIntegerAtLeast((int) $maxDeferrals + 1) . "[,}]')"
+        . " OR (d.shopify_media_ids LIKE '%" . $budgetKey . "%' AND d.shopify_media_ids REGEXP '" . $budgetKey . doli2shopRegexIntegerAtLeast((int) $budgetWarn) . "[,}]'))";
+    return array(
+        'count' => "COUNT(DISTINCT d.fk_product) as total" . $from . $where,
+        'refs' => "DISTINCT p.ref as ref" . $from . $where . " ORDER BY p.ref LIMIT " . (int) $limit,
+    );
+}
+
+/**
+ * Ligne d'alerte de l'écran de santé (décision D3) : produits dont l'adoption par contenu des images reste reportée, pour UNE boutique. Rend null s'il n'y
+ * en a aucun (ou si la lecture échoue). Les références (20 au plus) et le total viennent des MÊMES requêtes (doli2shopBuildDeferredAdoptionSql()).
+ *
+ * @param object $db           Base Dolibarr
+ * @param object $langs        Traductions
+ * @param string $tablePrefix  Préfixe des tables
+ * @param int    $entity       Entité courante
+ * @param string $fkStoreCond  Condition de boutique sur la colonne NUE `fk_store` (re-préfixée `d.` ici)
+ * @param string $storeLabel   Libellé de la boutique
+ * @param int    $maxDeferrals Plafond de reports chroniques
+ * @param int    $budgetWarn   Seuil de reports budgétaires consécutifs
+ * @param int    $limit        Nombre maximal de références
+ * @return array{label:string,value:string,status:string,note:string}|null
+ * @since 2.7.0
+ */
+function doli2shopDeferredAdoptionCheck($db, $langs, $tablePrefix, $entity, $fkStoreCond, $storeLabel, $maxDeferrals, $budgetWarn, $limit = 20)
+{
+    // Portage 2.6.11 (review R1, Blind M3 ; ADAPTE) : préfixage `d.` par mot entier, jamais doublé (`d.fk_store` déjà préfixé reste tel quel).
+    $prefixedStoreCond = preg_replace('/(?<![\w.`])fk_store(?!\w)/', 'd.fk_store', (string) $fkStoreCond);
+    $deferredSql = doli2shopBuildDeferredAdoptionSql($tablePrefix, $entity, $prefixedStoreCond, $maxDeferrals, $budgetWarn, $limit);
+    $sqlDeferredCount = "SELECT " . $deferredSql['count'];
+    $resDeferred = $db->query($sqlDeferredCount);
+    if (!$resDeferred) {
+        return null;
+    }
+    $objDeferred = $db->fetch_object($resDeferred);
+    $deferredTotal = $objDeferred ? (int) $objDeferred->total : 0;
+    if ($deferredTotal <= 0) {
+        return null;
+    }
+    $deferredRefs = array();
+    $sqlDeferredRefs = "SELECT " . $deferredSql['refs'];
+    $resDeferredRefs = $db->query($sqlDeferredRefs);
+    if ($resDeferredRefs) {
+        while ($objRef = $db->fetch_object($resDeferredRefs)) {
+            $deferredRefs[] = (string) $objRef->ref;
+        }
+    }
+    $refsText = implode(', ', $deferredRefs) . ($deferredTotal > count($deferredRefs) ? ' (+' . ($deferredTotal - count($deferredRefs)) . ')' : '');
+    return array(
+        'label' => $langs->transnoentities('HealthAdoptionDeferredLabel', doli2shopTransParam($storeLabel)),
+        'value' => $langs->transnoentities('HealthAdoptionDeferredValue', (int) $deferredTotal, doli2shopTransParam($refsText)),
+        'status' => 'warning',
+        'note' => $langs->transnoentities('HealthAdoptionDeferredNote'),
+    );
 }
 
 /**
@@ -214,17 +352,19 @@ function doli2shopBuildForcedResendMediaRowsSql($tablePrefix, $entity, $productI
  * @param int         $entity      Entité courante
  * @param int         $productId   Produit Dolibarr
  * @param object|null $store       Boutique courante (rowid, is_default) ou null
+ * @param int[]       $extraProductIds Déclinaisons connues de l'appelant (voir doli2shopBuildForcedResendMediaRowsSql())
  * @return string
  * @since 2.6.9
  */
-function doli2shopBuildForcedResendMediaRowsSqlForStore($tablePrefix, $entity, $productId, $store)
+function doli2shopBuildForcedResendMediaRowsSqlForStore($tablePrefix, $entity, $productId, $store, array $extraProductIds = array())
 {
     return doli2shopBuildForcedResendMediaRowsSql(
         $tablePrefix,
         (int) $entity,
         (int) $productId,
         ($store && isset($store->rowid)) ? (int) $store->rowid : 0,
-        ($store && !empty($store->is_default))
+        ($store && !empty($store->is_default)),
+        $extraProductIds
     );
 }
 
@@ -343,6 +483,10 @@ function doli2shopGetPerStoreKeysByTab(string $tab): array
                 'bundle_lines_behavior',
                 'sync_non_paid_orders',
                 'auto_classify_billed',
+                // 2.6.14 (commandes-tag-shopify-exclusion-import) : listés ici pour que « Réinitialiser l'onglet » supprime aussi
+                // ces overrides ; les tags d'exclusion ne sont PAS hérités du global (badge dédié, pas doli2shopPerStoreBadge()).
+                'order_excluded_tags',
+                'order_tags_to_private_note',
             ];
         case 'products':
             return [
@@ -415,6 +559,63 @@ function doli2shopBuildProductsTabValues($syncDirection)
         unset($values['sync_products_direction']);
     }
     return $values;
+}
+
+/**
+ * Valeurs des réglages de tags Shopify de l'onglet « Commandes » de admin/setup.php (2.6.14, story
+ * commandes-tag-shopify-exclusion-import, AC1 à AC3 et AC24), lues du POST et VALIDÉES avant toute écriture de l'onglet.
+ *
+ * Rien n'est rendu sans le marqueur `order_excluded_tags_present` (posté par la page à jour seulement) : un formulaire
+ * ouvert avant la mise à jour n'a pas ces champs et ne doit ni vider la liste ni décocher la recopie (AC2).
+ * Liste refusée (plus de 50 tags, ou un tag de plus de 255 caractères) : `error` = 'too_many' | 'too_long', `values`
+ * vide ; l'appelant lève alors l'erreur AVANT toute écriture (AC3).
+ *
+ * @return array{values: array<string,mixed>, error: string|null}
+ * @since  2.6.14
+ */
+function doli2shopBuildOrderTagsTabValues(): array
+{
+    $result = array('values' => array(), 'error' => null);
+    if (!GETPOST('order_excluded_tags_present', 'int')) {
+        return $result;
+    }
+    // Correctif de review (Blind M1) : lu 'none', jamais 'alphanohtml' (qui retire `"`, `../`, les balises, décode les entités et
+    // change `\1` : un tag légitime serait altéré, et la commande qui le porte importée). Le seul nettoyage est
+    // doli2shopCleanOrderTag() ; la valeur n'est jamais interprétée (échappée à l'affichage, neutralisée au journal, liée
+    // par $db->escape() à l'écriture). CSRF : verifToken() global de admin/setup.php.
+    $parsed = doli2shopParseOrderExcludedTags((string) GETPOST('order_excluded_tags', 'none'));
+    if ($parsed['error'] !== null) {
+        $result['error'] = $parsed['error'];
+        return $result;
+    }
+    $result['values']['order_excluded_tags'] = doli2shopFormatOrderExcludedTags($parsed['tags']);
+    $result['values']['order_tags_to_private_note'] = empty(GETPOST('order_tags_to_private_note', 'int')) ? 0 : 1;
+    return $result;
+}
+
+/**
+ * Texte de confirmation du bouton « Réinitialiser l'onglet » d'une boutique secondaire (admin/setup.php). Correctif de review
+ * Edge M3 (2.6.14) : sur l'onglet Commandes, une liste de tags d'exclusion NON vide est vidée par la réinitialisation (elle
+ * n'est pas héritée du global) : la confirmation le dit, avec le nombre de tags, pour que l'exclusion ne disparaisse pas
+ * sans que l'administrateur le sache.
+ *
+ * @param  object   $langs        Translate
+ * @param  string   $tab          Onglet affiché
+ * @param  string[] $excludedTags         Tags d'exclusion de la boutique affichée ([] hors onglet Commandes)
+ * @param  bool     $excludedTagsReadable Réglages de la boutique lus (false : avertissement sans nombre, 2e passe Edge L3)
+ * @return string                         Texte brut (l'appelant l'échappe pour JavaScript)
+ * @since  2.6.14
+ */
+function doli2shopResetTabConfirmText($langs, string $tab, array $excludedTags, bool $excludedTagsReadable = true): string
+{
+    $text = (string) $langs->trans('ResetTabOverridesConfirm');
+    if ($tab === 'orders' && !$excludedTagsReadable) {
+        // 2e passe (Edge L3) : réglages illisibles : on ne sait pas si une liste sera vidée : on le dit, sans nombre.
+        $text .= "\n\n" . (string) $langs->trans('ResetTabOverridesConfirmExcludedTagsUnreadable');
+    } elseif ($tab === 'orders' && !empty($excludedTags)) {
+        $text .= "\n\n" . (string) $langs->trans('ResetTabOverridesConfirmExcludedTags', count($excludedTags));
+    }
+    return $text;
 }
 
 /**
@@ -733,7 +934,7 @@ function doli2shopStoreSwitchDroppedParams()
  * @param  DoliDB $db Connexion base de données
  * @return void
  * @since  2.3.10
- * @version     2.6.9
+ * @version     2.6.14
  */
 function doli2shopRenderAdminTopBar($db)
 {
@@ -1948,7 +2149,7 @@ function doli2shopGetGenuinelyExpiredStatuses(): array
  *
  * @param array|null $payload Payload (déjà déplié) de get-license-by-shop
  * @return array Clés : state, titleKey, badgeKey, noteKey, badgeClass, cardClass
- * @version     2.6.9
+ * @version     2.6.14
  * @since   2.6.0
  */
 function doli2shopResolveLicenseDisplayState($payload)
@@ -2005,7 +2206,7 @@ function doli2shopResolveLicenseDisplayState($payload)
  * @param string      $shopDomain       Domaine boutique (xxx.myshopify.com)
  * @param string|null $officialEndpoint Surcharge réservée aux tests ; null = constante par défaut
  * @return string URL absolue https, ou '' si indisponible
- * @version     2.6.9
+ * @version     2.6.14
  * @since   2.6.0
  */
 function doli2shopBuildLinkSerialUrl($shopDomain, $officialEndpoint = null)
@@ -2029,7 +2230,7 @@ function doli2shopBuildLinkSerialUrl($shopDomain, $officialEndpoint = null)
  * @param array $displayState Résultat de doli2shopResolveLicenseDisplayState()
  * @param bool  $isValid      Champ `valid` du payload
  * @return array Clés : cardClass, titleKey, badgeClass, badgeKey, noteKey, showSourceBadge, showPlan, showLicenseDetails, showRelinkAction
- * @version     2.6.9
+ * @version     2.6.14
  * @since   2.6.0
  */
 function doli2shopResolveLicenseCardLayout($displayState, $isValid)
@@ -3526,7 +3727,7 @@ function doli2shopVerifyOAuthExtendedSignature(
 /**
  * Applique l'invariant « un domaine Shopify ne peut appartenir qu'à UNE seule ligne
  * `llx_doli2shop_stores` par entité » au point UNIQUE d'écriture du callback OAuth (hotfix 2.5.0,
- * Un client — 3 boutiques, reconnexion de la boutique secondaire cliente bloquée
+ * Un client à 3 boutiques, reconnexion de la boutique secondaire bloquée
  * 10 jours par `Duplicate entry '...' for key 'uk_doli2shop_stores_domain'`).
  *
  * Cause racine du symptôme : le contexte de reconnexion (`store_context`/`store_id`) se perdait
@@ -4289,6 +4490,258 @@ function doli2shopStoreScopedConstantNames(int $storeId, string $group = 'all'):
 }
 
 /**
+ * Nom de la constante `llx_const` (par entité) qui porte la carte des échecs consécutifs d'écriture d'état des images
+ * ({"<boutique>:<ligne porteuse>": échecs}). Valeur identique à ImportProducts::IMAGE_STATE_FAILURE_COUNTERS_CONST (test d'égalité).
+ *
+ * @return string
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresConstName(): string
+{
+    return 'DOLI2SHOP_IMAGE_STATE_WRITE_FAILURES';
+}
+
+/**
+ * Décode la valeur brute de la carte des échecs. Fonction pure. Seules les entrées `<boutique>:<ligne>` à compteur strictement positif sont gardées.
+ *
+ * @param  mixed $raw Valeur brute lue en base (absente : chaîne vide ou null)
+ * @return array<string,int>|null Carte, ou null si la valeur existe mais n'est pas un objet JSON lisible (la carte ne doit alors JAMAIS être réécrite)
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresDecode($raw): ?array
+{
+    if ($raw === null || trim((string) $raw) === '') {
+        return array();
+    }
+    $decoded = json_decode((string) $raw, true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+    $map = array();
+    foreach ($decoded as $key => $count) {
+        if (is_string($key) && preg_match('/^\d+:\d+$/', $key) === 1 && is_numeric($count) && (int) $count > 0) {
+            $map[$key] = (int) $count;
+        }
+    }
+    return $map;
+}
+
+/**
+ * Applique des changements RELATIFS à la carte des échecs. Fonction pure. Chaque changement est `array('reset' => bool, 'inc' => int)` : remise à zéro éventuelle, puis ajout de `inc`
+ * (borné à `$capValue`). Une entrée touchée passe en FIN de carte (ordre = dernière mise à jour). Au-delà de `$maxEntries`, on évince d'abord les entrées les plus anciennes SOUS le plafond ;
+ * une entrée au plafond (`$capValue`), qui est celle qui protège le quota de l'API Shopify, n'est évincée que si toutes les entrées le sont. Une entrée écrite par ce passage n'est jamais évincée par lui.
+ *
+ * @param  array<string,int>                          $map        Carte relue juste avant l'écriture
+ * @param  array<string,array{reset:bool,inc:int}>    $changes    Changements relatifs par clé
+ * @param  int                                        $maxEntries Entrées au plus
+ * @param  int                                        $capValue   Plafond d'échecs consécutifs
+ * @return array<string,int>
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresApply(array $map, array $changes, int $maxEntries, int $capValue): array
+{
+    $touched = array();
+    foreach ($changes as $key => $change) {
+        $reset = !empty($change['reset']);
+        $inc = isset($change['inc']) ? max(0, (int) $change['inc']) : 0;
+        if (!$reset && $inc === 0) {
+            continue;
+        }
+        $value = $reset ? 0 : (isset($map[$key]) ? (int) $map[$key] : 0);
+        $value = min($capValue, $value + $inc);
+        unset($map[$key]);
+        if ($value > 0) {
+            $map[$key] = $value;
+            $touched[$key] = true;
+        }
+    }
+    while (count($map) > $maxEntries) {
+        $victim = null;
+        $oldestCapped = null;
+        foreach ($map as $key => $value) {
+            if (isset($touched[$key])) {
+                continue;   // jamais une entrée écrite par CE passage (elle s'évincerait elle-même)
+            }
+            if ((int) $value < $capValue) {
+                $victim = $key;
+                break;
+            }
+            if ($oldestCapped === null) {
+                $oldestCapped = $key;
+            }
+        }
+        if ($victim === null) {
+            $victim = $oldestCapped;
+        }
+        if ($victim === null) {
+            reset($map);   // tout vient d'être écrit par ce passage (plus de changements que d'entrées permises) : la plus ancienne
+            $victim = key($map);
+        }
+        unset($map[$victim]);
+    }
+    return $map;
+}
+
+/**
+ * Lit la carte des échecs (SANS verrou, pour les décisions du cycle). Filtrée par entité. Deux situations distinctes (R5, Edge R5-E2) : la LECTURE a échoué (null : rien n'est écrit, on ne sait rien) ;
+ * la valeur est LUE mais indécodable (tronquée, scalaire, éditée à la main) : carte vide rendue et `$unreadableValue` posé, la valeur sera REMPLACÉE par le prochain flush (compteur régénérable).
+ *
+ * @param  object    $db              Connexion Dolibarr
+ * @param  int       $entity          Entité
+ * @param  bool|null $unreadableValue Posé à vrai (sortie) si la valeur existe mais n'est pas décodable
+ * @return array<string,int>|null Carte ({} si la constante est absente ou sa valeur indécodable), null si la lecture a échoué
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresRead($db, int $entity, &$unreadableValue = null): ?array
+{
+    $unreadableValue = false;
+    try {
+        $result = $db->query("SELECT value FROM " . MAIN_DB_PREFIX . "const WHERE name = '" . $db->escape(doli2shopImageStateFailuresConstName()) . "' AND entity = " . (int) $entity);
+        if (!$result) {
+            return null;
+        }
+        $row = $db->fetch_object($result);
+        $db->free($result);
+        $map = doli2shopImageStateFailuresDecode(is_object($row) && isset($row->value) ? $row->value : null);
+        if ($map === null) {
+            $unreadableValue = true;
+            return array();
+        }
+        return $map;
+    } catch (\Throwable $e) {
+        return null;
+    }
+}
+
+// Attente maximale (secondes) d'un verrou de ligne pendant l'écriture de la carte des échecs (flush d'un cycle CRON) : jamais plus longue que la valeur de session déjà fixée.
+if (!defined('DOLI2SHOP_IMAGE_STATE_FLUSH_LOCK_WAIT_SECONDS')) {
+    define('DOLI2SHOP_IMAGE_STATE_FLUSH_LOCK_WAIT_SECONDS', 3);
+}
+
+/**
+ * Lecture-modification-écriture ATOMIQUE de la carte des échecs : une transaction, la ligne de la constante est lue `FOR UPDATE` (un second écrivain attend ou échoue, il n'écrase jamais),
+ * la carte est transformée par `$mutator` sur la valeur RELUE, puis écrite par dolibarr_set_const() / dolibarr_del_const() avec l'entité explicite (plus de DELETE + INSERT bruts).
+ * Lecture en échec, écriture refusée, exception, ou transaction déjà ouverte sur la connexion (R5 : le COMMIT interne ne serait qu'un décrément, rien ne serait écrit) : AUCUNE écriture, retour false.
+ * Valeur LUE mais indécodable (R5, Edge R5-E2) : remplacée par la carte issue de `$mutator(array())` (compteur régénérable), LOG_ERR une fois, nom de la constante seul (jamais la valeur).
+ * L'attente d'un verrou de ligne est bornée (DOLI2SHOP_IMAGE_STATE_FLUSH_LOCK_WAIT_SECONDS, jamais relevée au-dessus de la valeur de session), valeur rétablie ensuite.
+ *
+ * @param  object   $db      Connexion Dolibarr (hors transaction)
+ * @param  int      $entity  Entité
+ * @param  callable $mutator function(array $map): array — nouvelle carte (fonction pure)
+ * @return bool true si la carte est à jour en base (écrite, ou déjà identique) ; false sinon (rien n'a été écrit)
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresUpdate($db, int $entity, callable $mutator): bool
+{
+    $constName = doli2shopImageStateFailuresConstName();
+    if (isset($db->transaction_opened) && (int) $db->transaction_opened > 0) {
+        return false;   // jamais dans la transaction d'un autre : le commit interne ne serait qu'un décrément, le rollback interne aussi
+    }
+    $began = false;
+    $previousLockWait = doli2shopSetSessionLockWaitTimeout($db, DOLI2SHOP_IMAGE_STATE_FLUSH_LOCK_WAIT_SECONDS);
+    if ($previousLockWait !== null && $previousLockWait < DOLI2SHOP_IMAGE_STATE_FLUSH_LOCK_WAIT_SECONDS) {
+        doli2shopSetSessionLockWaitTimeout($db, $previousLockWait);   // déjà plus court : jamais relevé
+        $previousLockWait = null;
+    }
+    try {
+        dol_include_once('/core/lib/admin.lib.php');
+        $db->begin();
+        $began = true;
+        $result = $db->query("SELECT value FROM " . MAIN_DB_PREFIX . "const WHERE name = '" . $db->escape($constName) . "' AND entity = " . (int) $entity . " FOR UPDATE");
+        if (!$result) {
+            $db->rollback();
+            return false;
+        }
+        $row = $db->fetch_object($result);
+        $db->free($result);
+        $map = doli2shopImageStateFailuresDecode(is_object($row) && isset($row->value) ? $row->value : null);
+        $replacesUnreadableValue = ($map === null);
+        if ($replacesUnreadableValue) {
+            $map = array();
+        }
+        $newMap = $mutator($map);
+        if (!$replacesUnreadableValue && $newMap === $map) {
+            if ((int) $db->commit() > 0) {
+                return true;
+            }
+            $db->rollback();
+            return false;
+        }
+        // Nom LITTÉRAL aux deux appels (garde OAuthTokenTripletWriterGuardTest : jamais un nom construit) ; égal à doli2shopImageStateFailuresConstName() (test).
+        $written = empty($newMap)
+            ? dolibarr_del_const($db, 'DOLI2SHOP_IMAGE_STATE_WRITE_FAILURES', $entity)
+            : dolibarr_set_const($db, 'DOLI2SHOP_IMAGE_STATE_WRITE_FAILURES', json_encode($newMap), 'chaine', 0, '', $entity);
+        if ((int) $written <= 0) {
+            $db->rollback();
+            return false;
+        }
+        if ((int) $db->commit() > 0) {
+            if ($replacesUnreadableValue) {
+                dol_syslog('doli2shopImageStateFailuresUpdate - la constante ' . $constName . ' (entité ' . (int) $entity . ') portait une valeur illisible : remplacée par la carte des échecs du cycle', LOG_ERR);
+            }
+            return true;
+        }
+        $db->rollback();
+        return false;
+    } catch (\Throwable $e) {
+        if ($began) {
+            try {
+                $db->rollback();
+            } catch (\Throwable $rollbackError) {
+                // jamais bloquant
+            }
+        }
+        return false;
+    } finally {
+        if ($previousLockWait !== null) {
+            doli2shopSetSessionLockWaitTimeout($db, $previousLockWait);
+        }
+    }
+}
+
+/**
+ * Retire de la carte des échecs les entrées d'une boutique SUPPRIMÉE (clés `<boutique>:<ligne>`), pour l'entité donnée. Même écriture atomique que le cycle d'images.
+ *
+ * @param  object $db      Connexion Dolibarr
+ * @param  int    $storeId Rowid de la boutique (> 0)
+ * @param  int    $entity  Entité
+ * @return bool true si la carte ne porte plus aucune entrée de cette boutique (ou n'existe pas), false si la purge n'a pas pu être écrite
+ * @since  2.6.11
+ */
+function doli2shopImageStateFailuresPurgeStore($db, int $storeId, int $entity): bool
+{
+    if ($storeId <= 0) {
+        return true;
+    }
+    $prefix = $storeId . ':';
+    // Lecture simple d'abord : rien à retirer (cas courant) = aucune transaction ; lecture en échec = échec signalé, valeur indécodable = remplacée (R5).
+    $unreadableValue = false;
+    $current = doli2shopImageStateFailuresRead($db, $entity, $unreadableValue);
+    if ($current === null) {
+        return false;
+    }
+    $hasStoreEntry = $unreadableValue;   // valeur indécodable (R5) : remplacée par l'écriture ci-dessous
+
+    foreach (array_keys($current) as $key) {
+        if (strpos((string) $key, $prefix) === 0) {
+            $hasStoreEntry = true;
+            break;
+        }
+    }
+    if (!$hasStoreEntry) {
+        return true;
+    }
+    return doli2shopImageStateFailuresUpdate($db, $entity, function (array $map) use ($prefix) {
+        foreach (array_keys($map) as $key) {
+            if (strpos((string) $key, $prefix) === 0) {
+                unset($map[$key]);
+            }
+        }
+        return $map;
+    });
+}
+
+/**
  * Supprime les constantes par boutique (registre doli2shopStoreScopedConstantNames(), groupe `all`) d'une boutique
  * SUPPRIMÉE, pour l'entité donnée. Jamais bloquant : un refus ou une exception est journalisé (nom seul, jamais la valeur) et
  * la suppression suivante est tentée.
@@ -4328,6 +4781,15 @@ function doli2shopClearStoreScopedConstants($db, int $storeId, int $entity): arr
                 $failed[] = $constName;
                 dol_syslog('doli2shopClearStoreScopedConstants - suppression refusée (' . $constName . '), non bloquant', LOG_WARNING);
             }
+        }
+        // Carte des échecs d'écriture d'état des images (2.6.11) : constante UNIQUE par entité (hors registre : son nom n'est pas suffixé), dont les entrées `<boutique>:<ligne>` de cette boutique sont retirées. DANS la fenêtre d'attente bornée (un verrou tenu par un cycle ne bloque pas la suppression 50 s).
+        try {
+            if (!doli2shopImageStateFailuresPurgeStore($db, $storeId, $entity)) {
+                $failed[] = doli2shopImageStateFailuresConstName();
+                dol_syslog('doli2shopClearStoreScopedConstants - purge de la carte des échecs d\'écriture d\'état des images refusée, non bloquant', LOG_WARNING);
+            }
+        } catch (\Throwable $e) {
+            $failed[] = doli2shopImageStateFailuresConstName();
         }
     } finally {
         if ($previousLockWait !== null) {
@@ -4923,7 +5385,7 @@ function doli2shopResolveOAuthDisconnectStore(array $allStores, int $requestedSt
  * @param  int $configuredId DOLI2SHOP_WEBHOOK_USER_ID (lu sans valeur par défaut)
  * @return int               Identifiant strictement positif
  * @since  2.6.1
- * @version     2.6.9
+ * @version     2.6.14
  */
 function doli2shopResolveWebhookUserId(int $configuredId): int
 {
@@ -10582,18 +11044,306 @@ function doli2shopResolvePurgeStore(?array $stores, int $postedStoreId): array
  * Classe un retour 0 de processSingleOrderFromWebhook() dans l'import historique d'après `lastSkipReason` :
  * 'duplicate' (aucune raison : commande déjà présente), 'disabled' (réception des commandes désactivée en cours de
  * passe : ni doublon, ni refus financier, et l'import doit s'arrêter sans avancer son point de reprise),
- * 'refused' (refus financier explicite : sous-ensemble diagnostique `skipped_unpaid`).
+ * 'refused' (refus financier explicite : sous-ensemble diagnostique `skipped_unpaid`), 'excluded' (2.6.14 : commande
+ * portant un tag d'exclusion de la boutique : comptée `skipped`, jamais `skipped_unpaid`, point de reprise avancé).
  *
  * @param  string|null $lastSkipReason Valeur de ShopifyOrderManager::$lastSkipReason lue juste après l'appel
- * @return string 'duplicate'|'disabled'|'refused'
+ * @return string 'duplicate'|'disabled'|'refused'|'excluded'
  * @since  2.6.3
+ * @version 2.6.14 type 'excluded'
  */
 function doli2shopHistoricalImportClassifyZeroResult($lastSkipReason): string
 {
     if ($lastSkipReason === null) {
         return 'duplicate';
     }
+    if ($lastSkipReason === 'excluded_by_tag') {
+        return 'excluded';
+    }
     return ($lastSkipReason === 'order_import_disabled') ? 'disabled' : 'refused';
+}
+
+/**
+ * Nombre maximal de tags d'exclusion des commandes par boutique (story commandes-tag-shopify-exclusion-import, D7).
+ */
+if (!defined('DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT')) {
+    define('DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT', 50);
+}
+
+/**
+ * Longueur maximale d'un tag d'exclusion, en caractères (limite Shopify d'un tag).
+ */
+if (!defined('DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH')) {
+    define('DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH', 255);
+}
+
+/**
+ * Forme d'AFFICHAGE d'un tag Shopify : rogné, espaces internes répétés réduits à un, casse CONSERVÉE (décision Q3 du
+ * mainteneur : le tag est gardé tel que saisi). Fonction pure (2.6.14, story commandes-tag-shopify-exclusion-import).
+ * Correctifs de review (2.6.14) : la saisie est lue SANS filtre destructeur (`GETPOST(..., 'none')`) ; ce nettoyage est donc
+ * le seul : octets UTF-8 invalides retirés (une valeur invalide serait refusée par la colonne utf8mb4 en mode strict),
+ * caractères de contrôle (C0, DEL, C1) et invisibles PARASITES retirés (liste fermée, 3e passe : jamais tout \p{Cf}, cf. corps).
+ * Guillemets, `<`, `&`, `../`, `\` sont GARDÉS :
+ * la valeur n'est jamais interprétée (comparée en PHP, liée par `$db->escape()`, échappée à l'affichage, neutralisée au journal).
+ *
+ * @param  mixed  $tag Tag brut
+ * @return string      Tag nettoyé ('' si vide ou non scalaire)
+ * @since  2.6.14
+ */
+function doli2shopCleanOrderTag($tag): string
+{
+    if (!is_scalar($tag)) {
+        return '';
+    }
+    $tag = (string) $tag;
+    if (!preg_match('//u', $tag)) {
+        // UTF-8 invalide : octets invalides RETIRÉS (correctifs de review 2e passe, Blind L2 / Edge L2 : mb_convert_encoding() les
+        // remplaçait par « ? »). Seules les séquences UTF-8 valides (RFC 3629) sont gardées ; aucune extension requise.
+        preg_match_all('/[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}'
+            . '|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}/s', $tag, $validSequences);
+        $tag = implode('', $validSequences[0]);
+        if (!preg_match('//u', $tag)) {
+            // Défense (correctifs de review 3e passe, Gap MEDIUM-1) : jamais atteint avec l'expression ci-dessus ; si elle laissait
+            // passer une séquence invalide, les preg_replace(/u) suivants rendraient null et le tag ENTIER serait vidé en silence
+            // (exclusion perdue). Repli : seuls les octets ASCII sont gardés.
+            $tag = (string) preg_replace('/[\x80-\xFF]/', '', $tag);
+        }
+    }
+    // Contrôles C0 (hors blancs), DEL, contrôles C1 (U+0080 à U+009F) et invisibles PARASITES d'un copier-coller retirés : espace de
+    // largeur nulle U+200B, BOM U+FEFF, trait d'union conditionnel U+00AD, gluon et opérateurs invisibles U+2060 à U+2064, marques
+    // de sens U+200E/U+200F, U+202A à U+202E et U+2066 à U+2069. Correctifs de review 3e passe (Blind L3, Edge L1, Gap LOW-5,
+    // Acceptance L2) : JAMAIS tout \p{Cf}, qui fusionnait des tags distincts : sont GARDÉS le liant sans chasse U+200D (émojis composés),
+    // l'antiliant U+200C (persan, écritures indiennes), les sélecteurs de variante et les caractères d'étiquette U+E0020 à
+    // U+E007F (drapeaux de sous-régions) ; les indicateurs régionaux (drapeaux) ne sont pas des Cf.
+    $stripped = preg_replace('/[\x{0000}-\x{0008}\x{000B}\x{000C}\x{000E}-\x{001F}\x{007F}-\x{009F}\x{00AD}\x{200B}\x{200E}\x{200F}'
+        . '\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{FEFF}]/u', '', $tag);
+    if ($stripped !== null) {
+        $tag = $stripped;
+    }
+    $clean = preg_replace('/\s+/u', ' ', $tag);
+    return trim($clean !== null ? $clean : $tag);
+}
+
+/**
+ * Compose un texte en forme NFC (accents décomposés ramenés à leur forme composée) par `Normalizer` (extension intl ou polyfill
+ * déjà chargé). Sans `Normalizer`, ou si la composition échoue, le texte est rendu INCHANGÉ, sans erreur. Aucun repli d'accents.
+ *
+ * @param  string    $text                 Texte UTF-8
+ * @param  bool|null $normalizerAvailable  null = détection réelle ; false force le chemin « sans Normalizer » (tests)
+ * @return string
+ * @since  2.6.14
+ */
+function doli2shopComposeNfc(string $text, ?bool $normalizerAvailable = null): string
+{
+    if ($normalizerAvailable === null) {
+        $normalizerAvailable = class_exists('Normalizer', true) && method_exists('Normalizer', 'normalize');
+    }
+    if (!$normalizerAvailable) {
+        return $text;
+    }
+    $composed = \Normalizer::normalize($text, \Normalizer::FORM_C);
+    return is_string($composed) ? $composed : $text;
+}
+
+/**
+ * Clé de COMPARAISON d'un tag Shopify : forme nettoyée (doli2shopCleanOrderTag()), composée en NFC si Normalizer existe, espaces
+ * Unicode ramenées à une espace ordinaire, puis mise en minuscules (UTF-8 par mb_strtolower, repli strtolower). La comparaison des tags d'exclusion ignore la casse (D7, décision Q3).
+ *
+ * @param  mixed  $tag Tag brut
+ * @return string      Clé normalisée ('' si vide)
+ * @since  2.6.14
+ */
+function doli2shopNormalizeOrderTag($tag): string
+{
+    $clean = doli2shopCleanOrderTag($tag);
+    // Correctif de review 2.6.14 (Edge MEDIUM-2, Blind F3) : un tag accentué copié depuis un Mac arrive en forme décomposée (NFD,
+    // « e » + accent combinant) et ne correspondait pas au même tag composé (NFC) ; les espaces Unicode (U+00A0 insécable, U+2000 à
+    // U+200A, U+202F, U+205F, U+3000...) sont ramenées à une espace ordinaire. Composition NFC par Normalizer (extension intl ou
+    // polyfill déjà chargé) SEULEMENT s'il existe : sans lui, comportement inchangé, sans erreur. AUCUN repli d'accents :
+    // « privée » et « privee » restent deux tags différents. Clé de comparaison seulement : la valeur enregistrée reste celle saisie.
+    $clean = doli2shopComposeNfc($clean);
+    $spaced = preg_replace('/[\s\p{Z}]+/u', ' ', $clean);
+    if ($spaced !== null) {
+        $clean = trim($spaced);
+    }
+    return function_exists('mb_strtolower') ? mb_strtolower($clean, 'UTF-8') : strtolower($clean);
+}
+
+/**
+ * Analyse la saisie (ou la valeur stockée) des tags d'exclusion : séparateurs virgule et saut de ligne, tags nettoyés
+ * (casse conservée), vides retirés, doublons retirés sans tenir compte de la casse (le premier saisi est gardé).
+ * Limites D7 : au plus DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT tags, DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH caractères par
+ * tag ; au-delà, `error` vaut 'too_many' ou 'too_long' (l'écran refuse alors l'enregistrement de l'onglet ; à la lecture,
+ * la liste est appliquée telle quelle).
+ *
+ * @param  mixed $raw Saisie ou valeur stockée (chaîne ; tout autre type = liste vide)
+ * @return array{tags: string[], error: string|null}
+ * @since  2.6.14
+ */
+function doli2shopParseOrderExcludedTags($raw): array
+{
+    $result = array('tags' => array(), 'error' => null);
+    if (!is_string($raw) || $raw === '') {
+        return $result;
+    }
+    $seen = array();
+    foreach (preg_split('/[,\r\n]+/', $raw) as $piece) {
+        $tag = doli2shopCleanOrderTag($piece);
+        if ($tag === '') {
+            continue;
+        }
+        $key = doli2shopNormalizeOrderTag($tag);
+        if (isset($seen[$key])) {
+            continue;
+        }
+        $seen[$key] = true;
+        $length = function_exists('mb_strlen') ? mb_strlen($tag, 'UTF-8') : strlen($tag);
+        if ($length > DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH && $result['error'] === null) {
+            $result['error'] = 'too_long';
+        }
+        $result['tags'][] = $tag;
+    }
+    if (count($result['tags']) > DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT && $result['error'] === null) {
+        $result['error'] = 'too_many';
+    }
+    return $result;
+}
+
+/**
+ * Valeur STOCKÉE d'une liste de tags d'exclusion (tags nettoyés, casse conservée, séparés par « , »).
+ *
+ * @param  string[] $tags Tags issus de doli2shopParseOrderExcludedTags()
+ * @return string
+ * @since  2.6.14
+ */
+function doli2shopFormatOrderExcludedTags(array $tags): string
+{
+    return implode(', ', $tags);
+}
+
+/**
+ * La commande porte-t-elle un des tags d'exclusion ? Comparaison du tag ENTIER (jamais une sous-chaîne), insensible à
+ * la casse et aux espaces de bord. `$orderTags` : tableau de chaînes (nœud GraphQL) ou chaîne séparée par des virgules
+ * (corps d'un webhook REST). Liste d'exclusion vide : null sans lire `$orderTags` (D2).
+ *
+ * @param  mixed    $orderTags    Tags de la commande
+ * @param  string[] $excludedTags Tags d'exclusion de la boutique
+ * @return string|null            Le tag d'exclusion (tel que configuré) qui correspond, null sinon
+ * @since  2.6.14
+ */
+function doli2shopOrderTagsMatchExclusion($orderTags, array $excludedTags): ?string
+{
+    if (empty($excludedTags)) {
+        return null;
+    }
+    if (is_string($orderTags)) {
+        $orderTags = explode(',', $orderTags);
+    }
+    if (!is_array($orderTags)) {
+        return null;
+    }
+    $orderKeys = array();
+    foreach ($orderTags as $orderTag) {
+        $key = doli2shopNormalizeOrderTag($orderTag);
+        if ($key !== '') {
+            $orderKeys[$key] = true;
+        }
+    }
+    foreach ($excludedTags as $excludedTag) {
+        $key = doli2shopNormalizeOrderTag($excludedTag);
+        if ($key !== '' && isset($orderKeys[$key])) {
+            return (string) $excludedTag;
+        }
+    }
+    return null;
+}
+
+/**
+ * Tags d'exclusion des commandes d'une boutique (D6), lecteur UNIQUE :
+ *  - boutique par défaut ou storeId <= 0 : constante DOLI2SHOP_ORDER_EXCLUDED_TAGS (valeur passée par l'appelant quand il
+ *    l'a déjà lue pour la bonne entité, sinon getDolGlobalString() de l'entité courante) ;
+ *  - boutique SECONDAIRE : SA ligne StoreSettings ORDER_EXCLUDED_TAGS, SANS repli sur le global (une exclusion héritée en
+ *    silence ferait disparaître des commandes d'une autre boutique) ; sans ligne = liste vide.
+ *
+ * @param  object|null $storeSettings          StoreSettings (hasOverride, get) ; null = liste vide pour une secondaire
+ * @param  int         $storeId                Boutique (0 = chemin historique)
+ * @param  bool        $isDefaultStore         La boutique est la boutique par défaut
+ * @param  string|null $defaultStoreRawValue   Valeur de la constante déjà lue pour l'entité (null = lecture globale)
+ * @return string[]                            Tags (casse conservée), [] si aucun OU si les réglages sont illisibles :
+ *                                             un appelant qui DÉCIDE d'un import lit doli2shopReadOrderExcludedTags()
+ * @since  2.6.14
+ */
+function doli2shopGetOrderExcludedTags($storeSettings, $storeId, $isDefaultStore, $defaultStoreRawValue = null): array
+{
+    return doli2shopReadOrderExcludedTags($storeSettings, $storeId, $isDefaultStore, $defaultStoreRawValue)['tags'];
+}
+
+/**
+ * Comme doli2shopGetOrderExcludedTags(), en distinguant l'ÉCHEC DE LECTURE des réglages d'une boutique secondaire (correctif
+ * de review Edge M1, 2.6.14) : une erreur SQL de StoreSettings ne doit jamais valoir « liste vide » (les commandes à exclure
+ * seraient importées : fail-open). `readable` = false : l'appelant refuse l'import en échec TRANSITOIRE (D3, fail-closed).
+ *
+ * @param  object|null $storeSettings        StoreSettings ; null = liste vide (lisible) pour une secondaire
+ * @param  int         $storeId              Boutique (0 = chemin historique)
+ * @param  bool        $isDefaultStore       La boutique est la boutique par défaut
+ * @param  string|null $defaultStoreRawValue Valeur de la constante déjà lue pour l'entité (null = lecture globale)
+ * @return array{tags: string[], readable: bool}
+ * @since  2.6.14
+ */
+function doli2shopReadOrderExcludedTags($storeSettings, $storeId, $isDefaultStore, $defaultStoreRawValue = null): array
+{
+    $storeId = (int) $storeId;
+    if ($storeId <= 0 || $isDefaultStore) {
+        $raw = ($defaultStoreRawValue !== null) ? (string) $defaultStoreRawValue : getDolGlobalString('DOLI2SHOP_ORDER_EXCLUDED_TAGS');
+    } else {
+        if (!is_object($storeSettings)) {
+            return array('tags' => array(), 'readable' => true);
+        }
+        // Lecture en lot des réglages de la boutique : false = erreur SQL (jamais confondue avec « aucune ligne »)
+        if (method_exists($storeSettings, 'loadFailed') && $storeSettings->loadFailed($storeId)) {
+            return array('tags' => array(), 'readable' => false);
+        }
+        if (!$storeSettings->hasOverride($storeId, 'ORDER_EXCLUDED_TAGS')) {
+            return array('tags' => array(), 'readable' => true);
+        }
+        $raw = (string) $storeSettings->get($storeId, 'ORDER_EXCLUDED_TAGS', '');
+    }
+    return array('tags' => doli2shopParseOrderExcludedTags($raw)['tags'], 'readable' => true);
+}
+
+/**
+ * Valeur de la zone de texte des tags d'exclusion (un tag par ligne), échappée FIDÈLEMENT pour le contenu d'un `<textarea>`
+ * (correctif de review C1, 2.6.14). JAMAIS `dol_escape_htmltag()` : sans `$keepn` le cœur (18 à 24) écrit `\n` en LITTÉRAL
+ * (un seul tag « a\nb » au réenregistrement : exclusion désactivée en silence) et, même avec, il retire `<b>`, décode les
+ * entités : la valeur relue diffère de la valeur stockée. `htmlspecialchars` est rendu octet pour octet par le navigateur.
+ *
+ * @param  string[] $tags Tags (casse conservée)
+ * @return string         Contenu HTML de la zone de texte
+ * @since  2.6.14
+ */
+function doli2shopOrderExcludedTagsTextareaContent(array $tags): string
+{
+    return htmlspecialchars(implode("\n", $tags), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+/**
+ * Recopier les tags Shopify dans la note privée de la commande importée (AC24, réglage
+ * DOLI2SHOP_ORDER_TAGS_TO_PRIVATE_NOTE) ? Vaut 1 tant qu'aucune ligne n'existe (comportement historique inchangé). Boutique
+ * secondaire : son override s'il existe, sinon la valeur de l'entité (héritage, comme les autres réglages de l'onglet).
+ *
+ * @param  object|null $storeSettings  StoreSettings (hasOverride, getInt)
+ * @param  int         $storeId        Boutique (0 = chemin historique)
+ * @param  bool        $isDefaultStore La boutique est la boutique par défaut
+ * @return bool
+ * @since  2.6.14
+ */
+function doli2shopOrderTagsToPrivateNoteEnabled($storeSettings, $storeId, $isDefaultStore): bool
+{
+    $storeId = (int) $storeId;
+    if ($storeId > 0 && !$isDefaultStore && is_object($storeSettings) && $storeSettings->hasOverride($storeId, 'ORDER_TAGS_TO_PRIVATE_NOTE')) {
+        return $storeSettings->getInt($storeId, 'ORDER_TAGS_TO_PRIVATE_NOTE', 1) !== 0;
+    }
+    return getDolGlobalInt('DOLI2SHOP_ORDER_TAGS_TO_PRIVATE_NOTE', 1) !== 0;
 }
 
 /**
@@ -12299,6 +13049,50 @@ function doli2shopCancelOrder($order, $user, $idwarehouse = -1)
     return $order->cancel($idwarehouse);
 }
 
+/**
+ * Le premier paramètre d'`Expedition::delete()` est-il le `User` (cœurs 21 à 24 : `delete($user = null, $notrigger = 0, $also_update_stock = false)`)
+ * plutôt que `$notrigger` (cœur 18 : `delete($notrigger = 0, $also_update_stock = false)`) ? Lu par réflexion sur l'objet reçu.
+ *
+ * @param  object $expedition Expédition (classe du cœur)
+ * @return bool   true : forme 21-24 ; false : forme 18 (et défaut en cas de lecture impossible : la forme 18 n'écrit jamais un objet
+ *                dans un argument entier, la forme 24 lirait l'entier comme un `User`)
+ * @since  2.6.12
+ */
+function doli2shopExpeditionDeleteTakesUserFirst($expedition)
+{
+    try {
+        $parameters = (new ReflectionMethod($expedition, 'delete'))->getParameters();
+        return !empty($parameters) && $parameters[0]->getName() === 'user';
+    } catch (\Throwable $e) {
+        dol_syslog('doli2shopExpeditionDeleteTakesUserFirst - signature de Expedition::delete() illisible (' . get_class($e) . ') : forme du cœur 18 retenue', LOG_WARNING);
+        return false;
+    }
+}
+
+/**
+ * POINT D'APPEL UNIQUE d'`Expedition::delete()` : la signature diffère selon le cœur (18 : `delete($notrigger = 0, $also_update_stock = false)` ;
+ * 21 à 24 : `delete($user = null, $notrigger = 0, $also_update_stock = false)`). `$also_update_stock` est TOUJOURS vrai : sans effet hors règle
+ * « stock à la clôture » + expédition clôturée, et NÉCESSAIRE dans ce cas (sinon aucune remise en stock). Réparation des expéditions de kits
+ * faussées (2.6.12) : seul appelant autorisé (sentinelle de `test/fixtures/core_method_signatures.php`).
+ *
+ * Codes de retour du cœur : > 0 supprimée ; 0 SUPPRIMÉE mais fichiers non effacés (le `commit()` interne est déjà passé : succès avec
+ * avertissement) ; < 0 échec. Rendus tels quels : c'est à l'appelant de lire 0 comme un succès.
+ *
+ * @param  object $expedition Expédition chargée (fetch())
+ * @param  object $user       Utilisateur de traitement
+ * @return int                Retour du cœur
+ * @since  2.6.12
+ */
+function doli2shopDeleteExpedition($expedition, $user)
+{
+    $userFirst = doli2shopExpeditionDeleteTakesUserFirst($expedition);
+    dol_syslog('doli2shopDeleteExpedition - signature d\'Expedition::delete() : ' . ($userFirst ? 'forme 21-24 (user, notrigger, also_update_stock)' : 'forme 18 (notrigger, also_update_stock)'), LOG_DEBUG);
+    if ($userFirst) {
+        return $expedition->delete($user, 0, true);
+    }
+    return $expedition->delete(0, true);
+}
+
 // ============================================================================================================
 // Story commande-expedition-droits-permissions-avancees (2.6.3) : droits `*_advance` du cœur, règle unique,
 // exécuteur unique, pose en mémoire pour l'utilisateur technique configuré explicitement.
@@ -12902,6 +13696,140 @@ function doli2shopComposeLocalRefusalEventMessages($productRefusals)
         $messages[] = (string) $refusalMessage;
     }
     return $messages;
+}
+
+/**
+ * Fabrique par défaut de l'action « Forcer le renvoi complet des images » : l'ImportProducts de la boutique COURANTE (jamais celui de la boutique par défaut).
+ * Fonction nommée (review R1 du lot 4, Gap F1) pour que les tests l'exercent SANS lancer le renvoi : le test d'avant exécutait l'action entière avec le vrai ShopifyApi
+ * (appels réseau réels, ~98 s de reprises à `sleep()` réels, un job de CI sans réseau aurait pendu).
+ *
+ * @param  DoliDB      $db     Connexion base de données
+ * @param  int         $entity Entité
+ * @param  object|null $store  Boutique courante de l'écran
+ * @return ImportProducts
+ * @since  2.6.11
+ */
+function doli2shopBuildImportProductsForStore($db, $entity, $store)
+{
+    require_once dirname(__FILE__) . '/../class/importproducts.class.php';
+    return new ImportProducts($db, (int) $entity, $store);
+}
+
+/**
+ * Action « Forcer le renvoi complet des images » d'UN produit, pour l'écran d'administration (2.7.0, re-review) : construit
+ * l'ImportProducts de la boutique COURANTE, appelle ImportProducts::forceFullImageResync() et interprète le résultat. Extraite de
+ * admin/setup.php pour être EXÉCUTÉE par les tests (le scan du texte de l'écran laissait passer un appel enveloppé dans `if (false)`,
+ * un ImportProducts construit sans boutique — renvoi vers la boutique par défaut en multi-boutiques —, un identifiant produit décalé).
+ *
+ * @param  DoliDB        $db                     Connexion base de données
+ * @param  object|null   $store                  Boutique courante de l'écran (doli2shopGetCurrentAdminStore()), jamais omise en multi-boutiques
+ * @param  int           $entity                 Entité
+ * @param  int           $dolibarrProductId      Produit Dolibarr (parent ou simple)
+ * @param  callable|null $importProductsFactory  function ($db, int $entity, $store): ImportProducts — tests uniquement ; défaut : new ImportProducts
+ * @return array{success: bool, numResynced: int, detail: string, refusals: array, redirectedTo: string} success = au moins un produit renvoyé
+ *         (retour 0 = rien synchronisé, -1 = erreur interne : tous deux un ÉCHEC, jamais un message de réussite) ; redirectedTo = référence du
+ *         PARENT quand le produit demandé est une déclinaison redirigée (ImportProducts::$redirectedProducts), sinon chaîne vide
+ * @since  2.7.0
+ */
+function doli2shopRunForceImageResyncAction($db, $store, $entity, $dolibarrProductId, $importProductsFactory = null)
+{
+    if (!is_callable($importProductsFactory)) {
+        $importProductsFactory = 'doli2shopBuildImportProductsForStore';
+    }
+    $importProducts = $importProductsFactory($db, (int) $entity, $store);
+    $numResynced = (int) $importProducts->forceFullImageResync((int) $dolibarrProductId);
+    $redirectedTo = '';
+    if (isset($importProducts->redirectedProducts) && is_array($importProducts->redirectedProducts)) {
+        foreach ($importProducts->redirectedProducts as $redirection) {
+            if (is_array($redirection) && isset($redirection['requestedProductId'], $redirection['targetRef']) && (int) $redirection['requestedProductId'] === (int) $dolibarrProductId) {
+                $redirectedTo = (string) $redirection['targetRef'];
+                break;
+            }
+        }
+    }
+    return array(
+        'success' => $numResynced > 0,
+        'numResynced' => $numResynced,
+        // 2.6.11 (review R3, Edge L5) : la remise à zéro n'a rien trouvé à remettre à zéro (aucune ligne d'état lue) : le renvoi est parti sans marqueur « forcé ».
+        'nothingToReset' => (property_exists($importProducts, 'lastForceResetOutcome') && $importProducts->lastForceResetOutcome === null),
+        // 2.6.11 (review R1, Edge E7) : images REPORTÉES (et non renvoyées) lors de ce passage : le renvoi n'est pas parti, reprise automatique au prochain cycle.
+        'imagesDeferred' => (property_exists($importProducts, 'lastManualImagesDeferred') ? (int) $importProducts->lastManualImagesDeferred : 0),
+        // 2.6.11 (review R3, Blind M1 / Edge R3-E3) : images BLOQUÉES (action requise, rien ne reprend seul), distinctes des images reportées.
+        'imagesBlocked' => (property_exists($importProducts, 'lastManualImagesBlocked') ? (int) $importProducts->lastManualImagesBlocked : 0),
+        // 2.6.11 (review R5, Blind M6 / Accept LOW-4) : parmi eux, ceux dont « Forcer » ne règle pas la cause (correction manuelle requise).
+        'imagesBlockedManual' => (property_exists($importProducts, 'lastManualImagesBlockedManual') ? (int) $importProducts->lastManualImagesBlockedManual : 0),
+        // 2.6.11 (review R4, Blind L2) : images au plafond d'echecs TRANSITOIRES d'ecriture d'etat (aucune action requise : ecriture retentee a chaque cycle, aucun renvoi chez Shopify).
+        'imagesStateRetried' => (property_exists($importProducts, 'lastManualImagesStateRetried') ? (int) $importProducts->lastManualImagesStateRetried : 0),
+        'detail' => !empty($importProducts->error) ? (string) $importProducts->error : '',
+        'refusals' => is_array($importProducts->productRefusals) ? $importProducts->productRefusals : array(),
+        'redirectedTo' => $redirectedTo,
+    );
+}
+
+/**
+ * Issue d'affichage de l'action « Forcer le renvoi complet des images » (2.6.11, review R2, Edge R2-E1 / gap G1 : l'écran annonçait un renvoi réussi alors que rien n'était parti).
+ * Fonction pure, EXÉCUTÉE par les tests ; admin/setup.php choisit son message d'après elle.
+ *  - `failed`           : aucun produit renvoyé (retour 0 ou -1) ;
+ *  - `blocked`          : le passage s'est terminé mais les images de ce produit sont BLOQUÉES (lecture des médias tronquée et vide au-delà de la borne, état des médias non écrivable
+ *                         pour une cause déterministe) : rien n'est parti et rien ne reprendra seul, la cause est à corriger (message dédié, action requise) ;
+ *  - `blocked_manual`   : comme `blocked`, mais TOUS les produits bloqués ont une cause que « Forcer » ne règle pas (R5 : clé `variant_media_restore` au-delà de la borne, à rétablir à la main) : le message ne conseille pas « Forcer » ;
+ *  - `state_retry`      : le produit est au plafond d'échecs TRANSITOIRES d'écriture d'état (R4) : aucun renvoi chez Shopify, l'écriture d'état est retentée à chaque cycle et la synchronisation
+ *                         reprend d'elle-même dès qu'elle réussit (aucune action requise tant que cela ne dure pas) ;
+ *  - `deferred`         : le passage s'est terminé mais les images de ce produit ont été REPORTÉES (lecture des médias tronquée, produit absent, budget de polling, lot en cours) :
+ *                         rien n'est parti, le marqueur « forcé » reste posé, reprise automatique au prochain cycle ;
+ *  - `nothing_to_reset` : aucune ligne d'état à remettre à zéro (renvoi parti sans marqueur « forcé ») ;
+ *  - `forced`           : renvoi forcé réellement parti.
+ *
+ * @param  array $outcome Retour de doli2shopRunForceImageResyncAction()
+ * @return string        `failed` | `blocked` | `blocked_manual` | `state_retry` | `deferred` | `nothing_to_reset` | `forced`
+ * @since  2.6.11
+ */
+function doli2shopForceResyncOutcomeKind(array $outcome)
+{
+    if (empty($outcome['success'])) {
+        return 'failed';
+    }
+    if (isset($outcome['imagesBlocked']) && (int) $outcome['imagesBlocked'] > 0) {
+        return (isset($outcome['imagesBlockedManual']) && (int) $outcome['imagesBlockedManual'] >= (int) $outcome['imagesBlocked']) ? 'blocked_manual' : 'blocked';
+    }
+    if (isset($outcome['imagesStateRetried']) && (int) $outcome['imagesStateRetried'] > 0) {
+        return 'state_retry';
+    }
+    if (isset($outcome['imagesDeferred']) && (int) $outcome['imagesDeferred'] > 0) {
+        return 'deferred';
+    }
+    if (!empty($outcome['nothingToReset'])) {
+        return 'nothing_to_reset';
+    }
+    return 'forced';
+}
+
+/**
+ * Message d'écran de l'action « Forcer le renvoi complet des images » selon son issue (2.6.11, review R3, Blind L4). Fonction pure, EXÉCUTÉE par les tests : seule l'issue `forced` est un
+ * message de succès ; `blocked`, `deferred` et `nothing_to_reset` sont des avertissements (jamais « renvoi réussi »), `failed` une erreur.
+ *
+ * @param  string $kind Retour de doli2shopForceResyncOutcomeKind()
+ * @return array{key: string, type: string} Clé de traduction (un seul `%s` : la référence produit) et type de setEventMessages() (`mesgs` | `warnings` | `errors`)
+ * @since  2.6.11
+ */
+function doli2shopForceResyncOutcomeMessageSpec($kind)
+{
+    switch ($kind) {
+        case 'forced':
+            return array('key' => 'ProductImagesResyncForced', 'type' => 'mesgs');
+        case 'nothing_to_reset':
+            return array('key' => 'ProductImagesResyncNothingToReset', 'type' => 'warnings');
+        case 'deferred':
+            return array('key' => 'ProductImagesResyncDeferred', 'type' => 'warnings');
+        case 'blocked':
+            return array('key' => 'ProductImagesResyncBlocked', 'type' => 'warnings');
+        case 'blocked_manual':
+            return array('key' => 'ProductImagesResyncBlockedManual', 'type' => 'warnings');
+        case 'state_retry':
+            return array('key' => 'ProductImagesResyncStateRetry', 'type' => 'warnings');
+        default:
+            return array('key' => 'ProductImagesResyncFailed', 'type' => 'errors');
+    }
 }
 
 /**

@@ -11,7 +11,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       1.0.0
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -380,7 +380,7 @@ if ($action == 'purge_specific_product' && $user->admin && verifToken()) {
 
 // Story hash-images-survit-a-la-purge-et-bloque-le-renvoi (AC4) : porte de sortie explicite —
 // forcer le renvoi complet des images d'UN produit, sans purge globale ni SQL manuel. C'est
-// l'action qui aurait évité à un client (13/09/2026) trois tentatives
+// l'action qui aurait évité à un client (septembre 2026) trois tentatives
 // infructueuses : purger/supprimer côté Shopify puis resynchroniser ne repart JAMAIS d'un état
 // vierge côté hash tant que cette action (ou purge_specific_product ci-dessus) n'a pas tourné.
 // Plus étroite que purge_specific_product : ne touche PAS llx_doli2shop_products (le mapping
@@ -418,36 +418,11 @@ if ($action == 'force_resync_product_images' && $user->admin && verifToken()) {
                 throw new Exception($db->lasterror());
             }
 
-            // 2.6.9 : le hash COMPOSITE stocké dans `shopify_media_ids` doit être invalidé AUSSI. Sinon le chemin « lot réutilisé »
-            // (hash = hash composite courant, lot READY) réutilise le lot sans jamais le recréer : « Forcer le renvoi complet » ne
-            // renverrait rien (effacer seulement llx_doli2shop_image_hashes ne suffit que pour le chemin « images inchangées »).
-            // Les clés de réconciliation « variante - média » (media_fp, marqueur, compteur de tentatives) sont effacées avec lui ;
-            // le JSON est relu et réécrit clé par clé (les clés inconnues, dont `ids`, sont conservées).
-            // Boutique COURANTE de l'écran (même résolution que le renvoi ci-dessous) : l'état des autres boutiques n'est pas touché.
-            $forceResyncStore = doli2shopGetCurrentAdminStore($db);
-            $sql = doli2shopBuildForcedResendMediaRowsSqlForStore(MAIN_DB_PREFIX, (int)$conf->entity, (int)$product_id, $forceResyncStore);
-            $resqlMedia = $db->query($sql);
-            if (!$resqlMedia) {
-                throw new Exception($db->lasterror());
-            }
-            $mappingRowsToReset = array();
-            while ($mappingRow = $db->fetch_object($resqlMedia)) {
-                $mappingRowsToReset[] = $mappingRow;
-            }
-            $db->free($resqlMedia);
-            foreach ($mappingRowsToReset as $mappingRow) {
-                $mediaState = json_decode((string) $mappingRow->shopify_media_ids, true);
-                if (!is_array($mediaState)) {
-                    continue;
-                }
-                $mediaState = doli2shopResetMediaStateForForcedResend($mediaState);
-                $sql = "UPDATE " . MAIN_DB_PREFIX . "doli2shop_products SET shopify_media_ids = '" . $db->escape(json_encode($mediaState)) . "'"
-                    . " WHERE id = " . (int) $mappingRow->id;
-                if (!$db->query($sql)) {
-                    throw new Exception($db->lasterror());
-                }
-            }
-
+            // Report 2.6.9 dans 2.7.0 (amendement A6) : la remise à zéro de `shopify_media_ids` (hash composite, clés de réconciliation
+            // « variante - média » de 2.6.9, clés d'ordre et de lot en vol de 2.7.0) n'est PLUS faite ici : elle vit en UN SEUL point,
+            // ImportProducts::resetStoredImageCorrespondence() (fonction pure de lib/doli2shop.lib.php), appelé par
+            // doli2shopRunForceImageResyncAction() à l'étape 2, sur TOUTES les lignes du produit de la boutique courante.
+            // Deux blocs concurrents laissaient « hash nul mais ordre conservé » (le défaut du D6 de 2.7.0).
             $db->commit();
         } catch (Exception $e) {
             $db->rollback();
@@ -456,43 +431,49 @@ if ($action == 'force_resync_product_images' && $user->admin && verifToken()) {
             $product_ref = null;
         }
 
-        // Étape 2 : renvoi IMMÉDIAT (pas d'attente du prochain cycle CRON) — c'est ce que le client
+        // Étape 2 : renvoi IMMÉDIAT (pas d'attente du prochain cycle CRON) — c'est ce que ce client
         // a essayé de faire manuellement trois fois sans succès, faute de cette porte de sortie.
         if ($product_ref !== null) {
             try {
-                dol_include_once('/doli2shop/class/importproducts.class.php');
-                // Code review 3 couches (Blind Hunter, 2026-09-18) — HIGH : sans la boutique
-                // COURANTE (multi-boutiques Epic 47), ImportProducts retombe sur la boutique par
-                // défaut (chemin historique de ShopifyApi::loadConfiguration()) quelle que soit
-                // la boutique réellement affichée dans cet écran — un admin qui force le renvoi
-                // depuis l'onglet d'une boutique secondaire renverrait alors les images vers la
-                // boutique par défaut, jamais vers celle qu'il regarde. Même pattern que
-                // ajax/sync_products_batch.php ($scopedStore) / admin/sync_products.php
-                // ($currentAdminStore) — cf. lib/doli2shop.lib.php::doli2shopGetCurrentAdminStore().
-                $importProducts = new ImportProducts($db, (int) $conf->entity, $forceResyncStore);
-                $numImagesResynced = $importProducts->importProductsManual([(int)$product_id]);
+                // Boutique COURANTE (multi-boutiques, Epic 47) : sans elle ImportProducts retomberait sur la boutique par défaut et un admin
+                // forçant le renvoi depuis l'onglet d'une boutique secondaire renverrait vers la mauvaise (code review 3 couches 2026-09-18, HIGH).
+                // Tout l'enchaînement (construction de l'ImportProducts de CETTE boutique, remise à zéro D6 du hash et de l'ordre du lot, renvoi
+                // immédiat, lecture du résultat 0 / -1) vit dans doli2shopRunForceImageResyncAction(), EXÉCUTÉE par les tests.
+                $forceResyncStore = doli2shopGetCurrentAdminStore($db);
+                $forceResyncOutcome = doli2shopRunForceImageResyncAction($db, $forceResyncStore, (int) $conf->entity, (int) $product_id);
 
-                // Code review 3 couches (Blind Hunter, 2026-09-18) — HIGH : importProductsManual()
-                // renvoie 0 (rien synchronisé — ex. aucun mapping Shopify pour CETTE boutique) ou
-                // -1 (exception interne déjà rattrapée) SANS lever d'exception PHP. Afficher
-                // systématiquement "renvoi forcé" ici, y compris dans ces deux cas, aurait
-                // reproduit — dans le bouton même censé y échapper — le défaut exact que cette
-                // story corrige : un diagnostic qui ne signale aucune erreur pendant que rien ne
-                // part (cf. remontée d'un client, 13/09/2026).
-                if ($numImagesResynced > 0) {
-                    setEventMessages($langs->trans("ProductImagesResyncForced", doli2shopTransParam($product_ref)), null, 'mesgs');
+                // importProductsManual() renvoie 0 (rien synchronisé : aucun mapping Shopify pour CETTE boutique) ou -1 (exception interne
+                // déjà rattrapée) SANS lever d'exception PHP : afficher « renvoi forcé » dans ces cas reproduirait un diagnostic qui ne
+                // signale aucune erreur pendant que rien ne part.
+                // 2.6.11 (review R2, Edge R2-E1 / gap G1) : l'issue est tranchée par doli2shopForceResyncOutcomeKind() (exécutée par les tests) : un renvoi dont les images sont REPORTÉES
+                // (lecture tronquée, produit absent, budget, lot en cours) n'est pas annoncé comme réussi.
+                $forceResyncKind = doli2shopForceResyncOutcomeKind($forceResyncOutcome);
+                // 2.6.11 (review R3, Blind L4) : clé de traduction et niveau du message d'après l'issue, par une fonction pure EXÉCUTÉE par les tests (un report ou un blocage n'est jamais un succès :
+                // `blocked` = action requise, rien ne reprend seul ; `deferred` = reprise automatique ; `nothing_to_reset` = renvoi parti sans marqueur « forcé »).
+                $forceResyncMessage = doli2shopForceResyncOutcomeMessageSpec($forceResyncKind);
+                // Un appel trans() par clé (littéral, paramètre neutralisé : TransParamGuardTest) ; la fonction ci-dessus choisit LAQUELLE est affichée.
+                $forceResyncTexts = array(
+                    'ProductImagesResyncForced' => $langs->trans("ProductImagesResyncForced", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncNothingToReset' => $langs->trans("ProductImagesResyncNothingToReset", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncDeferred' => $langs->trans("ProductImagesResyncDeferred", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncBlocked' => $langs->trans("ProductImagesResyncBlocked", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncBlockedManual' => $langs->trans("ProductImagesResyncBlockedManual", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncStateRetry' => $langs->trans("ProductImagesResyncStateRetry", doli2shopTransParam($product_ref)),
+                    'ProductImagesResyncFailed' => $langs->trans("ProductImagesResyncFailed", doli2shopTransParam($product_ref)),
+                );
+                if ($forceResyncKind !== 'failed') {
+                    setEventMessages($forceResyncTexts[$forceResyncMessage['key']], null, $forceResyncMessage['type']);
                 } else {
-                    $resyncErrorDetail = !empty($importProducts->error) ? $importProducts->error : '';
                     dol_syslog("setup.php: force_resync_product_images - Nothing synced for product "
-                        . $product_ref . " (fk_product=" . (int)$product_id . ", numSynced=" . $numImagesResynced
-                        . "): " . $resyncErrorDetail, LOG_ERR);
-                    setEventMessages($langs->trans("ProductImagesResyncFailed", doli2shopTransParam($product_ref)), null, 'errors');
+                        . $product_ref . " (fk_product=" . (int)$product_id . ", numSynced=" . $forceResyncOutcome['numResynced']
+                        . "): " . $forceResyncOutcome['detail'], LOG_ERR);
+                    setEventMessages($forceResyncTexts[$forceResyncMessage['key']], null, $forceResyncMessage['type']);
                     // 2.6.7 : refus LOCAL nominatif (déclinaison synchronisée seule, garde G0) affiché en plus du message générique.
                     // setEventMessages() rend du HTML et la référence produit est une saisie utilisateur : échappement obligatoire.
                     // Composé par doli2shopComposeLocalRefusalEventMessages() (échappé, jamais repassé dans trans()).
-                    setEventMessages(null, doli2shopRemoteMessages(doli2shopComposeLocalRefusalEventMessages($importProducts->productRefusals)), 'errors');
+                    setEventMessages(null, doli2shopRemoteMessages(doli2shopComposeLocalRefusalEventMessages($forceResyncOutcome['refusals'])), 'errors');
                 }
-            } catch (Exception $e) {
+            } catch (\Throwable $e) { // review R1 (Blind L7) : TypeError / JsonException de l'enchaînement de renvoi : message, jamais une page blanche
                 dol_syslog("setup.php: Error forcing image resync (resync): " . $e->getMessage(), LOG_ERR);
                 setEventMessages($langs->trans("ErrorDatabaseQuery"), null, 'errors');
             }
@@ -628,6 +609,12 @@ if ($action == 'updateConfig') {
                 if (GETPOSTINT($field) <= 0) {
                     throw new Exception($langs->trans("ErrorFieldRequired") . ': ' . $langs->trans($field));
                 }
+            }
+            // 2.6.14 (commandes-tag-shopify-exclusion-import, AC3) : tags d'exclusion validés AVANT toute écriture de l'onglet ;
+            // refus = exception, rien de l'onglet n'est écrit (même chemin que les champs requis ci-dessus).
+            $orderTagsTabValues = doli2shopBuildOrderTagsTabValues();
+            if ($orderTagsTabValues['error'] !== null) {
+                throw new Exception($langs->trans('OrderExcludedTagsInvalid', DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT, DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH));
             }
         }
 
@@ -775,6 +762,10 @@ if ($action == 'updateConfig') {
                 'historical_import_start_date' => $newHistoricalStartDate,
                 'historical_import_end_date' => GETPOST('historical_import_end_date', 'alpha'),
             ]);
+
+            // 2.6.14 (commandes-tag-shopify-exclusion-import) : tags d'exclusion et recopie des tags en note privée, déjà VALIDÉS
+            // plus haut avant toute écriture (vide sans le marqueur order_excluded_tags_present : AC2).
+            $values = array_merge($values, $orderTagsTabValues['values']);
 
             // Si l'utilisateur vient d'activer l'import historique, reset des compteurs et flags
             if ($isEnablingHistorical) {
@@ -1312,7 +1303,12 @@ if (in_array($current_tab, $resetTabs, true) && !$viewStoreIsDefault && $viewSto
     print '<input type="hidden" name="action" value="reset_tab_overrides">';
     print '<input type="hidden" name="tab" value="' . dol_escape_htmltag($current_tab) . '">';
     print '<input type="hidden" name="store_id" value="' . (int)$viewStoreId . '">';
-    print '<button type="submit" class="butActionDelete" style="font-size:0.85em;padding:3px 8px;" onclick="return confirm(\'' . dol_escape_js($langs->trans('ResetTabOverridesConfirm')) . '\')">';
+    // Correctif de review Edge M3 (2.6.14) : onglet Commandes d'une secondaire dont la liste de tags d'exclusion est non vide =
+    // la confirmation dit que la liste sera vidée (pas d'héritage : ses commandes taguées seraient de nouveau importées).
+    // 2e passe (Edge L3) : réglages illisibles = la confirmation prévient sans nombre (jamais « rien à vider » par défaut).
+    $resetExcludedRead = ($current_tab === 'orders') ? doli2shopReadOrderExcludedTags($viewStoreSettings, $viewStoreId, $viewStoreIsDefault) : array('tags' => array(), 'readable' => true);
+    $resetConfirmText = doli2shopResetTabConfirmText($langs, $current_tab, $resetExcludedRead['tags'], $resetExcludedRead['readable']);
+    print '<button type="submit" class="butActionDelete" style="font-size:0.85em;padding:3px 8px;" onclick="return confirm(\'' . dol_escape_js($resetConfirmText) . '\')">';
     print dol_escape_htmltag($langs->trans('ResetTabOverrides'));
     print '</button>';
     print '</form>';
@@ -1740,6 +1736,44 @@ if ($current_tab == 'settings' || !$shopify_configured) {
     print '<td>';
     print '<input type="checkbox" name="auto_classify_billed" value="1" ' . ($viewStoreSettings->getInt($viewStoreId, 'AUTO_CLASSIFY_BILLED', 1) ? 'checked' : '') . '>';
     print ' <span class="help-icon" title="'.$langs->trans("AutoClassifyBilledHelp").'">?</span></td>';
+    print '</tr>';
+
+    // 2.6.14 (commandes-tag-shopify-exclusion-import) : tags d'exclusion PROPRES à la boutique affichée (jamais hérités : pas de
+    // doli2shopPerStoreBadge(), qui dirait « héritée »), un par ligne ; et recopie des tags Shopify en note privée (AC24).
+    // Correctif de review 2e passe (Blind L1) : réglages de la boutique ILLISIBLES (erreur SQL) = jamais une zone vide qu'un
+    // « Enregistrer » écrirait : message d'erreur, zone désactivée et SANS le marqueur order_excluded_tags_present (rien de ce
+    // bloc n'est réécrit, ni la liste ni la recopie en note privée, lues elles aussi dans ces réglages).
+    $viewOrderExcludedRead = doli2shopReadOrderExcludedTags($viewStoreSettings, $viewStoreId, $viewStoreIsDefault);
+    print '<tr class="impair">';
+    print '<td class="titlefieldcreate"><strong>'.dol_escape_htmltag($langs->trans('OrderExcludedTags')).'</strong></td>';
+    print '<td>';
+    if ($viewOrderExcludedRead['readable']) {
+        print '<input type="hidden" name="order_excluded_tags_present" value="1">';
+        // Correctif de review C1 : contenu rendu FIDÈLEMENT (jamais dol_escape_htmltag(), qui écrit `\n` en littéral sans $keepn).
+        print '<textarea name="order_excluded_tags" rows="3" cols="50" class="quatrevingtpercent">'.doli2shopOrderExcludedTagsTextareaContent($viewOrderExcludedRead['tags']).'</textarea>';
+    } else {
+        print '<div class="error">'.dol_escape_htmltag($langs->trans('OrderExcludedTagsUnreadable')).'</div>';
+        print '<textarea rows="3" cols="50" class="quatrevingtpercent" disabled></textarea>';
+    }
+    print '<br><span class="opacitymedium">'.dol_escape_htmltag($langs->trans('OrderExcludedTagsHelp', DOLI2SHOP_ORDER_EXCLUDED_TAGS_MAX_COUNT, DOLI2SHOP_ORDER_EXCLUDED_TAG_MAX_LENGTH)).'</span>';
+    print '</td>';
+    print '</tr>';
+    print '<tr class="pair">';
+    // Correctifs de review 3e passe (Blind L1, Edge L2, Acceptance L1) : réglages illisibles = la recopie en note privée n'est pas
+    // connue (l'override de la boutique n'a pas pu être lu) et n'est pas réécrite (pas de marqueur) : case DÉSACTIVÉE, sans nom,
+    // sans état ni badge (jamais la valeur globale montrée comme celle de la boutique, jamais un changement ignoré en silence).
+    print '<td class="titlefieldcreate"><strong>'.dol_escape_htmltag($langs->trans('OrderTagsToPrivateNote')).'</strong>' . ($viewOrderExcludedRead['readable'] ? doli2shopPerStoreBadge($viewStoreSettings, $viewStoreId, 'ORDER_TAGS_TO_PRIVATE_NOTE', $viewStoreIsDefault) : '') . '</td>';
+    print '<td>';
+    print '<label class="toggle-switch">';
+    if ($viewOrderExcludedRead['readable']) {
+        print '<input type="checkbox" name="order_tags_to_private_note" value="1" '.(doli2shopOrderTagsToPrivateNoteEnabled($viewStoreSettings, $viewStoreId, $viewStoreIsDefault) ? 'checked' : '').'>';
+    } else {
+        print '<input type="checkbox" value="1" disabled>';
+    }
+    print '<span class="toggle-slider"></span>';
+    print '</label>';
+    print ' <span class="help-icon" title="'.dol_escape_htmltag($langs->trans('OrderTagsToPrivateNoteHelp')).'">?</span>';
+    print '</td>';
     print '</tr>';
 
     // Shipping Service Product

@@ -9,7 +9,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.10
  * @since       2.1.8
  */
 
@@ -1531,7 +1531,7 @@ class ShopifyStockTrigger
         $messages = array(
             'sku_no_match' => "aucune variante Shopify ne porte la référence du produit (SKU sans correspondance)",
             'not_mapped' => "produit introuvable chez Shopify par sa référence (SKU) et non rattaché",
-            'no_variants' => "le produit Shopify n'a aucune variante",
+            'no_variants' => "aucune variante Shopify lue (produit absent ou lecture incomplète)",
             'no_inventory_item' => "la variante Shopify correspondante n'a pas d'article d'inventaire",
             'no_location' => "aucun emplacement Shopify configuré pour cette boutique",
             'product_not_found' => "produit Dolibarr introuvable",
@@ -2155,7 +2155,9 @@ class ShopifyStockTrigger
         }
 
         if (empty($variants)) {
-            $this->log("Aucune variante Shopify pour le produit Shopify ID " . $shopifyProductId
+            // R1-L1 : getProductVariants() rend `[]` pour un produit absent ET pour une lecture incomplète (page illisible, plafond de
+            // pages) : le libellé ne prétend donc plus que « le produit n'a aucune variante ».
+            $this->log("Aucune variante Shopify lue pour le produit Shopify ID " . $shopifyProductId
                 . " (produit Dolibarr ID " . $dolibarrProductId . ")", LOG_DEBUG);
             $this->lastInventoryResolutionReason = 'no_variants';
             return null;

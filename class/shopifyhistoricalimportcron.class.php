@@ -13,7 +13,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.1.2
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -391,6 +391,10 @@ class ShopifyHistoricalImportCron
                             if ($zeroKind === 'refused') {
                                 $counters['skipped_unpaid']++;
                                 $this->log("Skipped order " . $shopifyOrderName . " (Shopify #" . $shopifyOrderId . "): refus explicite du gate financier (lastSkipReason=" . $skipReasonForThisOrder . "), PAS un doublon", LOG_INFO);
+                            } elseif ($zeroKind === 'excluded') {
+                                // 2.6.14 (commandes-tag-shopify-exclusion-import, D14) : commande portant un tag d'exclusion de la
+                                // boutique : comptée `skipped` (la progression avance), JAMAIS `skipped_unpaid` ; reprise avancée.
+                                $this->log("Skipped order " . $shopifyOrderName . " (Shopify #" . $shopifyOrderId . "): excluded by tag, not imported", LOG_INFO);
                             } else {
                                 $this->log("Skipped order " . $shopifyOrderName . " (already exists, catch-up applied)", LOG_DEBUG);
                             }

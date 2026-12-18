@@ -20,7 +20,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.9
+ * @version     2.6.14
  * @since       2.6.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -71,8 +71,11 @@ class OrderImportFailure
     /** Longueur maximale du message stocké, en octets UTF-8 */
     public const MESSAGE_MAX_BYTES = 255;
 
-    /** Raisons de refus métier : retour 0 de createOrder() avec lastSkipReason */
-    private const SKIP_REASONS = array('unpaid', 'unpaid_status_unknown', 'taxes_included_unknown');
+    /**
+     * Raisons de refus métier : retour 0 de createOrder() avec lastSkipReason ; 2.6.14 : `excluded_by_tag` (commande portant un
+     * tag d'exclusion de la boutique, refusée par la porte du point unique avant le tiers).
+     */
+    private const SKIP_REASONS = array('unpaid', 'unpaid_status_unknown', 'taxes_included_unknown', 'excluded_by_tag');
 
     /** Réception des commandes coupée : aucun changement de ligne */
     private const SKIP_REASON_DISABLED = 'order_import_disabled';
@@ -107,7 +110,8 @@ class OrderImportFailure
      * - retour < 0 : `open` (créée ou rouverte depuis tout état) ; raison `not_found` + état `not_found` si Shopify a répondu
      *   « commande inconnue », sinon `import_error` + état `open` ;
      * - retour > 0, ou 0 sans raison de refus (déjà importée, création concurrente) : `resolve` ;
-     * - 0 + `unpaid` / `unpaid_status_unknown` / `taxes_included_unknown` : `skip` (raison gardée, aucune création) ;
+     * - 0 + `unpaid` / `unpaid_status_unknown` / `taxes_included_unknown` / `excluded_by_tag` (2.6.14) : `skip` (raison gardée,
+     *   aucune création ; une ligne `open` sort du lot de relance, résolue si le tag est retiré puis la commande importée) ;
      * - 0 + `order_import_disabled` (ou raison inconnue) : `none`.
      *
      * @param  int         $result       Retour de processSingleOrderFromWebhook()
@@ -340,7 +344,7 @@ class OrderImportFailure
      * @param  int    $storeId        Boutique courante
      * @param  bool   $isSecondary    Boutique secondaire ?
      * @param  string $shopifyOrderId Identifiant Shopify
-     * @param  string $reason         unpaid, unpaid_status_unknown ou taxes_included_unknown
+     * @param  string $reason         unpaid, unpaid_status_unknown, taxes_included_unknown ou excluded_by_tag (2.6.14)
      * @return bool
      */
     public function markSkipped(int $storeId, bool $isSecondary, string $shopifyOrderId, string $reason): bool
