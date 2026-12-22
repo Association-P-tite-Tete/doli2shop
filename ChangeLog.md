@@ -1,5 +1,16 @@
 # CHANGELOG SHOPIFY INTEGRATION FOR DOLIBARR ERP CRM
 
+## SITE — 22 décembre 2026 (date à ajuster à la mise en ligne) : UN MODULE TROP ANCIEN EST INVITÉ À SE METTRE À JOUR
+
+> Story `site-jetons-obsoletes-vue-du-parc-et-refus-des-modules-anciens`, lot 1. **Site uniquement** (`website/`) ; **aucun
+> fichier du module Dolibarr n'est modifié**.
+
+- **Connexion à Shopify : un module trop ancien reçoit une page claire au lieu d'un jeton voué à s'arrêter.** Shopify refusera les jetons sans expiration à partir du 1er avril 2027. Un module qui ne sait pas renouveler un jeton (avant la 2.4.1) et qui tente de se connecter est invité, en 5 langues, à se mettre à jour. **Une boutique déjà connectée n'est pas touchée** : ne la déconnectez pas avant la mise à jour. Les modules 2.4.1 et suivants se connectent comme avant.
+- **Page « Installation incomplète » corrigée et traduite en 5 langues** : quand le retour de Shopify ne correspond à aucun Dolibarr en attente, plus aucun jeton n'est demandé, et la page n'annonce plus à tort une connexion réussie.
+- **Le site ne crée plus de jeton à durée limitée pour son propre usage** (liaison de licence, abonnement, tâche nocturne) : il aurait pu interrompre la synchronisation du module de la même boutique. Un jeton de ce type déjà détenu par le site continue d'être renouvelé. Le réglage de migration des jetons du site est sans effet et signalé comme tel.
+- **Moins d'appels à Shopify** : ouvrir l'application avec une licence DoliStore liée, ou lier une licence, ne relève plus le contact de la boutique. La page de fin de liaison n'affiche l'e-mail et le nom que s'ils sont connus.
+- Réglage de retour arrière côté site : `shopify.refuse_modules_without_token_refresh` (absent = refus actif).
+
 ## 2.6.14 — 18 décembre 2026 : LES COMMANDES SHOPIFY PORTANT UN TAG D'EXCLUSION NE SONT PLUS IMPORTÉES
 
 > **Cette version publie pour tous les clients les versions 2.6.10 à 2.6.14.** La 2.6.9 était la dernière version publiée ; les 2.6.10, 2.6.11, 2.6.12 et 2.6.13 sont restées des versions de mise au point. Leur détail se trouve dans les sections qui suivent (2.6.13, 2.6.12, 2.6.11, 2.6.10).
