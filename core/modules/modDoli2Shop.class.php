@@ -10,7 +10,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       1.0.0
  * @link        https://doli2shop.ptitetete.org
  */

@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.0.26
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -207,24 +207,25 @@ class CollectionsConflictResolver
             $dolibarrCategory = $dolibarr['data'];
             $shopifyCollection = $shopify['data'];
 
-            // Compare with last known state
-            $currentDolibarrHash = $this->computeDataHash($dolibarrCategory['label'], $dolibarrCategory['description']);
-            $currentShopifyHash = $this->computeDataHash($shopifyCollection['title'], $shopifyCollection['description'] ?? '');
-            $lastKnownHash = $mapping['last_sync_hash'];
+            // Comparé au libellé et au titre ENREGISTRÉS dans la correspondance, et non à last_sync_hash : cette empreinte, écrite sur (libellé, titre), était
+            // comparée à une empreinte (titre, description) et n'était donc jamais égale. Les lignes déjà en base sont justes sans rattrapage. La
+            // description n'est pas mémorisée : seule, elle ne fait pas un conflit.
+            $label = trim((string) $dolibarrCategory['label']);
+            $title = trim((string) $shopifyCollection['title']);
+            $knownTitle = trim((string) ($mapping['shopify_collection_title'] ?? ''));
 
-            // Check if both have changed since last sync
-            if ($currentDolibarrHash !== $lastKnownHash && $currentShopifyHash !== $lastKnownHash) {
+            // Conflict: both sides renamed since last sync, and differently
+            if ($title !== '' && $knownTitle !== '' && $title !== $knownTitle
+                && $label !== trim((string) ($mapping['dolibarr_category_label'] ?? '')) && $label !== $title) {
                 return ['conflict' => [
                     'type' => 'modification',
                     'mapping_id' => $mapping['rowid'],
                     'dolibarr_category_id' => $mapping['dolibarr_category_id'],
                     'shopify_collection_id' => $mapping['shopify_collection_id'],
+                    'sync_direction' => $mapping['sync_direction'] ?? '',
                     'dolibarr_data' => $dolibarrCategory,
                     'shopify_data' => $shopifyCollection,
-                    'last_sync_date' => $mapping['last_sync_date'],
-                    'last_sync_hash' => $lastKnownHash,
-                    'dolibarr_hash' => $currentDolibarrHash,
-                    'shopify_hash' => $currentShopifyHash
+                    'last_sync_date' => $mapping['last_sync_date']
                 ], 'both_absent' => false];
             }
 
@@ -276,8 +277,7 @@ class CollectionsConflictResolver
             return ['status' => 'skipped', 'reason' => 'Deletion conflict resolution not yet implemented'];
         }
 
-        // Modification conflict - update Shopify with Dolibarr data
-        return $this->updateShopifyFromDolibarr($conflict);
+        return $this->keepDolibarrName($conflict);
     }
 
     /**
@@ -310,54 +310,59 @@ class CollectionsConflictResolver
             return $this->resolveWithDolibarrPriority($conflict);
         }
 
-        // Compare modification times to determine which is newer
-        $dolibarrModTime = strtotime($conflict['dolibarr_data']['date_modification'] ?? $conflict['dolibarr_data']['date_creation'] ?? '1970-01-01');
-        $shopifyModTime = strtotime($conflict['shopify_data']['updatedAt'] ?? $conflict['shopify_data']['createdAt'] ?? '1970-01-01');
-
-        if ($dolibarrModTime >= $shopifyModTime) {
-            return $this->updateShopifyFromDolibarr($conflict);
-        } else {
-            return $this->updateDolibarrFromShopify($conflict);
+        $shopifyTime = strtotime((string) ($conflict['shopify_data']['updatedAt'] ?? ''));
+        $dolibarrTime = $this->getDolibarrModificationTime($conflict['dolibarr_category_id'], $conflict['last_sync_date'] ?? null);
+        if (!$dolibarrTime || !$shopifyTime) {
+            // Date inconnue : aucun nom n'est « le plus récent », rien n'est écrit d'un côté ni de l'autre
+            $message = "Collection \"" . ($conflict['shopify_data']['title'] ?? '') . "\" / category \"" . ($conflict['dolibarr_data']['label'] ?? '')
+                . "\": last modification date unknown in " . (!$dolibarrTime ? 'Dolibarr' : 'Shopify')
+                . ", nothing changed. Give both the same name, or choose Dolibarr or Shopify priority.";
+            $this->log("CollectionsConflictResolver::resolveWithNewestWins - " . $message, LOG_WARNING);
+            return ['success' => false, 'message' => $message];
         }
+
+        return $dolibarrTime >= $shopifyTime ? $this->keepDolibarrName($conflict) : $this->updateDolibarrFromShopify($conflict);
     }
 
     /**
-     * Update Shopify collection from Dolibarr category
+     * Date de dernière modification d'une catégorie, en epoch du moteur SQL : ni le fuseau de PHP ni celui de la session n'y entrent, et tous les cœurs
+     * ont la colonne `tms` (Categorie ne la rend pas sous ce nom, sa date était donc toujours vue comme inconnue, soit 1970).
+     *
+     * @param  int         $categoryId   Catégorie Dolibarr
+     * @param  string|null $lastSyncDate Date enregistrée dans la correspondance ; le nom a changé depuis, une date antérieure n'est donc pas tenue
+     * @return int|null    null si la date est inconnue
+     * @since  2.6.15
+     */
+    protected function getDolibarrModificationTime($categoryId, $lastSyncDate)
+    {
+        $sql = "SELECT UNIX_TIMESTAMP(tms) AS modified, " . (!empty($lastSyncDate) ? "(tms < '" . $this->db->escape($lastSyncDate) . "')" : "0") . " AS stale";
+        $sql .= " FROM " . MAIN_DB_PREFIX . "categorie WHERE rowid = " . (int) $categoryId;
+        $resql = $this->db->query($sql);
+        $row = $resql ? $this->db->fetch_object($resql) : null;
+        return $row && (int) $row->modified > 0 && empty($row->stale) ? (int) $row->modified : null;
+    }
+
+    /**
+     * Garde le nom de la catégorie Dolibarr. Rien n'est envoyé à Shopify ici : le vrai titre de la collection est noté tel quel dans la correspondance,
+     * et l'import ne renommera la catégorie que si ce titre change encore.
      *
      * @param array $conflict Conflict details
      * @return array Resolution result
      */
-    private function updateShopifyFromDolibarr($conflict)
+    private function keepDolibarrName($conflict)
     {
         try {
-            $dolibarrData = $conflict['dolibarr_data'];
-            
-            // Update collection via Shopify API (this would need a collection update mutation)
-            // For now, we'll log the action and update the mapping
-            $this->log("Resolving conflict: Updating Shopify collection {$conflict['shopify_collection_id']} with Dolibarr data", LOG_INFO);
+            $label = $conflict['dolibarr_data']['label'];
+            $title = $conflict['shopify_data']['title'];
+            $this->saveMapping($conflict, $label, $title);
+            $message = "Dolibarr category name kept: " . $label . " (Shopify collection still named: " . $title . ")";
+            $this->log("CollectionsConflictResolver::keepDolibarrName - " . $message, LOG_INFO);
 
-            // Update the mapping with new hash
-            $newHash = $this->computeDataHash($dolibarrData['label'], $dolibarrData['description']);
-            $this->collectionsUtils->createOrUpdateMapping(
-                $conflict['dolibarr_category_id'],
-                $dolibarrData['label'],
-                $conflict['shopify_collection_id'],
-                'gid://shopify/Collection/' . $conflict['shopify_collection_id'],
-                $dolibarrData['label']
-            );
+            return ['success' => true, 'action' => 'kept_dolibarr', 'message' => $message];
 
-            return [
-                'success' => true,
-                'action' => 'updated_shopify',
-                'message' => "Updated Shopify collection with Dolibarr data"
-            ];
-
-        } catch (Exception $e) {
-            $this->log("Error updating Shopify from Dolibarr: " . $e->getMessage(), LOG_ERR);
-            return [
-                'success' => false,
-                'message' => "Error updating Shopify: " . $e->getMessage()
-            ];
+        } catch (\Throwable $e) {
+            $this->log("CollectionsConflictResolver::keepDolibarrName - " . $e->getMessage(), LOG_ERR);
+            return ['success' => false, 'message' => "Error keeping the Dolibarr name: " . $e->getMessage()];
         }
     }
 
@@ -369,46 +374,62 @@ class CollectionsConflictResolver
      */
     private function updateDolibarrFromShopify($conflict)
     {
+        global $user;
+
         try {
             $shopifyData = $conflict['shopify_data'];
             
             $category = new Categorie($this->db);
-            $result = $category->fetch($conflict['dolibarr_category_id']);
-            
-            if ($result > 0) {
-                $category->label = $shopifyData['title'];
-                $category->description = $shopifyData['description'] ?? '';
-                
-                if ($category->update($category->id, null) > 0) {
-                    // Update the mapping with new hash
-                    $newHash = $this->computeDataHash($shopifyData['title'], $shopifyData['description'] ?? '');
-                    $this->collectionsUtils->createOrUpdateMapping(
-                        $conflict['dolibarr_category_id'],
-                        $shopifyData['title'],
-                        $conflict['shopify_collection_id'],
-                        'gid://shopify/Collection/' . $conflict['shopify_collection_id'],
-                        $shopifyData['title']
-                    );
-
-                    return [
-                        'success' => true,
-                        'action' => 'updated_dolibarr',
-                        'message' => "Updated Dolibarr category with Shopify data"
-                    ];
-                }
+            if ($category->fetch($conflict['dolibarr_category_id']) <= 0) {
+                throw new Exception("catégorie " . (int) $conflict['dolibarr_category_id'] . " introuvable ou illisible");
             }
+            CollectionsUtils::inTransaction($this->db, function () use ($category, $conflict, $shopifyData, $user) {
+                $category->label = $shopifyData['title'];
+                if (trim((string) ($shopifyData['description'] ?? '')) !== '') { // vide ou absente chez Shopify : n'efface jamais celle de Dolibarr
+                    $category->description = $shopifyData['description'];
+                }
+                if ($category->update($user) <= 0) {
+                    throw new Exception(CollectionsUtils::failureCause($this->db, $category));
+                }
+                $this->saveMapping($conflict, $shopifyData['title'], $shopifyData['title']);
+            });
 
             return [
-                'success' => false,
-                'message' => "Failed to update Dolibarr category"
+                'success' => true,
+                'action' => 'updated_dolibarr',
+                'message' => "Updated Dolibarr category with Shopify data"
             ];
 
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->log("Error updating Dolibarr from Shopify: " . $e->getMessage(), LOG_ERR);
             return [
                 'success' => false,
                 'message' => "Error updating Dolibarr: " . $e->getMessage()
             ];
+        }
+    }
+
+    /**
+     * Enregistre les noms que les deux côtés ont maintenant (le conflit ne revient donc pas), ou lève la cause de l'échec.
+     *
+     * @param array  $conflict Conflict details
+     * @param string $label    Nom de la catégorie Dolibarr
+     * @param string $title    Titre de la collection Shopify
+     * @return void
+     * @throws Exception
+     */
+    private function saveMapping($conflict, $label, $title)
+    {
+        $saved = $this->collectionsUtils->createOrUpdateMapping(
+            $conflict['dolibarr_category_id'],
+            $label,
+            $conflict['shopify_collection_id'],
+            'gid://shopify/Collection/' . $conflict['shopify_collection_id'],
+            trim((string) $title),
+            !empty($conflict['sync_direction']) ? $conflict['sync_direction'] : 'dol_to_shop' // 'external_managed' compris
+        );
+        if (!$saved) {
+            throw new Exception("correspondance non enregistrée : " . CollectionsUtils::failureCause($this->db));
         }
     }
 
@@ -444,9 +465,7 @@ class CollectionsConflictResolver
                     'data' => [
                         'id' => $category->id,
                         'label' => $category->label,
-                        'description' => $category->description ?? '',
-                        'date_creation' => $category->date_creation ?? null,
-                        'date_modification' => $category->tms ?? $category->date_creation ?? null
+                        'description' => $category->description ?? ''
                     ]
                 ];
             }
@@ -494,18 +513,6 @@ class CollectionsConflictResolver
         }
 
         return ['state' => ShopifyApi::PRESENCE_UNKNOWN, 'data' => null];
-    }
-
-    /**
-     * Generate hash for change detection
-     *
-     * @param string $title Title/Label
-     * @param string $description Description
-     * @return string MD5 hash
-     */
-    private function computeDataHash($title, $description = '')
-    {
-        return md5($title . '|' . $description);
     }
 
     // Additional helper methods for deletion handling would be implemented here

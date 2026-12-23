@@ -12,7 +12,7 @@
  * @copyright   2022-2025 Thomas Meigen<info@meigensmartsolutions.de>
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.11
+ * @version     2.6.15
  * @since       1.0.0
  * @link        https://doli2shop.ptitetete.org
  */
@@ -948,6 +948,30 @@ class ImportProducts extends CommonObject
     public $stockLocationCappedCount = 0;
 
     /**
+     * @var int Articles (produits, déclinaisons) envoyés SANS prix sur CE passage faute de prix dans Dolibarr, alors que Shopify en
+     *      affiche un, ou que ce prix n'a pas pu être lu. Ni un échec ni un refus : le produit reste synchronisé. Un article à 0 des
+     *      deux côtés (échantillon, option gratuite) n'est pas compté.
+     * @since 2.6.15
+     */
+    public $pricesNotSentCount = 0;
+
+    /**
+     * @var string[] Références de $pricesNotSentCount, avec le prix lu chez Shopify, bornées à PRICES_NOT_SENT_MAX_REFS
+     * @since 2.6.15
+     */
+    public $pricesNotSentRefs = [];
+
+    /**
+     * @var int Articles à 0 dans Dolibarr ET chez Shopify sur ce passage. Gratuits, ou mis à 0 par une version antérieure à la 2.6.15 : à
+     *      vérifier par l'utilisateur, jamais une alerte.
+     * @since 2.6.15
+     */
+    public $zeroPricedBothSidesCount = 0;
+
+    /** Références d'articles sans prix citées par message (le reste est compté). @since 2.6.15 */
+    const PRICES_NOT_SENT_MAX_REFS = 20;
+
+    /**
      * @var int Story 66-7 : nombre de COLLECTIONS AUTOMATIQUES (conditions) distinctes auxquelles
      * le module n'a pas pu rattacher de produit sur le cycle en cours — soit ignorées avant tout
      * appel (marqueur `skipped` de ShopifyApi::collectionAddProducts()), soit refusées par Shopify
@@ -1165,6 +1189,10 @@ class ImportProducts extends CommonObject
         // Story variante-sans-correspondance-sku-ignoree-en-silence : même raison, compteur de
         // variantes/déclinaisons non appariées par SKU sur CE cycle.
         $this->unmatchedVariantsCount = 0;
+        // 2.6.15 : articles envoyés sans prix (aucun prix dans Dolibarr) sur CE cycle.
+        $this->pricesNotSentCount = 0;
+        $this->pricesNotSentRefs = [];
+        $this->zeroPricedBothSidesCount = 0;
         // Story hash-images-survit-a-la-purge-et-bloque-le-renvoi : même raison, compteurs de
         // sauts et de renvois forcés d'images sur CE cycle.
         $this->imagesSyncSkippedCount = 0;
@@ -4826,6 +4854,7 @@ class ImportProducts extends CommonObject
                         $incompleteVariantsMessage = "Produit " . $dolProduct->ref . " : liste des variantes Shopify incomplète après l'envoi (cause : "
                             . $variantCompletion['reason'] . "), reprise après le délai habituel des produits en échec ; stock et prix des variantes non poussés ce cycle";
                     }
+                    $this->reportPricesNotSent($dolProduct, $productData, $shopifyVariantNodes);
 
                     // Save parent product mapping if new
                     if (!$isUpdate) {
@@ -4892,6 +4921,7 @@ class ImportProducts extends CommonObject
                 elseif ($response->data->productSet->productSetOperation) {
                     $operation = $response->data->productSet->productSetOperation;
                     $this->log("Product sync is being processed asynchronously. Operation ID: " . $operation->id, LOG_INFO);
+                    $this->reportPricesNotSent($dolProduct, $productData, array());
 
                     // If it's a new product, save a temporary mapping
                     if (!$isUpdate) {
@@ -6699,6 +6729,174 @@ class ImportProducts extends CommonObject
     }
 
     /**
+     * Prix à envoyer à Shopify, ou null = NE PAS envoyer la clé `price`. Fonction PURE, seule règle « article sans prix ».
+     *
+     * Un PRODUIT sans prix dans Dolibarr (nul, négatif ou non fini une fois arrondi) ne remplace pas le prix d'un produit Shopify qui
+     * EXISTE déjà : jusqu'ici, `0.00` partait et l'article payant devenait gratuit en boutique. La décision porte sur la valeur
+     * ARRONDIE, celle qui partirait (0,004 part à 0.00). Un service garde son 0 ; à la création du produit chez Shopify, il n'y a aucun
+     * prix à préserver : comportement historique.
+     *
+     * @param mixed $price                Prix calculé (non arrondi)
+     * @param bool  $isService            Service (prix 0 autorisé)
+     * @param bool  $shopifyProductExists Le produit Shopify existe (que l'id de la variante soit connu ou non)
+     * @return string|null
+     * @since 2.6.15
+     */
+    public static function shopifyPriceOrOmit($price, $isService, $shopifyProductExists)
+    {
+        $formatted = number_format((float) $price, 2, '.', '');
+        if ($isService || !$shopifyProductExists) {
+            return $formatted;
+        }
+        return (is_finite((float) $price) && (float) $formatted > 0) ? $formatted : null;
+    }
+
+    /**
+     * UNIQUE point d'écriture de la clé `price` d'une variante envoyée à Shopify. Sans prix à envoyer, SEULE la clé est omise : jamais la
+     * variante (productSet est déclaratif, Shopify la supprimerait), jamais `null` ni une chaîne vide.
+     *
+     * @param array  $variantData          Variante en construction
+     * @param object $source               Produit ou déclinaison Dolibarr
+     * @param mixed  $price                Prix calculé
+     * @param bool   $isService            Service
+     * @param bool   $shopifyProductExists Le produit Shopify existe déjà
+     * @param string $priceBasis           'TTC' ou 'HT' (journal)
+     * @param string $label                'Variant' ou 'Product' (journal)
+     * @return void
+     * @since 2.6.15
+     */
+    private function assignShopifyPrice(array &$variantData, $source, $price, $isService, $shopifyProductExists, $priceBasis, $label)
+    {
+        $priceToSend = self::shopifyPriceOrOmit($price, $isService, $shopifyProductExists);
+        if ($priceToSend === null) {
+            $this->log($label . " " . $source->ref . " : aucun prix dans Dolibarr, clé price non envoyée à Shopify (price basis " . $priceBasis . ")", LOG_INFO);
+            return;
+        }
+        $this->log($label . " " . $source->ref . " price sent: " . $priceToSend . " (price basis " . $priceBasis . ")", LOG_INFO);
+        if (!$isService && in_array($priceToSend, array('0.00', '-0.00'), true)) {
+            $this->log($label . " " . $source->ref . " : aucun prix dans Dolibarr, article créé à 0.00 chez Shopify", LOG_INFO);
+        }
+        $variantData['price'] = $priceToSend;
+    }
+
+    /**
+     * Signale les articles d'un envoi RÉUSSI partis sans clé `price` faute de prix dans Dolibarr, d'après le prix que Shopify rend dans
+     * la réponse du même `productSet` (aucun appel de plus) :
+     *  - prix Shopify > 0, ou inconnu (réponse asynchrone, variante au-delà des 100 premières, introuvable) : UN avertissement par
+     *    produit, article compté dans $pricesNotSentCount ;
+     *  - prix Shopify à 0 et variante envoyée SANS id, ou rendue sous un AUTRE id : avertissement compté aussi. Elle a pu être créée ou
+     *    recréée sans prix par cet envoi ; au passage suivant son id est au mapping, l'avertissement ne se répète pas ;
+     *  - prix Shopify à 0 et variante envoyée avec son id : INFO seulement (échantillon, option gratuite), compté dans
+     *    $zeroPricedBothSidesCount.
+     * Le message dit ce qui a été LU après l'envoi. Mesuré le 22/12/2026 : Shopify garde le prix d'une variante existante, et donne à une
+     * variante nouvelle ou recréée (option renommée sans id) le prix de la PREMIÈRE variante. Un prix > 0 peut donc être faux : l'id rendu,
+     * différent ou absent de l'envoi, est cité.
+     *
+     * @param object $dolProduct   Produit Dolibarr (parent ou simple)
+     * @param array  $productData  Charge utile de prepareProductData()
+     * @param array  $variantNodes Variantes de la réponse (objets : id, sku, price)
+     * @return void
+     * @since 2.6.15
+     */
+    private function reportPricesNotSent($dolProduct, array $productData, array $variantNodes)
+    {
+        if (empty($productData['id']) || empty($productData['variants']) || !$this->isExportFlowAllowed(SyncFlowPolicy::FLOW_PRICE)) {
+            return; // création (0.00 envoyé) ou flux des prix coupé (aucun prix n'était attendu)
+        }
+        $toReport = array();
+        $freeRefs = array();
+        foreach ($productData['variants'] as $sentVariant) {
+            if (array_key_exists('price', $sentVariant)) {
+                continue;
+            }
+            $ref = (string) ($sentVariant['sku'] ?? '');
+            $node = self::responseNodeOfSentVariant($sentVariant, $variantNodes);
+            $shopifyPrice = ($node !== null && isset($node->price) && is_numeric($node->price)) ? (float) $node->price : null;
+            if ($shopifyPrice === null) {
+                $toReport[] = $ref . ' (prix Shopify inconnu)';
+                continue;
+            }
+            $created = empty($sentVariant['id']) ? ', variante envoyée sans identifiant'
+                : ((string) $node->id !== (string) $sentVariant['id'] ? ', identifiant de variante différent de celui envoyé' : '');
+            if ($shopifyPrice > 0 || $created !== '') {
+                $toReport[] = $ref . ' (' . number_format($shopifyPrice, 2, '.', '') . $created . ')';
+            } else {
+                $freeRefs[] = $ref;
+            }
+        }
+        if (!empty($freeRefs)) {
+            $this->zeroPricedBothSidesCount += count($freeRefs);
+            $this->log("ImportProducts::reportPricesNotSent - Produit " . $dolProduct->ref . " : " . count($freeRefs)
+                . " article(s) sans prix, à 0 chez Shopify après l'envoi : " . self::boundedPriceRefs($freeRefs), LOG_INFO);
+        }
+        if (empty($toReport)) {
+            return;
+        }
+        $this->pricesNotSentCount += count($toReport);
+        $room = self::PRICES_NOT_SENT_MAX_REFS - count($this->pricesNotSentRefs);
+        if ($room > 0) {
+            $this->pricesNotSentRefs = array_merge($this->pricesNotSentRefs, array_slice($toReport, 0, $room));
+        }
+        $this->log("ImportProducts::reportPricesNotSent - Produit " . $dolProduct->ref . " (boutique " . (int) $this->shopifyApi->getStoreId() . ") : "
+            . count($toReport) . " article(s) sans prix dans Dolibarr" . $this->exportedPriceLevelText() . ", prix non envoyé (prix lu chez Shopify après l'envoi) : " . self::boundedPriceRefs($toReport)
+            . ". Saisir le prix dans Dolibarr, ou mettre 0 chez Shopify si l'article est gratuit."
+            . " Contrôler le prix chez Shopify : une variante nouvelle ou recréée y prend le prix de la première variante du produit.", LOG_WARNING);
+    }
+
+    /**
+     * Précision du message « sans prix » en multiprix : un AUTRE niveau peut être tarifé sur la fiche du produit.
+     *
+     * @return string '' en prix unique
+     * @since 2.6.15
+     */
+    private function exportedPriceLevelText()
+    {
+        if (!getDolGlobalInt('PRODUIT_MULTIPRICES')) {
+            return '';
+        }
+        $priceLevel = isset($this->config->sync_price_level) ? (int) $this->config->sync_price_level : 1;
+        return $priceLevel > 0 ? ' (niveau de prix exporté : ' . $priceLevel . ')' : ' (prix standard exporté)';
+    }
+
+    /**
+     * @param string[] $refs
+     * @return string Au plus PRICES_NOT_SENT_MAX_REFS références, le reste compté
+     * @since 2.6.15
+     */
+    private static function boundedPriceRefs(array $refs)
+    {
+        $extra = count($refs) - self::PRICES_NOT_SENT_MAX_REFS;
+        return implode(', ', array_slice($refs, 0, self::PRICES_NOT_SENT_MAX_REFS)) . ($extra > 0 ? ' (+' . $extra . ' autre(s))' : '');
+    }
+
+    /**
+     * Variante de la réponse de productSet() qui correspond à une variante envoyée : par id, sinon par SKU porté par UNE SEULE variante,
+     * jamais par position (l'ordre de la réponse n'est pas celui de l'envoi).
+     *
+     * @param array $sentVariant  Variante de la charge utile (id facultatif, sku)
+     * @param array $variantNodes Variantes de la réponse
+     * @return object|null null = introuvable ou ambiguë
+     * @since 2.6.15
+     */
+    private static function responseNodeOfSentVariant(array $sentVariant, array $variantNodes)
+    {
+        $bySku = array();
+        $sku = SkuVariantMatcher::normalizeSku($sentVariant['sku'] ?? null);
+        foreach ($variantNodes as $node) {
+            if (!is_object($node) || !isset($node->id)) {
+                continue;
+            }
+            if (!empty($sentVariant['id']) && (string) $node->id === (string) $sentVariant['id']) {
+                return $node;
+            }
+            if ($sku !== null && SkuVariantMatcher::normalizeSku($node->sku ?? null) === $sku) {
+                $bySku[] = $node;
+            }
+        }
+        return count($bySku) === 1 ? $bySku[0] : null;
+    }
+
+    /**
      * Prix HT à envoyer pour une source (produit ou déclinaison) : appelle la fonction pure et journalise ses constats
      * (niveau absent, TVA invalide, option « prioriser les prix TTC » sans effet en HT).
      *
@@ -7545,6 +7743,9 @@ class ImportProducts extends CommonObject
                 if ($this->isExportFlowAllowed(SyncFlowPolicy::FLOW_PRICE)) {
                     // Déterminer le niveau de prix à utiliser
                     $price = 0;
+                    // Défini AVANT le choix de branche (lu aussi en multiprix, où il était indéfini). Faux en multiprix, sa valeur de fait jusqu'ici : un niveau à 0 y retombe
+                    // sur le prix standard, service compris (le module Variants écrit une ligne à 0 pour le niveau jamais saisi d'une déclinaison : ce 0 n'est pas un choix).
+                    $allowZeroPrice = false;
                     $priceLevel = isset($this->config->sync_price_level) ? intval($this->config->sync_price_level) : 1;
 
                     // Récupérer le prix selon le niveau configuré
@@ -7679,8 +7880,7 @@ class ImportProducts extends CommonObject
                             $dolProduct->ref
                         ));
                     }
-                    $this->log("Variant " . $variant->ref . " price sent: " . number_format((float) $price, 2, '.', '') . " (price basis " . $priceBasis . ")", LOG_INFO);
-                    $variantData['price'] = number_format($price, 2, '.', '');
+                    $this->assignShopifyPrice($variantData, $variant, $price, $isService, !empty($shopifyProductId), $priceBasis, 'Variant');
                 }
 
                 // Ajouter le code-barres uniquement si l'option de synchronisation des attributs est activée (==1)
@@ -7746,6 +7946,9 @@ class ImportProducts extends CommonObject
             if ($this->isExportFlowAllowed(SyncFlowPolicy::FLOW_PRICE)) {
                 // Déterminer le niveau de prix à utiliser
                 $price = 0;
+                // Défini AVANT le choix de branche (lu aussi en multiprix, où il était indéfini). Faux en multiprix, sa valeur de fait jusqu'ici : un niveau à 0 y retombe
+                // sur le prix standard, service compris (le module Variants écrit une ligne à 0 pour le niveau jamais saisi d'une déclinaison : ce 0 n'est pas un choix).
+                $allowZeroPrice = false;
                 $priceLevel = isset($this->config->sync_price_level) ? intval($this->config->sync_price_level) : 1;
 
                 // Journaliser les informations sur le mode de prix
@@ -7892,8 +8095,7 @@ class ImportProducts extends CommonObject
                         $dolProduct->ref
                     ));
                 }
-                $this->log("Product " . $dolProduct->ref . " price sent: " . number_format((float) $price, 2, '.', '') . " (price basis " . $priceBasis . ")", LOG_INFO);
-                $variantData['price'] = number_format($price, 2, '.', '');
+                $this->assignShopifyPrice($variantData, $dolProduct, $price, $isService, !empty($shopifyProductId), $priceBasis, 'Product');
             }
 
             // Ajouter le code-barres uniquement si l'option de synchronisation des attributs est activée (==1)
@@ -19962,6 +20164,10 @@ class ImportProducts extends CommonObject
     {
         $this->log("Starting manual product import using unified logic with transactions", LOG_INFO);
         $this->productRefusals = [];
+        // 2.6.15 : articles envoyés sans prix (aucun prix dans Dolibarr) sur CE passage.
+        $this->pricesNotSentCount = 0;
+        $this->pricesNotSentRefs = [];
+        $this->zeroPricedBothSidesCount = 0;
         $this->resetGoneCleanupRunState();
         // 2.6.9 : plafonds et état de réconciliation « variante - média » remis à zéro par passage.
         $this->resetVariantMediaCycleState();
@@ -20395,21 +20601,9 @@ class ImportProducts extends CommonObject
                     $collectionId = $mapping['shopify_collection_id'];
                     $this->log("Using mapped collection: " . $categoryLabel . " (ID: " . $collectionId . ")", LOG_DEBUG);
                     
-                    // Update mapping if label changed
-                    if ($mapping['dolibarr_category_label'] !== $categoryLabel || 
-                        $mapping['shopify_collection_title'] !== $categoryLabel) {
-                        $this->collectionsUtils->createOrUpdateMapping(
-                            $categoryId, 
-                            $categoryLabel, 
-                            $collectionId,
-                            'gid://shopify/Collection/' . $collectionId,
-                            $categoryLabel,
-                            // Review externe 51-2 H1 : préserver la direction persistée (une collection
-                            // adoptée 'external_managed' ne doit pas redevenir 'dol_to_shop' au premier
-                            // changement de label — createOrUpdateMapping force sinon la valeur par défaut)
-                            !empty($mapping['sync_direction']) ? $mapping['sync_direction'] : 'dol_to_shop'
-                        );
-                        $this->log("Updated mapping for changed category label: " . $categoryLabel, LOG_INFO);
+                    // Les deux noms sont déjà les mêmes (renommés des deux côtés) : rien à envoyer, à noter seulement
+                    if (trim((string) $existing->title) === trim((string) $categoryLabel)) {
+                        $this->rememberCollectionNames($mapping, $categoryId, $categoryLabel, $collectionId, $categoryLabel);
                     }
 
                     // Review externe 51-2 H1 : la garde "collection adoptée pilotée par règles/sources"
@@ -20428,10 +20622,10 @@ class ImportProducts extends CommonObject
                         && $this->requalifyExternalManagedMapping($collectionId) === 'manual') {
                         $this->collectionsUtils->createOrUpdateMapping(
                             $categoryId,
-                            $categoryLabel,
+                            !empty($mapping['dolibarr_category_label']) ? $mapping['dolibarr_category_label'] : $categoryLabel, // 2.6.15 : seule la direction change
                             $collectionId,
                             'gid://shopify/Collection/' . $collectionId,
-                            $categoryLabel,
+                            null,
                             'dol_to_shop'
                         );
                         $mapping['sync_direction'] = 'dol_to_shop';
@@ -20445,23 +20639,9 @@ class ImportProducts extends CommonObject
                     }
 
                     // Update existing mapped collection with description and image if they have changed
-                    $updateData = [];
-
-                    // Add description if available
-                    if (!empty($categoryDescription)) {
-                        $updateData['descriptionHtml'] = htmlspecialchars($categoryDescription, ENT_QUOTES, 'UTF-8');
-                    }
-
-                    // Update collection only if there's description to update
-                    if (!empty($updateData)) {
-                        $updateData['title'] = $categoryLabel; // Keep the same title
-                        $updateResponse = $this->shopifyApi->updateCollection($collectionId, $updateData);
-
-                        if (!empty($updateResponse->data->collectionUpdate->userErrors)) {
-                            $this->log("Failed to update mapped collection " . $categoryLabel . ": " . json_encode($updateResponse->data->collectionUpdate->userErrors), LOG_WARNING);
-                        } else {
-                            $this->log("Updated mapped collection " . $categoryLabel . " with description", LOG_INFO);
-                        }
+                    $sentTitle = $this->sendCollectionNameAndDescription($collectionId, $categoryLabel, $categoryDescription, 'mapped');
+                    if ($sentTitle !== null) {
+                        $this->rememberCollectionNames($mapping, $categoryId, $categoryLabel, $collectionId, $sentTitle);
                     }
 
                     // Handle image upload separately using staged upload process
@@ -20492,13 +20672,14 @@ class ImportProducts extends CommonObject
                 
                 $this->log("Found existing collection by title: " . $categoryLabel . " (ID: " . $collectionId . ")", LOG_DEBUG);
                 
-                // Create or update mapping
+                // Create or update mapping (le titre réel : la recherche de Shopify peut rendre un titre un peu différent)
+                $shopifyTitle = !empty($existing->title) ? trim((string) $existing->title) : $categoryLabel;
                 $mappingId = $this->collectionsUtils->createOrUpdateMapping(
-                    $categoryId, 
-                    $categoryLabel, 
+                    $categoryId,
+                    $categoryLabel,
                     $collectionId,
                     $collectionGid,
-                    $categoryLabel
+                    $shopifyTitle
                 );
                 
                 if ($mappingId) {
@@ -20536,29 +20717,16 @@ class ImportProducts extends CommonObject
                         $categoryLabel,
                         $collectionId,
                         $collectionGid,
-                        $categoryLabel,
+                        $shopifyTitle,
                         'external_managed'
                     );
                     $this->log("Collection " . $categoryLabel . " (ID: " . $collectionId . ") pilotée par règles/sources — adoption sans modification (descriptionHtml, image et publication non forcées)", LOG_INFO);
                 } else {
                     // Update existing collection with description and image if they have changed
-                    $updateData = [];
-
-                    // Add description if available and different
-                    if (!empty($categoryDescription)) {
-                        $updateData['descriptionHtml'] = htmlspecialchars($categoryDescription, ENT_QUOTES, 'UTF-8');
-                    }
-
-                    // Update collection only if there's description to update
-                    if (!empty($updateData)) {
-                        $updateData['title'] = $categoryLabel; // Keep the same title
-                        $updateResponse = $this->shopifyApi->updateCollection($collectionId, $updateData);
-
-                        if (!empty($updateResponse->data->collectionUpdate->userErrors)) {
-                            $this->log("Failed to update existing collection " . $categoryLabel . ": " . json_encode($updateResponse->data->collectionUpdate->userErrors), LOG_WARNING);
-                        } else {
-                            $this->log("Updated existing collection " . $categoryLabel . " with description", LOG_INFO);
-                        }
+                    $sentTitle = $this->sendCollectionNameAndDescription($collectionId, $categoryLabel, $categoryDescription, 'existing');
+                    if ($sentTitle !== null) {
+                        $this->rememberCollectionNames(array('dolibarr_category_label' => $categoryLabel, 'shopify_collection_title' => $shopifyTitle), $categoryId,
+                            $categoryLabel, $collectionId, $sentTitle);
                     }
 
                     // Handle image upload separately using staged upload process
@@ -20600,7 +20768,7 @@ class ImportProducts extends CommonObject
                     $categoryLabel,
                     $collectionId,
                     $collectionGid,
-                    $categoryLabel
+                    !empty($collection->title) ? trim((string) $collection->title) : $categoryLabel
                 );
 
                 if ($mappingId) {
@@ -20624,6 +20792,58 @@ class ImportProducts extends CommonObject
             $this->log("Exception in getOrCreateShopifyCollection for " . $categoryLabel . ": " . $e->getMessage(), LOG_ERR);
             return null;
         }
+    }
+
+    /**
+     * Envoie à Shopify le nom et la description d'une catégorie qui a une description (sans description, rien n'est envoyé).
+     *
+     * @param  string $collectionId        ID de la collection
+     * @param  string $categoryLabel       Nom de la catégorie
+     * @param  string $categoryDescription Description de la catégorie
+     * @param  string $kind                'mapped' ou 'existing' (journal)
+     * @return string|null                 Titre que Shopify confirme avoir, null si rien n'a été envoyé ou accepté
+     * @since  2.6.15
+     */
+    private function sendCollectionNameAndDescription($collectionId, $categoryLabel, $categoryDescription, $kind)
+    {
+        if (empty($categoryDescription)) {
+            return null;
+        }
+        $response = $this->shopifyApi->updateCollection($collectionId, array(
+            'descriptionHtml' => htmlspecialchars($categoryDescription, ENT_QUOTES, 'UTF-8'),
+            'title' => $categoryLabel,
+        ));
+        $update = $response->data->collectionUpdate ?? null;
+        if (!empty($update->userErrors) || empty($update->collection)) {
+            $this->log("Failed to update " . $kind . " collection " . $categoryLabel . ": "
+                . json_encode(!empty($update->userErrors) ? $update->userErrors : ($response->errors ?? 'no collection returned')), LOG_WARNING);
+            return null;
+        }
+        $this->log("Updated " . $kind . " collection " . $categoryLabel . " with description", LOG_INFO);
+        return !empty($update->collection->title) ? trim((string) $update->collection->title) : $categoryLabel;
+    }
+
+    /**
+     * Note dans la correspondance les noms que les deux côtés ONT réellement. Un nom noté sans avoir été reçu par Shopify passait ensuite pour un
+     * renommage fait dans Shopify (faux conflit, ou catégorie renommée à l'import).
+     *
+     * @param  array  $mapping       Correspondance en base (noms et direction déjà enregistrés)
+     * @param  int    $categoryId    Catégorie Dolibarr
+     * @param  string $categoryLabel Nom de la catégorie
+     * @param  string $collectionId  ID de la collection
+     * @param  string $shopifyTitle  Titre réel de la collection
+     * @return void
+     * @since  2.6.15
+     */
+    private function rememberCollectionNames($mapping, $categoryId, $categoryLabel, $collectionId, $shopifyTitle)
+    {
+        if (($mapping['dolibarr_category_label'] ?? null) === $categoryLabel && ($mapping['shopify_collection_title'] ?? null) === $shopifyTitle) {
+            return;
+        }
+        // Review externe 51-2 H1 : direction gardée ('external_managed' ne doit pas redevenir 'dol_to_shop')
+        $saved = $this->collectionsUtils->createOrUpdateMapping($categoryId, $categoryLabel, $collectionId, 'gid://shopify/Collection/' . $collectionId, $shopifyTitle,
+            !empty($mapping['sync_direction']) ? $mapping['sync_direction'] : 'dol_to_shop');
+        $this->log(($saved ? "Updated mapping names: " : "Mapping names not saved: ") . $categoryLabel . " / " . $shopifyTitle, $saved ? LOG_INFO : LOG_WARNING);
     }
 
     /**

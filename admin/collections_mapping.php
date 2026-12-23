@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.0.26
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -72,6 +72,7 @@ if ($action && !verifToken()) {
 $conflictResolver = new CollectionsConflictResolver($db, $conf->entity);
 
 // Handle actions
+// Messages d'erreur échappés un à un : ils citent des titres venus de Shopify.
 if ($action == 'delete_mapping' && $mappingId > 0) {
     if ($collectionsUtils->markAsDeleted($mappingId)) {
         $message = $langs->trans("MappingDeleted");
@@ -88,10 +89,10 @@ if ($action == 'import_collections') {
     if ($results['success']) {
         $message = $langs->trans("CollectionsImported", $results['imported'], $results['updated'], $results['skipped']);
         if (!empty($results['errors'])) {
-            $error = implode('<br>', $results['errors']);
+            $error = implode('<br>', array_map('dol_escape_htmltag', $results['errors']));
         }
     } else {
-        $error = implode('<br>', $results['errors']);
+        $error = implode('<br>', array_map('dol_escape_htmltag', $results['errors']));
     }
 }
 
@@ -100,14 +101,20 @@ if ($action == 'resolve_conflicts') {
     $message = $langs->trans("ConflictsResolved", $results['resolved'], $results['total_conflicts']);
     
     if ($results['failed'] > 0) {
-        $error = implode('<br>', $results['errors']);
+        $error = implode('<br>', array_map('dol_escape_htmltag', $results['errors']));
     }
 }
 
 if ($action == 'cleanup_orphaned') {
     $importCollections = new ImportCollections($db, $conf->entity);
     $cleaned = $importCollections->cleanupOrphanedMappings();
-    $message = $langs->trans("OrphanedMappingsCleaned", $cleaned);
+    if ($cleaned >= 0) {
+        $message = $langs->trans("OrphanedMappingsCleaned", $cleaned);
+    } elseif ($importCollections->cleanupRefusal === ImportCollections::REFUSED_MULTISTORE) {
+        $error = $langs->trans("OrphanedCleanupMultiStore");
+    } else {
+        $error = $langs->trans("OrphanedCleanupIncomplete");
+    }
 }
 
 // Get mappings for display

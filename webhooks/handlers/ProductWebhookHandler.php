@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.1.8
  * @link        https://doli2shop.ptitetete.org
  */
@@ -24,6 +24,7 @@ require_once dirname(__FILE__) . '/../../class/LoggerTrait.php';
 require_once dirname(__FILE__) . '/../../class/sqlutils.class.php';
 require_once dirname(__FILE__) . '/../../class/syncflowpolicy.class.php';
 require_once dirname(__FILE__) . '/../../class/shopifyproductimporter.class.php';
+require_once dirname(__FILE__) . '/../../class/productcorewriter.class.php'; // 2.6.15 : Product::update() sans propagation aux déclinaisons
 require_once dirname(__FILE__) . '/../../class/webhookstateverifier.class.php'; // 2.6.3 : relecture de l'état chez Shopify avant écriture
 
 // Include compatibility functions for older Dolibarr versions
@@ -510,7 +511,8 @@ class ProductWebhookHandler
         // Mettre le statut à 0 (inactif/brouillon)
         $product->status = 0;
         $product->status_buy = 0;
-        $result = $product->update($dolibarrProductId, $user);
+        // 2.6.15 : la désactivation du parent ne réécrit pas le prix de ses déclinaisons (voir ProductCoreWriter)
+        $result = ProductCoreWriter::updateWithoutVariantPropagation($product, $dolibarrProductId, $user);
 
         if ($result < 0) {
             $this->errors[] = "Failed to deactivate product: " . $product->error;

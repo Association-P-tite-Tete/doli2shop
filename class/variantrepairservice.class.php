@@ -8,7 +8,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.4.4
  * @link        https://doli2shop.ptitetete.org
  */
@@ -24,6 +24,7 @@ require_once dirname(__FILE__) . '/storeservice.class.php';
 require_once dirname(__FILE__) . '/syncflowpolicy.class.php';
 require_once dirname(__FILE__) . '/shopifyproductimporter.class.php';
 require_once dirname(__FILE__) . '/failedretrylifter.class.php';
+require_once dirname(__FILE__) . '/productcorewriter.class.php';
 require_once dirname(__FILE__) . '/../lib/doli2shop.lib.php';
 
 // Requis pour dolibarr_set_const() : core/lib/admin.lib.php n'est PAS auto-chargé hors
@@ -739,7 +740,7 @@ class VariantRepairService
             $childProduct->label = $newLabel;
             FailedRetryLifter::beginModuleWrite();
             try {
-                $updateResult = $childProduct->update($childProduct->id, $this->user);
+                $updateResult = ProductCoreWriter::updateWithoutVariantPropagation($childProduct, $childProduct->id, $this->user);
             } finally {
                 FailedRetryLifter::endModuleWrite();
             }

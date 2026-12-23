@@ -29,7 +29,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.6.3
  * @link        https://doli2shop.ptitetete.org
  */
@@ -659,7 +659,8 @@ class ShopifyRefundService
             $originalPayment = $this->orderManager->processPaymentForOrder($orderId, $paymentContext, $user);
             if ($originalPayment < 0) {
                 $this->defer("ShopifyRefundService::createCreditNote - refund " . $refundId . ": the original payment of order #" . $orderId . " failed (code " . $originalPayment . "), no credit note written", LOG_WARNING);
-                return array('result' => -1, 'outcome' => self::OUTCOME_SKIPPED, 'wrote' => false, 'message' => 'paiement d\'origine en échec', 'kind' => 'content');
+                return array('result' => -1, 'outcome' => self::OUTCOME_SKIPPED, 'wrote' => false, 'message' => 'paiement d\'origine en échec',
+                    'kind' => $originalPayment === ShopifyOrderManager::PAYMENT_ORDER_LOCKED ? 'infra' : 'content');
             }
         }
 

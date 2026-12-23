@@ -80,6 +80,9 @@ class ShopifyOrderManager
      */
     const ERR_TECHNICAL_USER_UNAVAILABLE_PREFIX = 'Utilisateur de traitement des webhooks inutilisable';
 
+    /** 2.6.15 : retour de processPaymentForOrder() quand le verrou de la commande n'est pas obtenu : rien n'a été fait, l'appelant doit réessayer. */
+    public const PAYMENT_ORDER_LOCKED = -10;
+
     /** @var DoliDB */
     private $db;
 
@@ -2290,7 +2293,16 @@ class ShopifyOrderManager
                 }
             }
 
-            if ($order->statut == Commande::STATUS_DRAFT) {
+            // 2.6.15 : sur Dolibarr 20 à 24 (pas 18 ni 19), Commande::create() (par addline()) ajoute chaque ligne une SECONDE fois à $order->lines, et valid()
+            // fait un mouvement de stock par ligne de cette liste : les lignes sont relues en base avant valid() (sa relance comprise). Lecture en
+            // échec : ni validation (elle passerait sans mouvement de stock) ni facture ; la commande reste brouillon et le rattrapage la reprend.
+            $orderLinesReloaded = ($order->fetch_lines() >= 0);
+            if (!$orderLinesReloaded) {
+                // Le rattrapage ne lit que les commandes payées ; une expédition valide aussi la commande.
+                $this->log("createOrder - Order #" . $order->id . " : lines could not be read back (" . ($order->error ?: 'Unknown error')
+                    . "), order left as draft without invoice, will be completed " . (($shopifyOrder->displayFinancialStatus ?? '') === 'PAID'
+                    ? "by the next catch-up" : "once the order is paid or shipped on Shopify (not paid yet)"), LOG_ERR);
+            } elseif ($order->statut == Commande::STATUS_DRAFT) {
                 // v2.2.8: fallback chain entrepôt — avec STOCK_CALCULATE_ON_VALIDATE_ORDER,
                 // valid() sans idwarehouse > 0 ne décrémente jamais le stock (skip silencieux Dolibarr)
                 $stockWarehouseId = $this->resolveWarehouseIdForStock($order);
@@ -2322,7 +2334,7 @@ class ShopifyOrderManager
             // ====================================================================
             // v2.2.0 : CRÉATION AUTOMATIQUE FACTURE (Story 2.2 + 12.1)
             // ====================================================================
-            if ($this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)) {
+            if ($orderLinesReloaded && $this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)) {
                 $invoiceErrors = array(); // Isolate invoice errors from order errors
                 $invoiceResult = $this->createInvoiceFromOrder($order, $user);
                 if ($invoiceResult < 0) {
@@ -2723,8 +2735,12 @@ class ShopifyOrderManager
         }
 
         // Create draft invoice linked to the order
+        // 2.6.15 : en-tête, lien et TOUTES les lignes ensemble, ou rien. Une ligne refusée (stock exigé pour facturer, erreur SQL) laissait une facture
+        // tronquée, ensuite validée. Sans facture, le rattrapage suivant la recrée entière.
+        $levelBefore = CoreTransactionGuard::level($this->db);
         try {
             $invoice = new Facture($this->db);
+            $this->db->begin();
 
             // Copy order header properties to invoice
             $invoice->socid = $order->socid;
@@ -2747,6 +2763,7 @@ class ShopifyOrderManager
             $invoiceId = $invoice->create($user);
 
             if ($invoiceId < 0) {
+                CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, -1);
                 $this->errors[] = "Invoice create() failed: " . ($invoice->error ? $invoice->error : 'Unknown error');
                 $this->log("createInvoiceFromOrder - Failed to create invoice for order #" . $order->id . ": " . $invoice->error, LOG_ERR);
                 return -1;
@@ -2760,53 +2777,21 @@ class ShopifyOrderManager
             // v2.2.0 FIX: Dolibarr 22.x Facture::create() ne copie PAS les lignes depuis origin
             // On doit les ajouter manuellement depuis la commande après création
             $invoice->fetch_lines();
-            if (empty($invoice->lines) || count($invoice->lines) == 0) {
-                // Recharger les lignes de la commande depuis la BDD
-                $order->fetch_lines();
-                if (!empty($order->lines)) {
-                    $this->log("createInvoiceFromOrder - Adding " . count($order->lines) . " lines from order #" . $order->id . " to invoice #" . $invoiceId, LOG_DEBUG);
-                    foreach ($order->lines as $orderLine) {
-                        $result = $invoice->addline(
-                            $orderLine->desc,                           // desc
-                            $orderLine->subprice,                       // pu_ht
-                            $orderLine->qty,                            // qty
-                            $orderLine->tva_tx,                         // txtva
-                            $orderLine->localtax1_tx,                   // txlocaltax1
-                            $orderLine->localtax2_tx,                   // txlocaltax2
-                            $orderLine->fk_product,                     // fk_product
-                            $orderLine->remise_percent,                 // remise_percent
-                            '',                                         // date_start
-                            '',                                         // date_end
-                            0,                                          // ventil (code comptable)
-                            $orderLine->info_bits,                      // info_bits
-                            $orderLine->fk_remise_except,               // fk_remise_except
-                            'HT',                                       // price_base_type
-                            0,                                          // pu_ttc
-                            $orderLine->product_type,                   // type
-                            -1,                                         // rang
-                            $orderLine->special_code,                   // special_code
-                            '',                                         // origin
-                            0,                                          // origin_id
-                            0,                                          // fk_parent_line
-                            $orderLine->fk_fournprice ?? null,          // fk_fournprice
-                            $orderLine->pa_ht ?? 0,                     // pa_ht
-                            $orderLine->label ?? '',                    // label
-                            $orderLine->array_options ?? array(),       // array_options
-                            '',                                         // situation_percent
-                            0,                                          // fk_prev_id
-                            $orderLine->fk_unit ?? null                 // fk_unit
-                        );
-                        if ($result < 0) {
-                            $this->log("createInvoiceFromOrder - Failed to add line to invoice #" . $invoiceId . ": " . $invoice->error, LOG_WARNING);
-                        }
-                    }
-                    // Recharger les lignes pour la validation
-                    $invoice->fetch_lines();
-                    $this->log("createInvoiceFromOrder - Invoice #" . $invoiceId . " now has " . count($invoice->lines) . " lines", LOG_DEBUG);
-                }
-            } else {
-                $this->log("createInvoiceFromOrder - Invoice #" . $invoiceId . " already has " . count($invoice->lines) . " lines (auto-copied by Dolibarr)", LOG_DEBUG);
+            $linesFailure = empty($invoice->lines) ? $this->addOrderLinesToInvoice($order, $invoice) : '';
+            if ($linesFailure === '' && $this->db->commit() === 0) {
+                $linesFailure = 'commit refused: ' . $this->db->lasterror();
             }
+            if ($linesFailure !== '') {
+                CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, -1);
+                if ($levelBefore > 0) {
+                    $invoice->delete($user); // transaction de l'appelant : rien n'a été annulé en base, la facture est retirée
+                }
+                $this->errors[] = "Invoice not created, it would be incomplete: " . $linesFailure;
+                $this->log("createInvoiceFromOrder - No invoice created for order #" . $order->id . ", it would be incomplete: " . $linesFailure
+                    . " ; new attempt at the next catch-up", LOG_ERR);
+                return -1;
+            }
+            $this->log("createInvoiceFromOrder - Invoice #" . $invoiceId . " has " . count($invoice->lines) . " lines", LOG_DEBUG);
 
             // Story 12.1: Auto-validate invoice if configured
             if ($this->storeSettings->getInt($this->getStoreId(), 'AUTO_VALIDATE_INVOICE', 1)) {
@@ -2865,11 +2850,68 @@ class ShopifyOrderManager
 
             return $invoiceId;
 
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
+            CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, -1);
             $this->errors[] = "Exception creating invoice: " . $e->getMessage();
             $this->log("createInvoiceFromOrder - Exception for order #" . $order->id . ": " . $e->getMessage(), LOG_ERR);
             return -1;
         }
+    }
+
+    /**
+     * Copie TOUTES les lignes de la commande sur une facture brouillon vide (le cœur ne le fait pas depuis `origin`), puis relit celles de la facture.
+     * S'arrête au premier refus : l'appelant annule la transaction qu'il a ouverte, une facture incomplète n'est ni gardée ni validée.
+     *
+     * @param  Commande $order   Commande, ses lignes sont relues en base
+     * @param  Facture  $invoice Facture brouillon sans ligne
+     * @return string            '' si la facture est complète, sinon la cause
+     * @since  2.6.15
+     */
+    private function addOrderLinesToInvoice($order, $invoice)
+    {
+        if ($order->fetch_lines() < 0) {
+            return 'order lines could not be read (' . ($order->error ?: 'Unknown error') . ')';
+        }
+        foreach ($order->lines as $orderLine) {
+            $result = $invoice->addline(
+                $orderLine->desc,                           // desc
+                $orderLine->subprice,                       // pu_ht
+                $orderLine->qty,                            // qty
+                $orderLine->tva_tx,                         // txtva
+                $orderLine->localtax1_tx,                   // txlocaltax1
+                $orderLine->localtax2_tx,                   // txlocaltax2
+                $orderLine->fk_product,                     // fk_product
+                $orderLine->remise_percent,                 // remise_percent
+                '',                                         // date_start
+                '',                                         // date_end
+                0,                                          // ventil (code comptable)
+                $orderLine->info_bits,                      // info_bits
+                $orderLine->fk_remise_except,               // fk_remise_except
+                'HT',                                       // price_base_type
+                0,                                          // pu_ttc
+                $orderLine->product_type,                   // type
+                -1,                                         // rang
+                $orderLine->special_code,                   // special_code
+                '',                                         // origin
+                0,                                          // origin_id
+                0,                                          // fk_parent_line
+                $orderLine->fk_fournprice ?? null,          // fk_fournprice
+                $orderLine->pa_ht ?? 0,                     // pa_ht
+                $orderLine->label ?? '',                    // label
+                $orderLine->array_options ?? array(),       // array_options
+                '',                                         // situation_percent
+                0,                                          // fk_prev_id
+                $orderLine->fk_unit ?? null                 // fk_unit
+            );
+            if ($result <= 0) {
+                return 'line of product #' . (int) $orderLine->fk_product . ' (quantity ' . (float) $orderLine->qty . ') refused: '
+                    . ($invoice->error ?: (implode('; ', (array) $invoice->errors) ?: 'Unknown error'));
+            }
+        }
+        if ($invoice->fetch_lines() < 0) {
+            return 'invoice lines could not be read back (' . ($invoice->error ?: 'Unknown error') . ')';
+        }
+        return '';
     }
 
     /**
@@ -2882,7 +2924,9 @@ class ShopifyOrderManager
      * Return codes:
      *   > 0 : Payment created successfully (payment ID)
      *   0   : Skipped (no invoice found, payment already exists, toggle disabled, or invoice not validated)
-     *   < 0 : Error
+     *   < 0 : Error ; PAYMENT_ORDER_LOCKED : order lock not obtained, nothing read nor written, the caller must retry
+     *
+     * 2.6.15 : contrôle « déjà payée » ET création sous le verrou de la commande (webhook orders/paid et rattrapage simultanés : deux paiements).
      *
      * @param  int    $dolibarrOrderId  Dolibarr order rowid
      * @param  mixed  $shopifyData      Shopify order data (object or array)
@@ -2891,6 +2935,29 @@ class ShopifyOrderManager
      * @since  2.2.0
      */
     public function processPaymentForOrder($dolibarrOrderId, $shopifyData, $user)
+    {
+        $lockName = $this->takeOrderLockByDolibarrId($dolibarrOrderId, 'processPaymentForOrder', 'no payment created, to be retried', $shopifyData);
+        if ($lockName === '') {
+            $this->errors[] = "Order #" . (int) $dolibarrOrderId . ": order lock not obtained";
+            return self::PAYMENT_ORDER_LOCKED;
+        }
+        try {
+            return $this->processPaymentForOrderLocked($dolibarrOrderId, $shopifyData, $user);
+        } finally {
+            $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($lockName) . "')");
+        }
+    }
+
+    /**
+     * Corps de processPaymentForOrder(), sous le verrou de la commande : commande, facture et paiements sont lus ici, jamais avant.
+     *
+     * @param  int    $dolibarrOrderId  Dolibarr order rowid
+     * @param  mixed  $shopifyData      Shopify order data (object or array)
+     * @param  User   $user             User performing the action
+     * @return int                      Payment ID (>0), 0 (skipped), or negative on error
+     * @since  2.6.15
+     */
+    private function processPaymentForOrderLocked($dolibarrOrderId, $shopifyData, $user)
     {
         $this->log("processPaymentForOrder - Processing payment for order #" . $dolibarrOrderId, LOG_INFO);
 
@@ -3245,7 +3312,7 @@ class ShopifyOrderManager
      *                                         la clôture de la commande est conservée.
      * @return int                             Expedition ID (>0), 0 (skipped), or negative on error
      * @since  2.2.0
-     * @version     2.6.14
+     * @version     2.6.15
      */
     public function createExpeditionFromFulfillment($order, $fulfillmentData, $user, $isPartial = false, $linesFromFulfillment = null, $repairMode = false)
     {
@@ -4425,8 +4492,15 @@ class ShopifyOrderManager
 
         try {
             // 1) Auto-create invoice if not already exists and setting enabled (Story 2.2 + 12.1)
-            if (!$repairMode && $this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)) {
-                $invoiceResult = $this->createInvoiceFromOrder($order, $user);
+            // 2.6.15 : sous le verrou de la commande, comme le rattrapage (deux factures sinon) ; le verrou d'expédition est déjà tenu ici
+            $lockName = !$repairMode && $this->storeSettings->getInt($this->getStoreId(), 'AUTO_CREATE_INVOICE', 1)
+                ? $this->takeOrderLockByDolibarrId($order->id, 'postExpeditionActions', 'invoice left to the next catch-up') : '';
+            if ($lockName !== '') {
+                try {
+                    $invoiceResult = $this->createInvoiceFromOrder($order, $user);
+                } finally {
+                    $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($lockName) . "')");
+                }
                 if ($invoiceResult > 0) {
                     $this->log("postExpeditionActions - Invoice #" . $invoiceResult
                         . " created for order #" . $order->id, LOG_INFO);
@@ -6760,7 +6834,7 @@ class ShopifyOrderManager
      * @param string $shopifyStatus Statut fulfillment Shopify (FULFILLED, PARTIALLY_FULFILLED, UNFULFILLED, FULFILLMENT_NOT_REQUIRED...)
      * @return string Valeur locale dolOrderFulfillment
      * @since 2.0.0
-     * @version     2.6.14 Story 51-2 : ajout mapping FULFILLMENT_NOT_REQUIRED
+     * Story 51-2 : ajout mapping FULFILLMENT_NOT_REQUIRED
      */
     private function mapFulfillmentStatus($shopifyStatus)
     {
@@ -8165,6 +8239,105 @@ class ShopifyOrderManager
      */
     private function catchUpInvoiceAndPayment($shopifyOrderId, $user)
     {
+        // 2.6.15 : un seul rattrapage à la fois par commande (webhook et tâche planifiée ensemble faisaient deux factures et deux paiements). Même
+        // verrou que createOrder(), jamais demandé par un code qui tient déjà un verrou de client, d'expédition ou de remboursement.
+        $lockName = $this->takeShopifyOrderLock($shopifyOrderId, 'catchUpInvoiceAndPayment', 'nothing done, new attempt at the next catch-up');
+        if ($lockName === '') {
+            return 1;
+        }
+        try {
+            return $this->catchUpInvoiceAndPaymentLocked($shopifyOrderId, $user);
+        } finally {
+            $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($lockName) . "')");
+        }
+    }
+
+    /**
+     * Verrou de la commande, le même que createOrder() : une seule facture et un seul paiement, quel que soit le chemin (webhook, rattrapage,
+     * expédition, remboursement). Réentrant sur une même connexion (MySQL 5.7+, MariaDB 10.0.2+) : à rendre une fois par obtention, par
+     * l'appelant et en `finally`. Ordre : client, expédition ou remboursement, PUIS commande ; un code qui tient ce verrou-ci n'en demande aucun des trois.
+     *
+     * @param  string $shopifyOrderId Identifiant Shopify numérique
+     * @param  string $caller         Méthode appelante (journal)
+     * @param  string $consequence    Ce qui se passe sans le verrou (journal)
+     * @return string                 Nom du verrou obtenu, '' sinon (cause au journal) : l'appelant n'écrit alors rien
+     * @since  2.6.15
+     */
+    private function takeShopifyOrderLock($shopifyOrderId, $caller, $consequence)
+    {
+        $lockName = 'doli2shop_order_' . $this->entity . '_' . $shopifyOrderId;
+        $lockResult = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($lockName) . "', 5) as locked");
+        $lockObj = $lockResult ? $this->db->fetch_object($lockResult) : null;
+        if ($lockObj && $lockObj->locked == 1) {
+            return $lockName;
+        }
+        // 0 = verrou tenu par un autre processus (normal) ; NULL ou requête en échec = erreur du serveur, à signaler
+        $busy = $lockObj && $lockObj->locked !== null;
+        $this->log($caller . " - Shopify order " . $shopifyOrderId . ($busy ? " is being processed by another process" : " : lock could not be requested ("
+            . $this->db->lasterror() . ")") . ", " . $consequence, $busy ? LOG_INFO : LOG_WARNING);
+        return '';
+    }
+
+    /**
+     * takeShopifyOrderLock() pour une commande connue par son identifiant Dolibarr.
+     *
+     * @param  int    $dolibarrOrderId Commande Dolibarr
+     * @param  string $caller          Méthode appelante (journal)
+     * @param  string $consequence     Ce qui se passe sans le verrou (journal)
+     * @param  mixed  $shopifyData     Commande relue chez Shopify : son `id` sert si la correspondance n'a pas pu être enregistrée à l'import
+     * @return string                  Nom du verrou obtenu, '' sinon
+     * @since  2.6.15
+     */
+    private function takeOrderLockByDolibarrId($dolibarrOrderId, $caller, $consequence, $shopifyData = null)
+    {
+        $resql = $this->db->query("SELECT shopifyOrderId FROM " . MAIN_DB_PREFIX . "doli2shop_orders WHERE fk_commande = " . (int) $dolibarrOrderId
+            . " AND entity = " . (int) $this->entity . " ORDER BY id LIMIT 1");
+        $obj = $resql ? $this->db->fetch_object($resql) : null;
+        $shopifyOrderId = $obj && !empty($obj->shopifyOrderId) ? (string) $obj->shopifyOrderId : '';
+        if ($shopifyOrderId === '' && $resql && is_object($shopifyData) && isset($shopifyData->id) && is_string($shopifyData->id)) {
+            $shopifyOrderId = str_replace('gid://shopify/Order/', '', $shopifyData->id);
+        }
+        if ($shopifyOrderId === '') {
+            $this->log($caller . " - Shopify id of order #" . (int) $dolibarrOrderId . " not found (" . ($resql ? 'no mapping' : $this->db->lasterror()) . "), "
+                . $consequence, LOG_WARNING);
+            return '';
+        }
+        return $this->takeShopifyOrderLock($shopifyOrderId, $caller, $consequence);
+    }
+
+    /**
+     * Commande Dolibarr et ses lignes, lues en base pour le rattrapage.
+     *
+     * @param  int $dolibarrOrderId Commande Dolibarr
+     * @return Commande|null null si la commande ou ses lignes sont illisibles (cause au journal) : rien ne doit être validé ni facturé
+     * @since  2.6.15
+     */
+    private function loadOrderForCatchUp($dolibarrOrderId)
+    {
+        $order = new Commande($this->db);
+        if ($order->fetch($dolibarrOrderId) <= 0) {
+            $this->log("catchUpInvoiceAndPayment - Failed to load order #" . $dolibarrOrderId, LOG_ERR);
+            return null;
+        }
+        if ($order->fetch_lines() < 0) {
+            // Validée sans ses lignes, la commande le serait sans mouvement de stock, et plus jamais reprise.
+            $this->log("catchUpInvoiceAndPayment - Order #" . $dolibarrOrderId . " : lines could not be read (" . ($order->error ?: 'Unknown error')
+                . "), nothing validated nor invoiced, new attempt at the next catch-up", LOG_ERR);
+            return null;
+        }
+        return $order;
+    }
+
+    /**
+     * Corps de catchUpInvoiceAndPayment(), sous le verrou de la commande.
+     *
+     * @param  string $shopifyOrderId Shopify order ID (numeric)
+     * @param  User   $user           User performing the action
+     * @return int    1 if already complete or catch-up done, <0 on error
+     * @since  2.6.15
+     */
+    private function catchUpInvoiceAndPaymentLocked($shopifyOrderId, $user)
+    {
         // 1. Find the Dolibarr order ID from sync table
         $sql = "SELECT fk_commande FROM " . MAIN_DB_PREFIX . "doli2shop_orders";
         $sql .= " WHERE shopifyOrderId = '" . $this->db->escape($shopifyOrderId) . "'";
@@ -8258,15 +8431,42 @@ class ShopifyOrderManager
         require_once DOL_DOCUMENT_ROOT . '/commande/class/commande.class.php';
         require_once DOL_DOCUMENT_ROOT . '/compta/facture/class/facture.class.php';
 
-        $order = new Commande($this->db);
-        if ($order->fetch($dolibarrOrderId) <= 0) {
-            $this->log("catchUpInvoiceAndPayment - Failed to load order #" . $dolibarrOrderId, LOG_ERR);
+        $order = $this->loadOrderForCatchUp($dolibarrOrderId);
+        if ($order === null) {
             return 1;
         }
-        $order->fetch_lines();
+
+        // 2.6.15 : avant de valider une commande ou de lui créer ou valider une facture, l'annulation est lue chez Shopify : le cœur laisse en
+        // brouillon une commande brouillon annulée (cancel() rend 1), et une commande validée le reste si l'annulation n'est pas arrivée jusqu'ici.
+        // La même lecture sert au paiement (étape 5). Une annulation PARTIELLE ou un remboursement ne renseigne pas `cancelledAt`.
+        $shopifyFetch = null;
+        $noValidInvoice = !$check || empty($check->invoice_id) || $check->invoice_status == 0;
+        $isCancelled = ($order->statut == Commande::STATUS_CANCELED);
+        if (!$isCancelled && ($noValidInvoice || $order->statut == Commande::STATUS_DRAFT)) {
+            $shopifyFetch = $this->fetchOrderForCatchUp($shopifyOrderId);
+            if ($shopifyFetch['kind'] !== 'ok') {
+                $this->log("catchUpInvoiceAndPayment - Order #" . $dolibarrOrderId . " : Shopify order " . $shopifyOrderId . " not readable ("
+                    . $shopifyFetch['kind'] . ($shopifyFetch['message'] !== '' ? ': ' . $shopifyFetch['message'] : '')
+                    . "), cancellation unknown: nothing validated nor invoiced, new attempt at the next catch-up", LOG_WARNING);
+                return 1;
+            }
+            // L'appel a pu durer : la commande est relue, car valid() ne regarde que le statut en mémoire et décompterait le stock une seconde fois
+            // si un utilisateur l'a validée entre-temps.
+            $order = $this->loadOrderForCatchUp($dolibarrOrderId);
+            if ($order === null) {
+                return 1;
+            }
+            $isCancelled = !empty($shopifyFetch['node']->cancelledAt) || $order->statut == Commande::STATUS_CANCELED;
+        }
+        if ($isCancelled && $noValidInvoice) {
+            $this->log("catchUpInvoiceAndPayment - Order #" . $dolibarrOrderId . " is cancelled" . ($order->statut == Commande::STATUS_DRAFT
+                ? " on Shopify and still a draft in Dolibarr (it can be deleted)"
+                : ($order->statut != Commande::STATUS_CANCELED ? " on Shopify but not in Dolibarr (cancel it there)" : '')) . ": neither validated nor invoiced", LOG_INFO);
+            return 1;
+        }
 
         // 3bis. Auto-validate draft orders (fix: commandes restées en brouillon après valid() échoué)
-        if ($order->statut == Commande::STATUS_DRAFT) {
+        if ($order->statut == Commande::STATUS_DRAFT && !$isCancelled) {
             // v2.2.8: fallback chain entrepôt (cf. createOrder)
             $warehouseId = $this->resolveWarehouseIdForStock($order);
             $this->warnIfStockNotDecremented($warehouseId, "catchUpInvoiceAndPayment", "order #" . $dolibarrOrderId, 'STOCK_CALCULATE_ON_VALIDATE_ORDER');
@@ -8320,42 +8520,34 @@ class ShopifyOrderManager
         if ($check && !empty($check->invoice_id) && $check->invoice_status == 0) {
             $invoice = new Facture($this->db);
             if ($invoice->fetch((int) $check->invoice_id) > 0) {
-                $invoice->fetch_lines();
+                $linesFailure = $invoice->fetch_lines() < 0 ? 'invoice lines could not be read (' . ($invoice->error ?: 'Unknown error') . ')' : '';
 
                 // v2.2.0 FIX: Si la facture est vide (Dolibarr 22.x ne copie pas les lignes automatiquement)
-                // on les ajoute manuellement depuis la commande
-                if (empty($invoice->lines) || count($invoice->lines) == 0) {
-                    if (!empty($order->lines)) {
-                        $this->log("catchUpInvoiceAndPayment - Invoice #" . $check->invoice_id . " is empty, adding " . count($order->lines) . " lines from order #" . $dolibarrOrderId, LOG_INFO);
-                        foreach ($order->lines as $orderLine) {
-                            $invoice->addline(
-                                $orderLine->desc,
-                                $orderLine->subprice,
-                                $orderLine->qty,
-                                $orderLine->tva_tx,
-                                $orderLine->localtax1_tx,
-                                $orderLine->localtax2_tx,
-                                $orderLine->fk_product,
-                                $orderLine->remise_percent,
-                                '', '', 0,
-                                $orderLine->info_bits,
-                                $orderLine->fk_remise_except,
-                                'HT', 0,
-                                $orderLine->product_type,
-                                -1,
-                                $orderLine->special_code,
-                                '', 0, 0,
-                                $orderLine->fk_fournprice ?? null,
-                                $orderLine->pa_ht ?? 0,
-                                $orderLine->label ?? '',
-                                $orderLine->array_options ?? array(),
-                                '', 0,
-                                $orderLine->fk_unit ?? null
-                            );
+                // on les ajoute manuellement depuis la commande : toutes, ou aucune (2.6.15)
+                if ($linesFailure === '' && empty($invoice->lines) && !empty($order->lines)) {
+                    $levelBefore = CoreTransactionGuard::level($this->db);
+                    $this->db->begin();
+                    try {
+                        $linesFailure = $this->addOrderLinesToInvoice($order, $invoice);
+                        if ($linesFailure === '' && $this->db->commit() === 0) {
+                            $linesFailure = 'commit refused: ' . $this->db->lasterror();
                         }
-                        $invoice->fetch_lines();
-                        $this->log("catchUpInvoiceAndPayment - Invoice #" . $check->invoice_id . " now has " . count($invoice->lines) . " lines", LOG_DEBUG);
+                    } catch (\Throwable $e) {
+                        $linesFailure = $e->getMessage();
                     }
+                    if ($linesFailure !== '') {
+                        CoreTransactionGuard::settleAfterCall($this->db, $levelBefore, -1);
+                    }
+                    $this->log("catchUpInvoiceAndPayment - Invoice #" . $check->invoice_id . " was empty, lines copied from order #" . $dolibarrOrderId . ": " . ($linesFailure === '' ? count($invoice->lines) : 'none'), LOG_INFO);
+                }
+                // Brouillon d'une version antérieure auquel il manque des lignes de la commande : même total = complet (lignes regroupées à la main)
+                if ($linesFailure === '' && count($invoice->lines) < count($order->lines) && abs((float) $invoice->total_ttc - (float) $order->total_ttc) >= 0.01) {
+                    $linesFailure = count($invoice->lines) . ' line(s) out of ' . count($order->lines) . ' and a different total, complete or delete it';
+                }
+                if ($linesFailure !== '') {
+                    $this->log("catchUpInvoiceAndPayment - Draft invoice #" . $check->invoice_id . " of order #" . $dolibarrOrderId
+                        . " is incomplete, neither validated nor paid: " . $linesFailure, LOG_ERR);
+                    return 1;
                 }
 
                 // 2.6.3 : décision du droit par l'exécuteur unique (même règle que createInvoiceFromOrder)
@@ -8391,19 +8583,7 @@ class ShopifyOrderManager
         // Only call Shopify API if we don't already have a payment
         if (!$check || empty($check->payment_id)) {
             try {
-                // 68-14a : lecture DIRECTE `order(id:)` (même classification que processSingleOrderFromWebhook),
-                // indépendante de l'index de recherche de `orders(query:)`.
-                $orderGid = self::buildOrderGid($shopifyOrderId);
-                $fetch = array('kind' => 'error', 'node' => null, 'message' => 'identifiant de commande invalide');
-                if ($orderGid !== null) {
-                    $result = $this->shopifyApi->executeGraphQL([
-                        'query' => $this->buildSingleOrderByIdQuery(),
-                        'variables' => [
-                            'id' => $orderGid,
-                        ]
-                    ]);
-                    $fetch = self::classifyOrderByIdResponse($result);
-                }
+                $fetch = $shopifyFetch ?? $this->fetchOrderForCatchUp($shopifyOrderId);
 
                 if ($fetch['kind'] !== 'ok') {
                     // Non bloquant : la commande existe déjà côté Dolibarr, le rattrapage du paiement est repris plus tard.
@@ -8432,6 +8612,30 @@ class ShopifyOrderManager
         }
 
         return 1;
+    }
+
+    /**
+     * Commande lue chez Shopify pour le rattrapage. 68-14a : lecture DIRECTE `order(id:)` (même classification que processSingleOrderFromWebhook),
+     * indépendante de l'index de recherche de `orders(query:)`. Ne lève pas : une panne est rendue comme une erreur de lecture.
+     *
+     * @param  string $shopifyOrderId Shopify order ID (numeric)
+     * @return array{kind:string,node:mixed,message:string}
+     * @since  2.6.15
+     */
+    private function fetchOrderForCatchUp($shopifyOrderId)
+    {
+        $orderGid = self::buildOrderGid($shopifyOrderId);
+        if ($orderGid === null) {
+            return array('kind' => 'error', 'node' => null, 'message' => 'identifiant de commande invalide');
+        }
+        try {
+            return self::classifyOrderByIdResponse($this->shopifyApi->executeGraphQL(array(
+                'query' => $this->buildSingleOrderByIdQuery(),
+                'variables' => array('id' => $orderGid),
+            )));
+        } catch (\Exception $e) {
+            return array('kind' => 'error', 'node' => null, 'message' => $e->getMessage());
+        }
     }
 
     /**

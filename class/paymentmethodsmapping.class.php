@@ -10,7 +10,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category    class
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.0.14
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert .steinbacher@xivtech.de>

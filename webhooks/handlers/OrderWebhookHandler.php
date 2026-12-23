@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <shopifyintegration@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.1.8
  * @link        https://doli2shop.ptitetete.org
  */
@@ -1127,6 +1127,13 @@ class OrderWebhookHandler
 
             $paymentResult = $orderManager->processPaymentForOrder($dolibarrOrderId, $paymentContext, $user);
 
+            if ($paymentResult === ShopifyOrderManager::PAYMENT_ORDER_LOCKED) {
+                // 2.6.15 : commande tenue par un autre traitement, paiement NON examiné : l'événement est repris, jamais acquitté
+                $this->errors[] = 'Order #' . (int) $dolibarrOrderId . ' is being processed by another process, payment to be retried';
+                $this->log("handleOrderPaid - Order #" . $dolibarrOrderId . " is being processed by another process, event to be retried", LOG_WARNING);
+                return -1;
+            }
+
             if ($paymentResult > 0) {
                 $this->wroteDuringEvent = true;
                 $this->lastObjectType = 'paiement';
@@ -1142,7 +1149,7 @@ class OrderWebhookHandler
                     . $dolibarrOrderId . ": " . implode(', ', $orderManager->errors), LOG_WARNING);
             }
 
-            // Return 1 (webhook processed) even if payment failed — payment failure is
+            // Return 1 (webhook processed) even if payment failed (order lock excepted, see above) — payment failure is
             // non-blocking to avoid Shopify retries. Story 12.3 should revisit if needed.
             return 1;
         } catch (\Throwable $e) {

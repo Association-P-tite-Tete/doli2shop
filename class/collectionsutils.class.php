@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.0.26
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -50,6 +50,47 @@ class CollectionsUtils
     {
         $this->db = $db;
         $this->entity = $entity;
+    }
+
+    /**
+     * Exécute des écritures ensemble ou pas du tout : toute exception annule la transaction, même ouverte par un appel imbriqué du cœur, et est relancée.
+     *
+     * @param DoliDB   $db    Database handler
+     * @param callable $write Écritures ; lève une exception si l'une d'elles échoue
+     * @return mixed Valeur rendue par $write
+     * @throws \Throwable
+     * @since 2.6.15
+     */
+    public static function inTransaction($db, callable $write)
+    {
+        $depth = (int) $db->transaction_opened;
+        $db->begin();
+        try {
+            $result = $write();
+            if ($db->commit() <= 0) {
+                throw new Exception("validation refusée par la base : " . $db->lasterror());
+            }
+            return $result;
+        } catch (\Throwable $e) {
+            while ((int) $db->transaction_opened > $depth) {
+                $db->rollback();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Cause d'une écriture refusée : celle de l'objet du cœur s'il en donne une, sinon celle de la base.
+     *
+     * @param DoliDB         $db     Database handler
+     * @param Categorie|null $object Objet du cœur
+     * @return string
+     * @since 2.6.15
+     */
+    public static function failureCause($db, $object = null)
+    {
+        $cause = $object === null ? '' : (string) ($object->error ?: implode(', ', (array) $object->errors));
+        return $cause !== '' ? $cause : ((string) $db->lasterror() ?: 'cause inconnue');
     }
 
     /**
@@ -254,6 +295,32 @@ class CollectionsUtils
     }
 
     /**
+     * Correspondances marquées supprimées d'une collection Shopify, la plus récente d'abord.
+     *
+     * @param string $collectionId Shopify collection ID
+     * @return array<int,array>|null null si la lecture échoue
+     * @since 2.6.15
+     */
+    public function getDeletedMappingsByCollectionId($collectionId)
+    {
+        $sql = "SELECT * FROM " . MAIN_DB_PREFIX . "doli2shop_collections";
+        $sql .= " WHERE shopify_collection_id = '" . $this->db->escape($collectionId) . "'";
+        $sql .= " AND entity = " . (int) $this->entity;
+        $sql .= " AND sync_status = 'deleted'";
+        $sql .= " ORDER BY last_sync_date DESC, rowid DESC";
+
+        $result = $this->db->query($sql);
+        if (!$result) {
+            return null;
+        }
+        $mappings = [];
+        while ($row = $this->db->fetch_array($result)) {
+            $mappings[] = $row;
+        }
+        return $mappings;
+    }
+
+    /**
      * Get mapping by collection title
      *
      * @param string $title Collection title
@@ -360,7 +427,7 @@ class CollectionsUtils
      * Clean up old mappings for collections that no longer exist
      *
      * @param array $existingCollectionIds Array of existing Shopify collection IDs
-     * @return int Number of mappings marked as deleted
+     * @return int Number of mappings marked as deleted, -1 on SQL error
      */
     public function cleanupDeletedCollections($existingCollectionIds)
     {
@@ -388,6 +455,6 @@ class CollectionsUtils
         $sql .= " AND shopify_collection_id NOT IN ('" . implode("','", array_map([$this->db, 'escape'], $existingCollectionIds)) . "')";
         
         $result = $this->db->query($sql);
-        return $result ? $this->db->affected_rows($result) : 0;
+        return $result ? $this->db->affected_rows($result) : -1;
     }
 }

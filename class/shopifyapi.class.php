@@ -8,7 +8,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category    class
- * @version     2.6.11
+ * @version     2.6.15
  * @since       2.0.0
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert.steinbacher@xivtech.de>
@@ -2989,6 +2989,7 @@ class ShopifyApi
      * Hotfix 2.6.10 : la réponse porte les 100 premières variantes (`variants(first: 100)`) AVEC `pageInfo` ; au-delà, l'appelant
      * lit la suite par completeProductSetVariants() (pagination par curseur). Coût GraphQL demandé : 10 (mutation) + variantes
      * 100 x (1 + inventoryItem 1) + 2 + collections 10 x 1 + 2 = 230 points selon le calculateur de test (plafond Shopify : 1 000).
+     * 2.6.15 : `price` (scalaire, 0 point) lu APRÈS l'envoi, pour signaler les articles sans prix dans Dolibarr (ImportProducts::reportPricesNotSent()).
      *
      * @param array $productData Product data for mutation
      * @param bool $synchronous Whether to execute synchronously or asynchronously
@@ -3010,6 +3011,7 @@ class ShopifyApi
                         nodes {
                             id
                             sku
+                            price
                             inventoryItem {
                                 id
                                 tracked
@@ -6794,6 +6796,7 @@ class ShopifyApi
                     nodes {
                         id
                         sku
+                        price
                         inventoryItem {
                             id
                             tracked

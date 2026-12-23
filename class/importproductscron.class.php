@@ -8,7 +8,7 @@
  * @package     ShopifyIntegration
  * @subpackage  Class
  * @category cron
- * @version     2.6.11
+ * @version     2.6.15
  * @since 2.0.1
  * @author      P'tite Tête <doli2shop@ptitetete.com>
  * @copyright   2022-2025 Robert Steinbacher<robert.steinbacher@xivtech.de>
@@ -574,6 +574,9 @@ class ImportProductsCron extends CommonObject
             'images_obsoletes_refusees' => (int) ($importer->imagesObsoleteSweepRefusedCount ?? 0),
             'images_obsoletes_plafonnees' => (int) ($importer->imagesObsoleteSweepCappedCount ?? 0),
             'stock_emplacement_plafonne' => (int) ($importer->stockLocationCappedCount ?? 0),
+            // 2.6.15 : articles envoyés sans prix (aucun prix dans Dolibarr) alors que Shopify en affiche un, ou prix Shopify inconnu.
+            'prix_non_envoyes' => (int) ($importer->pricesNotSentCount ?? 0),
+            'prix_a_zero_des_deux_cotes' => (int) ($importer->zeroPricedBothSidesCount ?? 0),
         ];
     }
 
@@ -734,6 +737,21 @@ class ImportProductsCron extends CommonObject
         if (!empty($importer->stockLocationCappedCount)) {
             $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->stockLocationCappedCount . ' article(s) plafonne(s) (jamais active(s) a l\'emplacement Shopify, action manuelle requise, voir logs LOG_WARNING)';
             $this->log("[STOCK-LOCATION-CAPPED] " . $importer->stockLocationCappedCount . " article(s) plafonne(s) pour store " . $storeLabel, LOG_WARNING);
+        }
+
+        // 2.6.15 : articles sans prix dans Dolibarr : leur prix n'est pas envoyé (il aurait mis l'article à 0 en boutique).
+        if (!empty($importer->pricesNotSentCount)) {
+            $refs = implode(', ', $importer->pricesNotSentRefs);
+            if ($importer->pricesNotSentCount > count($importer->pricesNotSentRefs)) {
+                $refs .= ' (+' . ($importer->pricesNotSentCount - count($importer->pricesNotSentRefs)) . ')';
+            }
+            $this->output .= "\n" . '[WARN] Store ' . $storeLabel . ': ' . $importer->pricesNotSentCount
+                . ' article(s) sans prix dans Dolibarr (en multiprix : au niveau exporte), prix non envoye a Shopify (saisir le prix dans Dolibarr, ou mettre 0 chez Shopify si gratuit ; controler le prix chez Shopify : une variante nouvelle ou recreee y prend celui de la premiere variante) : ' . $refs;
+            $this->log("[PRICE] " . $importer->pricesNotSentCount . " article(s) sans prix dans Dolibarr, prix non envoye pour store " . $storeLabel . " : " . $refs, LOG_WARNING);
+        }
+        if (!empty($importer->zeroPricedBothSidesCount)) {
+            $this->output .= "\n" . 'Store ' . $storeLabel . ': ' . $importer->zeroPricedBothSidesCount
+                . ' article(s) a 0 dans Dolibarr et chez Shopify (normal si gratuits ; references dans le journal du module)';
         }
 
         // Story 66-7 : collections non alimentées (trois catégories, voir appendCollectionsSummary()).

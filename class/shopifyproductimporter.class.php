@@ -9,7 +9,7 @@
  * @author      P'tite Tête
  * @copyright   2024-2026 P'tite Tête <doli2shop@ptitetete.com>
  * @license     http://www.gnu.org/licenses/gpl.html GNU General Public License
- * @version     2.6.14
+ * @version     2.6.15
  * @since       2.1.6
  * @link        http://www.dolibarr.org
  * @link        https://doli2shop.ptitetete.org
@@ -59,6 +59,7 @@ require_once dirname(__FILE__) . '/../lib/compatibility.lib.php';
 require_once dirname(__FILE__) . '/storeservice.class.php';         // Epic 47, Story 47-5: tag catégorie produit boutique
 require_once dirname(__FILE__) . '/storecategoryhelper.class.php';  // Epic 47, Story 47-5: tag catégorie produit boutique
 require_once dirname(__FILE__) . '/failedretrylifter.class.php';    // Story 66-26: marqueur d'écriture du module (écho exclu)
+require_once dirname(__FILE__) . '/productcorewriter.class.php';    // 2.6.15 : Product::update() sans propagation du parent à ses déclinaisons
 
 /**
  * Class for importing products from Shopify to Dolibarr
@@ -89,7 +90,7 @@ class ShopifyProductImporter
     /** @var int Current entity */
     private $entity;
 
-    /** @var array<string,bool> Statuts d'entrepôt non résolu déjà journalisés dans l'import en cours (un seul avertissement par import, 2.6.3) */
+    /** @var array<string,bool> Statuts d'entrepôt non résolu (et niveau de prix non importable, 2.6.15) déjà journalisés dans l'import en cours (un seul avertissement par import, 2.6.3) */
     private $warehouseStatusLogged = array();
 
     /** @var User Current user */
@@ -668,6 +669,9 @@ class ShopifyProductImporter
                         createdAt
                         updatedAt
                         variants(first: 100) {
+                            pageInfo {
+                                hasNextPage
+                            }
                             edges {
                                 node {
                                     id
@@ -794,6 +798,9 @@ class ShopifyProductImporter
                 createdAt
                 updatedAt
                 variants(first: 100) {
+                    pageInfo {
+                        hasNextPage
+                    }
                     edges {
                         node {
                             id
@@ -992,6 +999,11 @@ class ShopifyProductImporter
 
         // Determine if product has variants
         $hasVariants = count($variants) > 1 || $this->hasRealOptions($shopifyProduct);
+
+        // Réglage des taxes de la boutique, utile au prix des déclinaisons : lu ICI (gardé en mémoire), pas transaction ouverte.
+        if ($existingMapping && $hasVariants && !$onlyNew && $this->isImportFlowAllowed(SyncFlowPolicy::FLOW_PRICE)) {
+            $this->shopifyApi->getShopTaxesIncluded();
+        }
 
         $this->db->begin();
 
@@ -1668,6 +1680,8 @@ class ShopifyProductImporter
      * un test réel (pas par réflexion sur une propriété) le libellé effectivement écrit par
      * updateDolibarrProductData() juste avant persistance, sans base de données.
      *
+     * 2.6.15 : les déclinaisons du produit ne sont pas réécrites par le cœur (voir ProductCoreWriter).
+     *
      * @param Product $product Product object with label/status/etc already populated
      * @return int Dolibarr update() return code (< 0 = échec)
      * @since 2.5.2
@@ -1676,7 +1690,7 @@ class ShopifyProductImporter
     {
         FailedRetryLifter::beginModuleWrite();
         try {
-            return $product->update($product->id, $this->user);
+            return ProductCoreWriter::updateWithoutVariantPropagation($product, $product->id, $this->user);
         } finally {
             FailedRetryLifter::endModuleWrite();
         }
@@ -2623,6 +2637,11 @@ class ShopifyProductImporter
             throw new Exception("Failed to update product: " . implode(', ', $product->errors));
         }
 
+        // Avant la ligne de mapping : last_content_sync doit être postérieur au prix écrit, sinon il serait vu « modifié » et renvoyé à Shopify.
+        if ($variant && (int) $parentProductId > 0 && (int) $parentProductId !== (int) $dolibarrProductId) {
+            $this->updateVariantPriceFromShopify($dolibarrProductId, $shopifyProduct, $variant);
+        }
+
         // Update mapping
         $shopifyProductId = $this->extractNumericId($shopifyProduct->id, 'Product');
         $shopifyVariantId = $variant ? $this->extractNumericId($variant->id, 'ProductVariant') : null;
@@ -2635,6 +2654,60 @@ class ShopifyProductImporter
         $this->saveProductMapping($dolibarrProductId, $shopifyProductId, $shopifyVariantId, $parentForMapping);
 
         return $dolibarrProductId;
+    }
+
+    /**
+     * Prix de la variante Shopify recopié sur la déclinaison déjà importée (2.6.15). La propagation du parent, arrêtée par ProductCoreWriter, était
+     * jusqu'ici le seul chemin d'un nouveau prix Shopify vers les déclinaisons, et leur donnait à toutes celui de la première variante.
+     *
+     * Rien n'est écrit si l'import des prix est coupé, si le prix est illisible ou nul, ou si Shopify n'a pas confirmé que la liste des variantes
+     * est complète (produit de plus de 100 variantes), ou si la boutique est réglée sur un autre niveau de prix que le premier. Prix sous le minimum,
+     * base HT/TTC différente, formule, prix d'un autre niveau exporté : prix de CETTE déclinaison gardé, le reste du produit est mis à jour. Toute autre erreur annule le produit.
+     *
+     * @param int    $dolibarrProductId Déclinaison
+     * @param object $shopifyProduct    Produit Shopify
+     * @param object $variant           SA variante Shopify
+     * @return void
+     * @since 2.6.15
+     */
+    private function updateVariantPriceFromShopify($dolibarrProductId, $shopifyProduct, $variant)
+    {
+        if (!$this->isImportFlowAllowed(SyncFlowPolicy::FLOW_PRICE)) {
+            return;
+        }
+        $label = "ShopifyProductImporter::updateVariantPriceFromShopify - Déclinaison " . (int) $dolibarrProductId . " : ";
+        $price = $variant->price ?? null;
+        if (!is_string($price) || !preg_match('/^[0-9]+(\.[0-9]+)?\z/', $price) || (float) $price <= 0) {
+            $this->log($label . "prix Shopify nul ou illisible, prix Dolibarr conservé", LOG_INFO);
+            return;
+        }
+        if (($shopifyProduct->variants->pageInfo->hasNextPage ?? null) !== false) {
+            $this->log($label . "liste des variantes Shopify incomplète, prix Dolibarr conservé", LOG_WARNING);
+            return;
+        }
+        // Multiprix : la boutique affiche le prix du niveau RÉGLÉ pour elle ; l'écrire au niveau 1 remplacerait le tarif d'un autre niveau.
+        $priceLevel = getDolGlobalInt('PRODUIT_MULTIPRICES') > 0 ? $this->getImportSetting('SYNC_PRICE_LEVEL', 1) : 1;
+        if ($priceLevel !== 1) {
+            if (empty($this->warehouseStatusLogged['price_level'])) { // un seul avertissement par import
+                $this->warehouseStatusLogged['price_level'] = true;
+                $this->log("ShopifyProductImporter::updateVariantPriceFromShopify - Prix des déclinaisons non repris de Shopify : la boutique "
+                    . (int) $this->shopifyApi->getStoreId() . " utilise le niveau de prix " . $priceLevel . ", et l'import n'écrit que le niveau 1", LOG_WARNING);
+            }
+            return;
+        }
+
+        $priceExported = $this->getSyncFlowPolicy()->isAllowed(SyncFlowPolicy::FLOW_PRICE, 'dolibarr_to_shopify', $this->shopifyApi->getStoreId());
+        FailedRetryLifter::beginModuleWrite();
+        try {
+            $status = ProductCoreWriter::updateVariantPrice($this->db, $dolibarrProductId, $price, $this->user, $this->shopifyApi, $reason, $priceExported);
+        } finally {
+            FailedRetryLifter::endModuleWrite();
+        }
+        if ($status === 'written') {
+            $this->log($label . "prix Shopify " . $price . " enregistré" . ($reason === '' ? '' : " ; " . $reason), $reason === '' ? LOG_INFO : LOG_WARNING);
+        } elseif ($status !== 'same') {
+            $this->log($label . "prix Shopify " . $price . " non enregistré, prix Dolibarr conservé : " . $reason, $status === 'computed' ? LOG_INFO : LOG_WARNING);
+        }
     }
 
     /**
