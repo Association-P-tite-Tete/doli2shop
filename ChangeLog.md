@@ -1,5 +1,15 @@
 # CHANGELOG SHOPIFY INTEGRATION FOR DOLIBARR ERP CRM
 
+## SITE — 23 décembre 2026 (date à ajuster à la mise en ligne) : LE SITE EST LISIBLE PAR LES AGENTS IA ET LES MOTEURS
+
+> Story `site-lisible-par-les-agents-ia`. **Site uniquement** (`website/`) ; **aucun fichier du module Dolibarr n'est modifié**.
+
+- **`robots.txt` est de nouveau servi** : le serveur le refusait (403). Il indique le plan du site et l'usage permis du contenu.
+- **Plan du site généré** à partir des pages réelles, en 5 langues et avec de vraies dates ; l'ancien, de 2024, listait des pages disparues.
+- **Données structurées** (éditeur, produit, prix HT, documents), **`/llms.txt`** et **version Markdown de l'accueil** pour les agents qui la demandent ; les prix viennent de la même source que la page.
+- **Adresse canonique et langues propres à chaque page** : toutes déclaraient l'accueil. Le sélecteur de langue du changelog, de la roadmap et de la confidentialité garde la page courante.
+- Liens GitHub et LinkedIn du site corrigés (ils menaient à des pages introuvables).
+
 ## SITE — 22 décembre 2026 (date à ajuster à la mise en ligne) : UN MODULE TROP ANCIEN EST INVITÉ À SE METTRE À JOUR
 
 > Story `site-jetons-obsoletes-vue-du-parc-et-refus-des-modules-anciens`, lot 1. **Site uniquement** (`website/`) ; **aucun
