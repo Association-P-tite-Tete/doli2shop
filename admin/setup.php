@@ -71,7 +71,7 @@ require_once '../class/storesettings.class.php'; // Story 49-4 — per-store set
  * Translate Shopify sales channel names to current language
  * @param string $channelName Original channel name from Shopify
  * @param Translate $langs Language object
- * @return string Translated channel name
+ * @return string Translated channel name, plain text (not HTML-encoded: the caller escapes it)
  * @since 2.0.33
  */
 function translateChannelName($channelName, $langs)
@@ -89,7 +89,7 @@ function translateChannelName($channelName, $langs)
 
     // Return translation if mapping exists, otherwise return original name
     if (isset($channelMappings[$channelName])) {
-        return $langs->trans($channelMappings[$channelName]);
+        return $langs->transnoentities($channelMappings[$channelName]);
     }
 
     return $channelName;
@@ -2205,7 +2205,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
     print '  function attachPaymentDeleteHandlers() {';
     print '    document.querySelectorAll(".payment-delete").forEach(function(btn) {';
     print '      btn.onclick = function() {';
-    print '        if (confirm("' . $langs->trans("ConfirmDeleteMapping") . '")) { this.closest("tr").remove(); }';
+    print '        if (confirm("' . dol_escape_js($langs->transnoentities("ConfirmDeleteMapping")) . '")) { this.closest("tr").remove(); }';
     print '      };';
     print '    });';
     print '  }';
@@ -2681,11 +2681,11 @@ if ($current_tab == 'settings' || !$shopify_configured) {
 
         // Messages traduits pour chaque direction
         var directionMessages = {
-            "": "<?php print dol_escape_js($langs->trans("SelectSyncDirectionFirst")); ?>",
-            "none": "<?php print dol_escape_js($langs->trans("SyncProductsDirectionNoneInfo")); ?>",
-            "dolibarr_to_shopify": "<?php print dol_escape_js($langs->trans("SyncProductsDirectionDolibarrInfo")); ?>",
-            "shopify_to_dolibarr": "<?php print dol_escape_js($langs->trans("SyncProductsDirectionShopifyInfo")); ?>",
-            "both": "<?php print dol_escape_js($langs->trans("SyncProductsDirectionBothInfo")); ?>"
+            "": "<?php print dol_escape_js($langs->transnoentities("SelectSyncDirectionFirst")); ?>",
+            "none": "<?php print dol_escape_js($langs->transnoentities("SyncProductsDirectionNoneInfo")); ?>",
+            "dolibarr_to_shopify": "<?php print dol_escape_js($langs->transnoentities("SyncProductsDirectionDolibarrInfo")); ?>",
+            "shopify_to_dolibarr": "<?php print dol_escape_js($langs->transnoentities("SyncProductsDirectionShopifyInfo")); ?>",
+            "both": "<?php print dol_escape_js($langs->transnoentities("SyncProductsDirectionBothInfo")); ?>"
         };
 
         function updateDirectionInfo() {
@@ -2795,12 +2795,12 @@ if ($current_tab == 'settings' || !$shopify_configured) {
         var confirmMessage = "' . dol_escape_js($purgeUiStoreId > 0 ? $langs->trans("ConfirmPurgeSyncTableStore", doli2shopTransParam($viewAdminStore->label ?? '')) : $langs->trans("ConfirmPurgeSyncTable")) . '";
         
         $("<div></div>").dialog({
-            title: "' . dol_escape_js($langs->trans("Confirm")) . '",
+            title: "' . dol_escape_js($langs->transnoentities("Confirm")) . '",
             resizable: false,
             modal: true,
             width: 450,
             buttons: {
-                "' . dol_escape_js($langs->trans("Yes")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("Yes")) . '": function() {
                     $(this).dialog("close");
                     var form = document.createElement("form");
                     form.method = "POST";
@@ -2833,7 +2833,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
                     document.body.appendChild(form);
                     form.submit();
                 },
-                "' . dol_escape_js($langs->trans("No")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("No")) . '": function() {
                     $(this).dialog("close");
                 }
             }
@@ -2851,12 +2851,12 @@ if ($current_tab == 'settings' || !$shopify_configured) {
         var confirmMessage = "' . dol_escape_js($langs->trans("ConfirmPurgeProduct")) . ' " + productRef + " ' . dol_escape_js($langs->trans("AndItsVariants")) . '" + "' . ($purgeUiStoreId > 0 ? ' <br><br>' . dol_escape_js($langs->trans("PurgeProductStoreScopeNote", doli2shopTransParam($viewAdminStore->label ?? ''))) : '') . '";
         
         $("<div></div>").dialog({
-            title: "' . dol_escape_js($langs->trans("Confirm")) . '",
+            title: "' . dol_escape_js($langs->transnoentities("Confirm")) . '",
             resizable: false,
             modal: true,
             width: 450,
             buttons: {
-                "' . dol_escape_js($langs->trans("Yes")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("Yes")) . '": function() {
                     $(this).dialog("close");
             var form = document.createElement("form");
             form.method = "POST";
@@ -2895,7 +2895,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
             document.body.appendChild(form);
             form.submit();
                 },
-                "' . dol_escape_js($langs->trans("No")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("No")) . '": function() {
                     $(this).dialog("close");
                 }
             }
@@ -2916,12 +2916,12 @@ if ($current_tab == 'settings' || !$shopify_configured) {
         var confirmMessage = "' . dol_escape_js($langs->trans("ConfirmForceResyncProductImages")) . ' " + productRef;
 
         $("<div></div>").dialog({
-            title: "' . dol_escape_js($langs->trans("Confirm")) . '",
+            title: "' . dol_escape_js($langs->transnoentities("Confirm")) . '",
             resizable: false,
             modal: true,
             width: 450,
             buttons: {
-                "' . dol_escape_js($langs->trans("Yes")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("Yes")) . '": function() {
                     $(this).dialog("close");
                     var form = document.createElement("form");
                     form.method = "POST";
@@ -2954,7 +2954,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
                     document.body.appendChild(form);
                     form.submit();
                 },
-                "' . dol_escape_js($langs->trans("No")) . '": function() {
+                "' . dol_escape_js($langs->transnoentities("No")) . '": function() {
                     $(this).dialog("close");
                 }
             }

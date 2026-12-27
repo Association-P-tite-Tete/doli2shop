@@ -1515,7 +1515,7 @@ print 'document.addEventListener("DOMContentLoaded", function() {';
 	print 'function attachPaymentDeleteHandlers() {';
 	print '  document.querySelectorAll(".payment-delete").forEach(function(btn) {';
 	print '    btn.onclick = function() {';
-	print '      if (confirm("'.$langs->trans("ConfirmDeleteMapping").'")) { this.closest("tr").remove(); }';
+	print '      if (confirm("'.dol_escape_js($langs->transnoentities("ConfirmDeleteMapping")).'")) { this.closest("tr").remove(); }';
 	print '    };';
 	print '  });';
 	print '}';

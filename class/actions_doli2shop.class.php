@@ -628,9 +628,10 @@ class ActionsDoli2shop
         // IN_TRANSIT -> FulfillmentStatusInTransit
         $camel = str_replace(' ', '', ucwords(strtolower(str_replace('_', ' ', $status))));
         $key = 'FulfillmentStatus' . $camel;
-        $label = $langs->trans($key);
+        // Texte brut : les appelants échappent (trans() encoderait déjà les accents).
+        $label = $langs->transnoentities($key);
 
-        // Si la clé n'existe pas, $langs->trans() retourne la clé telle quelle
+        // Si la clé n'existe pas, $langs->transnoentities() retourne la clé telle quelle
         if ($label !== $key) {
             return $label;
         }

@@ -82,6 +82,7 @@
   - **Résolution « le plus récent gagne »** : Shopify gagnait toujours, car la date de la catégorie n'était pas lue. Les vraies dates sont comparées. Si l'une est inconnue, rien n'est modifié et l'écran vous demande de choisir. À savoir : pour Shopify, ajouter un produit à une collection change aussi sa date.
   - **« Résoudre tous les conflits » n'efface jamais la description d'une catégorie** quand la collection n'en a pas chez Shopify.
   - **Un échec est compté comme un échec, avec sa cause** (nom déjà pris par une autre catégorie, par exemple), à l'import comme à la résolution des conflits ; la catégorie et sa correspondance sont enregistrées ensemble ou pas du tout.
+- **Libellés affichés avec leurs codes HTML** (« Bo&amp;icirc;te de r&amp;eacute;ception » au lieu de « Boîte de réception ») : noms des canaux de vente et message sur le sens de synchronisation de l'onglet Produits, boutons et titres des fenêtres de confirmation, états de livraison sur la fiche commande. Seul l'affichage était en cause.
 
 ## 2.6.14 — 18 décembre 2026 : LES COMMANDES SHOPIFY PORTANT UN TAG D'EXCLUSION NE SONT PLUS IMPORTÉES
 
