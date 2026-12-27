@@ -2500,6 +2500,8 @@ if ($current_tab == 'settings' || !$shopify_configured) {
     print '<input type="checkbox" id="include_parent_categories" name="include_parent_categories" value="1" ' . ($viewStoreSettings->getInt($viewStoreId, 'INCLUDE_PARENT_CATEGORIES', 0) ? 'checked' : '') . ($viewStoreSettings->getInt($viewStoreId, 'SYNC_PRODUCT_COLLECTIONS', 0) ? '' : ' disabled') . '>';
     print '<span class="toggle-slider"></span>';
     print '</label>';
+    // Témoins lus par doli2shopBuildProductsTabValues() : 0 = champs désactivés, l'enregistrement garde leurs valeurs ; tenus à jour par le script
+    print '<input type="hidden" name="include_parent_categories_present" data-follows="sync_product_collections" value="' . ($viewStoreSettings->getInt($viewStoreId, 'SYNC_PRODUCT_COLLECTIONS', 0) ? '1' : '0') . '">';
     print ' <span class="help-icon" title="' . $langs->trans("IncludeParentCategoriesHelp") . '">?</span>';
     print '</td>';
     print '</tr>';
@@ -2541,6 +2543,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
     $selectedChannels = array_filter(explode(',', $viewStoreSettings->get($viewStoreId, 'COLLECTIONS_SALES_CHANNELS', '')));
 
     if (!empty($availablePublications)) {
+        print '<input type="hidden" name="collections_sales_channels_present" data-follows="sync_product_collections" value="' . ($viewStoreSettings->getInt($viewStoreId, 'SYNC_PRODUCT_COLLECTIONS', 0) ? '1' : '0') . '">';
         print '<div style="max-height: 150px; overflow-y: auto; border: 1px solid #ccc; padding: 5px;">';
         foreach ($availablePublications as $pub) {
             $isSelected = in_array($pub['id'], $selectedChannels);
@@ -2558,6 +2561,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
         print '<small>' . $langs->trans("CollectionsSalesChannelsNote") . '</small>';
         print '</div>';
     } else {
+        print '<input type="hidden" name="collections_sales_channels_present" value="0">'; // liste non reçue : les canaux enregistrés restent
         print '<em>' . $langs->trans("NoSalesChannelsAvailable") . '</em>';
         print '<br><small>' . $langs->trans("ConfigureShopifyConnectionFirst") . '</small>';
     }
@@ -2625,6 +2629,14 @@ if ($current_tab == 'settings' || !$shopify_configured) {
                 collectionsDirectionSelect.disabled = !syncCollectionsCheckbox.checked;
             }
 
+            // Un champ désactivé n'est pas envoyé : sans cela, cocher les collections puis enregistrer viderait la liste des canaux
+            document.querySelectorAll('input[name="collections_sales_channels[]"]').forEach(function(channel) {
+                channel.disabled = !syncCollectionsCheckbox.checked;
+            });
+            document.querySelectorAll('input[data-follows="sync_product_collections"]').forEach(function(marker) {
+                marker.value = syncCollectionsCheckbox.checked ? "1" : "0";
+            });
+
             if (conflictResolutionSelect) {
                 var isBidirectional = collectionsDirectionSelect && collectionsDirectionSelect.value === "bidirectional";
                 conflictResolutionSelect.disabled = !syncCollectionsCheckbox.checked || !isBidirectional;
@@ -2653,10 +2665,10 @@ if ($current_tab == 'settings' || !$shopify_configured) {
             collectionsDirectionSelect.addEventListener("change", updateDependentFields);
         }
         
-        // Sélectionner toutes les options
+        // Sélectionner toutes les options, sauf les prix et la vente en rupture de stock : ces deux-là se choisissent une par une
         document.getElementById("selectAllOptions").addEventListener("click", function(e) {
             e.preventDefault();
-            var checkboxes = document.querySelectorAll(\'input[type="checkbox"][name^="sync_product_"], input[type="checkbox"][name="include_parent_categories"], input[type="checkbox"][name="use_virtual_stock"], input[type="checkbox"][name="inventory_policy_continue_selling"]\');
+            var checkboxes = document.querySelectorAll('input[type="checkbox"][name^="sync_product_"]:not([name="sync_product_prices"]), input[type="checkbox"][name="include_parent_categories"], input[type="checkbox"][name="use_virtual_stock"]');
             checkboxes.forEach(function(checkbox) {
                 checkbox.checked = true;
             });
@@ -2667,7 +2679,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
         // Désélectionner toutes les options
         document.getElementById("unselectAllOptions").addEventListener("click", function(e) {
             e.preventDefault();
-            var checkboxes = document.querySelectorAll(\'input[type="checkbox"][name^="sync_product_"], input[type="checkbox"][name="use_virtual_stock"], input[type="checkbox"][name="inventory_policy_continue_selling"]\');
+            var checkboxes = document.querySelectorAll('input[type="checkbox"][name^="sync_product_"], input[type="checkbox"][name="use_virtual_stock"], input[type="checkbox"][name="inventory_policy_continue_selling"]');
             checkboxes.forEach(function(checkbox) {
                 checkbox.checked = false;
             });
@@ -2699,7 +2711,7 @@ if ($current_tab == 'settings' || !$shopify_configured) {
             syncDirectionSelect.addEventListener("change", updateDirectionInfo);
         }
 
-        // Initialiser l\'état des champs au chargement
+        // Initialiser l'état des champs au chargement
         updateDependentFields();
         updateDirectionInfo();
     });

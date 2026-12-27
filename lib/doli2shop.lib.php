@@ -535,7 +535,6 @@ function doli2shopBuildProductsTabValues($syncDirection)
     $values = array(
         'sync_products_direction' => $syncDirection,
         'sync_product_prices' => empty(GETPOST('sync_product_prices', 'int')) ? 0 : 1,
-        'sync_price_level' => GETPOST('sync_price_level', 'int'),
         'price_priority_ttc' => empty(GETPOST('price_priority_ttc', 'int')) ? 0 : 1,
         'sync_product_descriptions' => empty(GETPOST('sync_product_descriptions', 'int')) ? 0 : 1,
         'sync_product_images' => empty(GETPOST('sync_product_images', 'int')) ? 0 : 1,
@@ -543,10 +542,6 @@ function doli2shopBuildProductsTabValues($syncDirection)
         'sync_product_attributes' => empty(GETPOST('sync_product_attributes', 'int')) ? 0 : 1,
         'sync_products_only_active' => empty(GETPOST('sync_products_only_active', 'int')) ? 0 : 1,
         'sync_product_collections' => empty(GETPOST('sync_product_collections', 'int')) ? 0 : 1,
-        'include_parent_categories' => empty(GETPOST('include_parent_categories', 'int')) ? 0 : 1,
-        'sync_collections_direction' => GETPOST('sync_collections_direction', 'aZ09') ?: 'dol_to_shop',
-        'sync_collections_conflict_resolution' => GETPOST('sync_collections_conflict_resolution', 'aZ09') ?: 'dolibarr_priority',
-        'collections_sales_channels' => GETPOST('collections_sales_channels', 'array') ? implode(',', GETPOST('collections_sales_channels', 'array')) : '',
         'use_virtual_stock' => empty(GETPOST('use_virtual_stock', 'int')) ? 0 : 1,
         'inventory_policy_continue_selling' => empty(GETPOST('inventory_policy_continue_selling', 'int')) ? 0 : 1,
         'vendor' => GETPOST('shopify_vendor', 'alphanohtml'),
@@ -558,7 +553,44 @@ function doli2shopBuildProductsTabValues($syncDirection)
     if ($syncDirection === '') {
         unset($values['sync_products_direction']);
     }
+    // 2.6.15 : un champ désactivé n'est pas posté. L'écrire remplacerait un réglage que le client n'a pas touché : décocher les
+    // collections vidait la liste des canaux de vente, lue aussi pour publier les nouveaux produits.
+    if ($values['sync_product_collections'] === 1) {
+        // Témoins : « 0 » = champs désactivés ou liste non reçue de Shopify, rien n'est écrit ; absent = page ouverte avant la mise à jour
+        if (GETPOST('include_parent_categories_present', 'alphanohtml') !== '0') {
+            $values['include_parent_categories'] = empty(GETPOST('include_parent_categories', 'int')) ? 0 : 1;
+        }
+        foreach (array('sync_collections_direction', 'sync_collections_conflict_resolution') as $listField) {
+            if ((string) GETPOST($listField, 'aZ09') !== '') {
+                $values[$listField] = GETPOST($listField, 'aZ09');
+            }
+        }
+        if (GETPOST('collections_sales_channels_present', 'alphanohtml') !== '0') {
+            $salesChannels = GETPOST('collections_sales_channels', 'array');
+            $values['collections_sales_channels'] = is_array($salesChannels) ? implode(',', $salesChannels) : '';
+        }
+    }
+    $priceLevelPosted = GETPOST('sync_price_level', 'int');
+    $priceLevel = doli2shopPlanPriceLevelWrite($priceLevelPosted);
+    if ($priceLevel !== null) {
+        $values['sync_price_level'] = $priceLevel;
+    }
     return $values;
+}
+
+/**
+ * Niveau de prix (multiprix) à écrire, ou null = ne rien écrire.
+ *
+ * Une liste désactivée (case des prix décochée) n'est pas postée, et le champ caché « 0 » du mode prix unique n'est pas un niveau :
+ * le niveau enregistré reste.
+ *
+ * @param  mixed    $posted Niveau posté
+ * @return int|null
+ * @since  2.6.15
+ */
+function doli2shopPlanPriceLevelWrite($posted)
+{
+    return is_scalar($posted) && preg_match('/^[1-9][0-9]*\z/', (string) $posted) ? (int) $posted : null;
 }
 
 /**

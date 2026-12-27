@@ -83,6 +83,7 @@
   - **« Résoudre tous les conflits » n'efface jamais la description d'une catégorie** quand la collection n'en a pas chez Shopify.
   - **Un échec est compté comme un échec, avec sa cause** (nom déjà pris par une autre catégorie, par exemple), à l'import comme à la résolution des conflits ; la catégorie et sa correspondance sont enregistrées ensemble ou pas du tout.
 - **Libellés affichés avec leurs codes HTML** (« Bo&amp;icirc;te de r&amp;eacute;ception » au lieu de « Boîte de réception ») : noms des canaux de vente et message sur le sens de synchronisation de l'onglet Produits, boutons et titres des fenêtres de confirmation, états de livraison sur la fiche commande. Seul l'affichage était en cause.
+- **Onglet Produits : « Tout sélectionner », « Tout désélectionner » et l'activation des champs liés ne faisaient rien** (erreur dans le script de la page). Ils fonctionnent. « Tout sélectionner » ne coche ni les prix ni la vente en rupture de stock, à choisir vous-même. Cocher ou décocher les collections puis enregistrer ne vide plus la liste des canaux de vente, et décocher les prix garde le niveau de prix choisi.
 
 ## 2.6.14 — 18 décembre 2026 : LES COMMANDES SHOPIFY PORTANT UN TAG D'EXCLUSION NE SONT PLUS IMPORTÉES
 
