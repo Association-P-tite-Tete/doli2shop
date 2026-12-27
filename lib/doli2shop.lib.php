@@ -168,6 +168,8 @@ function doli2shopFormatRelativeTime($datetime)
  * (retiré si null). `ids` (preuve de provenance : les anciens médias du module sont supprimés une fois les nouveaux créés) et les clés
  * inconnues d'une version future sont conservés.
  *
+ * 2.6.15 : `media_own` (preuve qu'un média a été posé par le module) et `media_doubt` survivent à la remise à zéro.
+ *
  * @param array       $mediaState JSON décodé de `shopify_media_ids`
  * @param string|null $writeToken Jeton d'écriture de la remise à zéro (type `r…`, ImportProducts::newWriteToken(true)) ; null = clé retirée
  * @param bool        $forceResend Poser `force_resend` (ligne lue par la synchronisation) ; false : lignes de repli et parent, remises à zéro sans le marqueur
@@ -180,6 +182,26 @@ function doli2shopResetMediaStateForForcedResend(array $mediaState, $writeToken 
     // est de toute façon lu comme vide par ImportProducts::decodeKnownModuleMediaIds(), on ne le touche pas.
     if ($mediaState !== array() && array_keys($mediaState) === range(0, count($mediaState) - 1)) {
         return $mediaState;
+    }
+    // 2.6.15 : la preuve qu'un média a été posé par le module vit dans `order` / `order_candidate`, effacés ci-dessous : elle est reportée AVANT dans la marque `media_own`.
+    // Un identifiant sans cette preuve (état d'avant la 2.6.11, ou photo du marchand inscrite à tort) ne la reçoit pas.
+    $bareMediaId = function ($mediaId) {
+        return (is_string($mediaId) || is_int($mediaId)) ? substr((string) strrchr('/' . $mediaId, '/'), 1) : '';
+    };
+    $ownMedia = isset($mediaState['media_own']) && is_array($mediaState['media_own']) ? $mediaState['media_own'] : array();
+    foreach (array(isset($mediaState['order']) ? $mediaState['order'] : null, isset($mediaState['order_candidate']['pairs']) ? $mediaState['order_candidate']['pairs'] : null) as $orderedPairs) {
+        foreach (is_array($orderedPairs) ? $orderedPairs : array() as $orderedPair) {
+            if (is_array($orderedPair) && isset($orderedPair['m'])) {
+                $ownMedia[] = $orderedPair['m'];
+            }
+        }
+    }
+    $knownMedia = array_filter(array_map($bareMediaId, isset($mediaState['ids']) && is_array($mediaState['ids']) ? $mediaState['ids'] : array()), 'strlen');
+    $doubtMedia = isset($mediaState['media_doubt']) && is_array($mediaState['media_doubt']) ? array_map($bareMediaId, $mediaState['media_doubt']) : array();
+    $ownMedia = array_values(array_diff(array_unique(array_intersect(array_map($bareMediaId, $ownMedia), $knownMedia)), $doubtMedia));
+    unset($mediaState['media_own']);
+    if (!empty($ownMedia)) {
+        $mediaState['media_own'] = $ownMedia;
     }
     $mediaState['hash'] = null;
     unset($mediaState['force_resend'], $mediaState['fp_budget_deferrals'], $mediaState['media_fp'], $mediaState['variants_linked_hash'], $mediaState['variants_link_attempts'], $mediaState['media_pending_delete'], $mediaState['media_pending_cycles'], $mediaState['resend_done'], $mediaState['fp_adopt_attempts'], $mediaState['fp_adopt_deferrals'], $mediaState['fp_absent'], $mediaState['fp_absent_pending'], $mediaState['resend_attempts'], $mediaState['resend_partial'], $mediaState['fp_fail'], $mediaState['partial_read_deferrals'], $mediaState['partial_read_throttled'], $mediaState['product_absent_deferrals'], $mediaState['sweep_refusal']);

@@ -390,6 +390,12 @@ class ImportProducts extends CommonObject
     /** @var int Produits dont le balayage a été REFUSÉ ce cycle (absence non confirmée). @since 2.6.11 */
     public $imagesObsoleteSweepRefusedCount = 0;
 
+    /** @var int Médias gardés chez Shopify ce cycle faute de preuve que le module les a posés. @since 2.6.15 */
+    public $imagesUnprovenKeptCount = 0;
+
+    /** @var string[] Produits comptés par $imagesUnprovenKeptCount (bornée à 20). @since 2.6.15 */
+    public $imagesUnprovenKeptRefs = [];
+
     /** @var string[] Références comptées par $imagesObsoleteSweepRefusedCount (bornée à 20). @since 2.6.11 */
     public $imagesObsoleteSweepRefusedRefs = [];
 
@@ -659,6 +665,8 @@ class ImportProducts extends CommonObject
 
     /** @var float Secondes de téléchargement d'adoption consommées sur le cycle courant (budget IMAGE_ADOPTION_CYCLE_BUDGET_SECONDS). */
     private $adoptionDownloadSecondsUsed = 0.0;
+    /** @var bool Budget de téléchargement du cycle déjà entamé par d'autres produits à l'entrée du produit courant (2.6.15 : seul cas où le comparer peut attendre un cycle). */
+    private $downloadBudgetStartedByOthers = false;
 
     /** @var int Produits renvoyés par le repli `resend` sur le cycle courant (plafond IMAGE_RESEND_MAX_PRODUCTS_PER_CYCLE). */
     private $imageResendProductsThisCycle = 0;
@@ -1220,6 +1228,8 @@ class ImportProducts extends CommonObject
         $this->imagesDeleteFailedRefs = [];
         $this->imagesObsoleteSweepDeletedCount = 0;
         $this->imagesObsoleteSweepRefusedCount = 0;
+        $this->imagesUnprovenKeptCount = 0;
+        $this->imagesUnprovenKeptRefs = [];
         $this->imagesObsoleteSweepRefusedRefs = [];
         $this->imagesObsoleteSweepCappedCount = 0;
         $this->imagesObsoleteSweepCappedRefs = [];
@@ -1643,6 +1653,10 @@ class ImportProducts extends CommonObject
         }
 
         // 2.6.11 : balayage des médias obsolètes (photos retirées de Dolibarr, doublons) : une ligne seulement s'il s'est passé quelque chose.
+        if ($this->imagesUnprovenKeptCount > 0) {
+            $this->log("RÉSUMÉ CYCLE MÉDIAS SANS PREUVE: " . $this->imagesUnprovenKeptCount . " média(s) gardé(s) chez Shopify, rien ne prouve que le module les a posés (photo du marchand, ou ancien"
+                . " exemplaire du module à retirer dans Shopify). Produits concernés (20 au plus) : " . implode(', ', $this->imagesUnprovenKeptRefs), LOG_WARNING);
+        }
         if ($this->imagesObsoleteSweepDeletedCount > 0 || $this->imagesObsoleteSweepRefusedCount > 0 || $this->imagesObsoleteSweepCappedCount > 0) {
             $this->log("RÉSUMÉ CYCLE IMAGES : BALAYAGE DES MÉDIAS OBSOLÈTES: " . $this->imagesObsoleteSweepDeletedCount . " média(s) supprimé(s), "
                 . $this->imagesObsoleteSweepRefusedCount . " produit(s) refusé(s) (absence non confirmée : lecture Shopify ou liste Dolibarr incomplète, lot en cours, mapping partiel...), "
@@ -7093,7 +7107,22 @@ class ImportProducts extends CommonObject
      * @var string[]
      */
     const VARIANT_MEDIA_STATE_KEYS = array('media_fp', 'variants_linked_hash', 'variants_link_attempts', 'media_pending_delete', 'media_pending_cycles',
-        'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail', 'resend_done', 'resend_attempts', 'resend_partial', 'force_resend', 'fp_budget_deferrals', 'variant_media_restore', 'partial_read_deferrals', 'partial_read_throttled', 'product_absent_deferrals', 'sweep_refusal');
+        'fp_adopt_attempts', 'fp_adopt_deferrals', 'fp_absent', 'fp_absent_pending', 'fp_fail', 'resend_done', 'resend_attempts', 'resend_partial', 'force_resend', 'fp_budget_deferrals', 'variant_media_restore', 'partial_read_deferrals', 'partial_read_throttled', 'product_absent_deferrals', 'sweep_refusal', 'media_own', 'media_doubt');
+
+    /**
+     * Marque de provenance (2.6.15) : identifiants de `ids` que le module a RÉELLEMENT créés et que ni `order` ni `order_candidate` ne citent. Sans elle ni eux, un identifiant du
+     * registre n'est pas une preuve : avant la 2.6.15, une photo du marchand gardée parce que liée à une variante y était inscrite.
+     */
+    const MODULE_MEDIA_OWN_KEY = 'media_own';
+
+    /**
+     * Doute (2.6.15) : identifiants de `ids` au contenu identique à celui d'un autre identifiant du registre, sans marque de création : l'un des deux peut être la photo du marchand.
+     * Ils servent (ordre, variantes) mais ne sont jamais prouvés, même cités par `order`.
+     */
+    const MODULE_MEDIA_DOUBT_KEY = 'media_doubt';
+
+    /** @var array<string,string> Preuve par média (gid => R0 ou R1) établie pour le produit en cours ; deleteSpecificProductMedia() refuse tout le reste. @since 2.6.15 */
+    private $provenModuleMedia = array();
 
     /**
      * Parmi VARIANT_MEDIA_STATE_KEYS, celles qui décrivent LE LOT courant (empreintes, marqueur d'association, adoption) : un lot de contenu
@@ -11071,7 +11100,7 @@ class ImportProducts extends CommonObject
     /**
      * Décode la provenance des médias Shopify connus comme CRÉÉS PAR LE MODULE pour un produit
      * (colonne `shopify_media_ids`, JSON — migration 2.6.0d_2.6.0e). Les identifiants servent de
-     * preuve de provenance (a) à isExistingMediaCreatedByModule() — HIGH, review 3 couches
+     * désignation des candidats (a) à isModuleMediaCandidate() — HIGH, review 3 couches
      * 27/09/2026 : ne jamais supprimer un média que le module n'a pas lui-même posé.
      *
      * ⚠️ Forme `{"hash": string|null, "ids": string[]}` (re-review 28/09/2026, point 1c) — PAS un
@@ -11111,7 +11140,7 @@ class ImportProducts extends CommonObject
      */
     private function decodeKnownModuleMediaIds($rawJson)
     {
-        $empty = ['hash' => null, 'ids' => [], 'order' => null, 'order_applied' => false, 'order_candidate' => null, 'order_resend_attempts' => 0, 'inflight_since' => null, 'creation_attempts' => 0, 'partial_read_since' => null, 'creation_attempt_at' => null, 'creation_attempts_total' => 0, 'write_token' => null, 'media_fp' => [], 'linked_hash' => null, 'attempts' => null, 'pending_delete' => [], 'pending_cycles' => 0, 'adopt_attempts' => 0, 'resend_done' => false, 'adopt_deferrals' => 0, 'absent' => [], 'absent_pending' => [], 'resend_attempts' => 0, 'resend_partial' => false, 'fail' => [], 'force_resend' => false, 'budget_deferrals' => 0, 'variant_media_restore' => [], 'partial_deferrals' => 0, 'throttled_deferrals' => 0, 'absent_deferrals' => 0];
+        $empty = ['hash' => null, 'ids' => [], 'order' => null, 'order_applied' => false, 'order_candidate' => null, 'order_resend_attempts' => 0, 'inflight_since' => null, 'creation_attempts' => 0, 'partial_read_since' => null, 'creation_attempt_at' => null, 'creation_attempts_total' => 0, 'write_token' => null, 'media_fp' => [], 'linked_hash' => null, 'attempts' => null, 'pending_delete' => [], 'pending_cycles' => 0, 'adopt_attempts' => 0, 'resend_done' => false, 'adopt_deferrals' => 0, 'absent' => [], 'absent_pending' => [], 'resend_attempts' => 0, 'resend_partial' => false, 'fail' => [], 'force_resend' => false, 'budget_deferrals' => 0, 'variant_media_restore' => [], 'partial_deferrals' => 0, 'throttled_deferrals' => 0, 'absent_deferrals' => 0, 'own' => [], 'doubt' => [], 'uncited' => array()];
         if (empty($rawJson)) {
             return $empty;
         }
@@ -11242,7 +11271,33 @@ class ImportProducts extends CommonObject
         }
         // 2.7.0 (story variante-image-p8) : `variant_media_restore` = restaurations d'image dues (variante recréée par productSet), liste bornée ; entrée douteuse ignorée.
         $variantMediaRestore = self::decodeVariantMediaRestoreEntries(isset($decoded['variant_media_restore']) ? $decoded['variant_media_restore'] : null);
+        // 2.6.15 : provenance PROUVÉE (R0) = marque posée à la création, ou média cité par `order` / `order_candidate` TELS QUE LUS, toujours borné à `ids`.
+        $ownMedia = array();
+        if (isset($decoded[self::MODULE_MEDIA_OWN_KEY]) && is_array($decoded[self::MODULE_MEDIA_OWN_KEY])) {
+            foreach ($decoded[self::MODULE_MEDIA_OWN_KEY] as $ownId) {
+                if ((is_string($ownId) || is_int($ownId)) && (string) $ownId !== '') {
+                    $ownMedia[] = $this->toMediaGid((string) $ownId);
+                }
+            }
+        }
+        foreach (array($order, is_array($orderCandidate) ? $orderCandidate['pairs'] : null) as $ownPairs) {
+            foreach (is_array($ownPairs) ? $ownPairs : array() as $ownPair) {
+                $ownMedia[] = $this->toMediaGid($ownPair['m']);
+            }
+        }
+        // État 2.6.9 / 2.6.10, sans ordre : quand les empreintes des médias (toutes connues, toutes différentes) redonnent exactement l'empreinte du lot envoyé, ces médias SONT ce lot.
+        $lotFp = array_intersect_key($mediaFp, array_flip(array_diff($ids, $pendingDelete)));
+        sort($lotFp);
+        if ($order === null && $orderCandidate === null && !empty($lotFp) && count(array_unique($lotFp)) === count(array_diff($ids, $pendingDelete)) && hash('sha256', implode('', $lotFp)) === $hash) {
+            $ownMedia = array_merge($ownMedia, array_diff($ids, $pendingDelete));
+        }
+        $ownMedia = array_values(array_intersect($ids, $ownMedia));
+        $markedMedia = isset($decoded[self::MODULE_MEDIA_OWN_KEY]) && is_array($decoded[self::MODULE_MEDIA_OWN_KEY]) ? array_map(array($this, 'toMediaGid'), array_filter($decoded[self::MODULE_MEDIA_OWN_KEY], 'is_scalar')) : array();
+        $doubtMedia = isset($decoded[self::MODULE_MEDIA_DOUBT_KEY]) && is_array($decoded[self::MODULE_MEDIA_DOUBT_KEY]) ? array_map(array($this, 'toMediaGid'), array_filter($decoded[self::MODULE_MEDIA_DOUBT_KEY], 'is_scalar')) : array();
+        $doubtMedia = array_values(array_intersect($ids, array_merge($doubtMedia, $this->findIndistinguishableTwins($ids, $ownMedia, $markedMedia, $mediaFp, $order))));
+        $ownMedia = array_values(array_diff($ownMedia, $doubtMedia));
         return ['hash' => $hash, 'ids' => $ids, 'order' => $order, 'order_applied' => $orderApplied, 'order_candidate' => $orderCandidate,
+            'own' => $ownMedia, 'doubt' => $doubtMedia, 'uncited' => array(),
             'order_resend_attempts' => $resendAttempts, 'inflight_since' => $inFlightSince, 'creation_attempts' => $creationAttempts,
             'partial_read_since' => $partialReadSince, 'creation_attempt_at' => $creationAttemptAt, 'creation_attempts_total' => $creationAttemptsTotal, 'write_token' => $writeToken,
             'media_fp' => $mediaFp, 'linked_hash' => $linkedHash, 'attempts' => $attempts, 'pending_delete' => array_values(array_unique($pendingDelete)), 'pending_cycles' => $pendingCycles,
@@ -11802,6 +11857,13 @@ class ImportProducts extends CommonObject
         if (!empty($provenance['absent_deferrals'])) {
             $keys['product_absent_deferrals'] = (int) $provenance['absent_deferrals'];
         }
+        // 2.6.15 : en DERNIER (encodeKnownMediaPayloadBounded() retire les clés dans l'ordre). Perdues, elles ne font que garder des médias.
+        if (!empty($provenance['own'])) {
+            $keys[self::MODULE_MEDIA_OWN_KEY] = array_map(array($this, 'toMediaIdBare'), $provenance['own']);
+        }
+        if (!empty($provenance['doubt'])) {
+            $keys[self::MODULE_MEDIA_DOUBT_KEY] = array_map(array($this, 'toMediaIdBare'), $provenance['doubt']);
+        }
         foreach ($except as $exceptKey) {
             unset($keys[$exceptKey]);
         }
@@ -11861,7 +11923,7 @@ class ImportProducts extends CommonObject
             // R4 (Blind M2) : seules les clés DÉRIVABLES sont retirées, une à une, arrêt dès que la charge tient. `variant_media_restore` (seule mémoire, NON reconstructible, d'une
             // variante recréée sans image) n'est JAMAIS retirée : si la charge dépasse encore la borne avec elle, l'écriture est REFUSÉE (null, état conservé, réessai au cycle
             // suivant), comme pour la lecture impossible de la clé (saveKnownModuleMediaIds()).
-            $removalOrder = array_values(array_diff(array_keys($carryKeys), array(self::VARIANT_MEDIA_RESTORE_KEY)));
+            $removalOrder = array_values(array_diff(array_keys($carryKeys), array(self::VARIANT_MEDIA_RESTORE_KEY, self::MODULE_MEDIA_DOUBT_KEY)));   // le doute perdu rendrait supprimable une photo du marchand
             foreach ($removalOrder as $carryKey) {
                 unset($payload[$carryKey]);
                 $json = json_encode($payload);
@@ -12217,7 +12279,7 @@ class ImportProducts extends CommonObject
                 $payload[$carryKey] = $carryValue;
             }
         }
-        return $payload;
+        return $this->compactOwnMediaKey($payload);
     }
 
     /**
@@ -12284,6 +12346,7 @@ class ImportProducts extends CommonObject
         );
         if (is_array($provenance['order_candidate'])) {
             $payload['order_candidate'] = $provenance['order_candidate'];
+            $payload = $this->compactOwnMediaKey($payload);
         }
         $json = $this->encodeKnownMediaPayloadBounded($payload, $carryKeys, 'rewriteProvenanceStamps fk_product=' . (int) $dolibarrProductId);
         if ($json === null) {
@@ -12619,6 +12682,9 @@ class ImportProducts extends CommonObject
         // Re-review 8 : une photo sans `hash` est lue comme « contenu inconnu » (jamais un accès à une clé absente).
         $state['hash'] = (isset($state['hash']) && is_string($state['hash']) && $state['hash'] !== '') ? $state['hash'] : null;
         $state['createdIds'] = isset($state['createdIds']) ? array_values(array_unique($state['createdIds'])) : $state['mediaIds'];
+        // 2.6.15 : médias dont la création par le module est prouvée. Absent (ancien format) : aucun, `createdIds` peut porter des ids seulement connus (ligne de repli).
+        $state['ownIds'] = isset($state['ownIds']) ? array_values(array_unique($state['ownIds'])) : array();
+        $state['doubtIds'] = isset($state['doubtIds']) ? array_values(array_unique($state['doubtIds'])) : array();
         $state['deletedIds'] = isset($state['deletedIds']) ? array_values(array_unique($state['deletedIds'])) : array();
         $state['candidate'] = (isset($state['candidate']) && is_array($state['candidate']) && !empty($state['candidate'])) ? array_values($state['candidate']) : null;
         $state['resendAttempts'] = (int) (isset($state['resendAttempts']) ? $state['resendAttempts'] : 0);
@@ -12715,6 +12781,8 @@ class ImportProducts extends CommonObject
         }
         $merged['mediaIds'] = array_values(array_unique(array_merge($older['mediaIds'], $newer['mediaIds'])));
         $merged['createdIds'] = array_values(array_unique(array_merge($older['createdIds'], $newer['createdIds'])));
+        $merged['ownIds'] = array_values(array_unique(array_merge($older['ownIds'], $newer['ownIds'])));
+        $merged['doubtIds'] = array_values(array_unique(array_merge($older['doubtIds'], $newer['doubtIds'])));
         $merged['deletedIds'] = array_values(array_unique(array_merge($older['deletedIds'], $newer['deletedIds'])));
         $sameHash = ($older['hash'] === $newer['hash']);
         if ($sameHash) {
@@ -12917,6 +12985,7 @@ class ImportProducts extends CommonObject
             if ($migrate) {
                 $idsOnlyCarry = $idsOnlyCarry + (is_array($state['carryKeys']) ? $state['carryKeys'] : array());   // les clés de la base priment
             }
+            $idsOnlyCarry = $this->withCreatedOwnMedia($idsOnlyCarry, $stored, $state);
             if (isset($idsOnlyCarry['media_fp'])) {
                 $idsOnlyCarry['media_fp'] = array_intersect_key($idsOnlyCarry['media_fp'], array_flip(array_map(array($this, 'toMediaIdBare'), $ids)));
                 if (empty($idsOnlyCarry['media_fp'])) {
@@ -12963,6 +13032,7 @@ class ImportProducts extends CommonObject
             // celles qui décrivent le lot (empreintes, marqueur, adoption) sont périmées et retirées, les médias gardés en attente et les compteurs de
             // renvoi survivent (ils ne dépendent pas du contenu du lot).
             $appliedCarry = $this->variantMediaStateKeysFromRaw($rawStored, $sameContent ? array() : self::VARIANT_MEDIA_LOT_BOUND_KEYS);
+            $appliedCarry = $this->withCreatedOwnMedia($appliedCarry, $stored, $state);
             if (isset($appliedCarry['media_fp'])) {
                 $appliedCarry['media_fp'] = array_intersect_key($appliedCarry['media_fp'], array_flip(array_map(array($this, 'toMediaIdBare'), $ids)));
                 if (empty($appliedCarry['media_fp'])) {
@@ -12975,6 +13045,29 @@ class ImportProducts extends CommonObject
         }
         // Borne d'écriture appliquée aussi à cette écriture de secours (A2) ; null = refus (journalisé), jamais un JSON tronqué.
         return array('json' => $this->encodeKnownMediaPayloadBounded($payload, $carryForBound, 'persistance de secours des médias créés'), 'payload' => $payload, 'ids' => $ids, 'mode' => $mode);
+    }
+
+    /**
+     * Clés recopiées par la persistance de secours, avec la marque `media_own` des médias créés (2.6.15).
+     *
+     * @param array $carryKeys Clés brutes recopiées
+     * @param array $stored    Provenance décodée de la ligne en base
+     * @param array $state     Photo normalisée
+     * @return array
+     * @since 2.6.15
+     */
+    private function withCreatedOwnMedia(array $carryKeys, array $stored, array $state)
+    {
+        $own = array_values(array_unique(array_merge($stored['own'], $state['ownIds'])));
+        unset($carryKeys[self::MODULE_MEDIA_OWN_KEY]);
+        if (!empty($own)) {
+            $carryKeys[self::MODULE_MEDIA_OWN_KEY] = array_map(array($this, 'toMediaIdBare'), $own);
+        }
+        $doubt = array_values(array_unique(array_merge($stored['doubt'], $state['doubtIds'])));
+        if (!empty($doubt)) {
+            $carryKeys[self::MODULE_MEDIA_DOUBT_KEY] = array_map(array($this, 'toMediaIdBare'), $doubt);
+        }
+        return $carryKeys;
     }
 
     /**
@@ -14208,7 +14301,8 @@ class ImportProducts extends CommonObject
                 // différent). Rien à corriger : la détacher puis la relier au premier doublon ne ferait que du churn et ouvrirait une fenêtre
                 // sans image. Le média courant reste GARDÉ (hold maintenu) : il n'est jamais supprimé sous la variante. Pas applicable à un
                 // média que l'appelant va supprimer (remplaçable) : la variante doit alors passer au média voulu.
-                if ($currentMedia !== null && !in_array($currentMedia, $replaceableIds, true)
+                // 2.6.15 : un média remplaçable SANS preuve ne sera pas supprimé : la variante, déjà sur le bon contenu, y reste aussi.
+                if ($currentMedia !== null && (!in_array($currentMedia, $replaceableIds, true) || !isset($this->provenModuleMedia[$currentMedia]))
                     && isset($fpByGid[$currentMedia]) && $fpByGid[$currentMedia] === $fingerprint
                     && isset($statusByGid[$currentMedia]) && $statusByGid[$currentMedia] === 'READY') {
                     $this->log($logPrefix . "variante " . $variantKey . " déjà liée au média " . $currentMedia . ", de même contenu que le média voulu " . $wantedMedia . " (doublon) : conservée", LOG_DEBUG);
@@ -15259,6 +15353,7 @@ class ImportProducts extends CommonObject
         if (isset($raw['media_fp']) && empty($raw['media_fp'])) {
             unset($raw['media_fp']);
         }
+        $raw = $this->compactOwnMediaKey($raw);
         $json = json_encode($raw);
         if ($json === false || strlen($json) > self::KNOWN_MEDIA_IDS_MAX_JSON_BYTES) {
             $this->log("ImportProducts::writeVariantMediaStatePatch - état de la ligne #" . (int) $carrierId . " trop volumineux (> "
@@ -16483,7 +16578,7 @@ class ImportProducts extends CommonObject
         $pendingSet = array_flip($state['pending']);
         $gapCandidates = array();
         foreach ($state['ids'] as $knownId) {
-            if (!isset($wantedMedia[$knownId]) && !isset($pendingSet[$knownId])) {
+            if (!isset($wantedMedia[$knownId]) && !isset($pendingSet[$knownId]) && isset($this->provenModuleMedia[$knownId])) {   // 2.6.15 : `ids` n'est pas une preuve
                 $gapCandidates[] = $knownId;
             }
         }
@@ -16811,8 +16906,14 @@ class ImportProducts extends CommonObject
      */
     private function deletePendingStaleMedia($dolParentProduct, $shopifyProductId, $carrierId, array $provenance, array $knownIds, array $heldIds = array())
     {
-        $pendingOwned = array_values(array_intersect($provenance['pending_delete'], $knownIds)); // jamais un média hors module
-        $toDelete = array_values(array_diff($pendingOwned, $heldIds));
+        if (!empty($provenance['uncited']) && count(array_diff($provenance['uncited'], $heldIds)) > 0) {
+            $this->doubtCitedTwinsOfUncitedMedia($provenance, $shopifyProductId);
+        }
+        $pendingOwned = array_values(array_intersect($provenance['pending_delete'], $knownIds));
+        // 2.6.15 : `ids` ne suffit pas, la preuve de ce cycle est requise. Sans elle, un média que plus aucune variante n'utilise est rendu au marchand : gardé, signalé, hors du registre.
+        $toDelete = $this->keepProvenModuleMedia(array_values(array_diff($pendingOwned, $heldIds)));
+        $releasedIds = array_values(array_diff($pendingOwned, $heldIds, $toDelete));
+        $this->reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, $releasedIds);
         $absentIds = array();
         if (!empty($toDelete)) {
             try {
@@ -16840,8 +16941,8 @@ class ImportProducts extends CommonObject
             }
             $this->log("ImportProducts::deletePendingStaleMedia - produit " . $dolParentProduct->ref . " : suppression incomplète des anciens médias gardés, reprise au prochain cycle", LOG_WARNING);
         }
-        $remainingPending = array_values(array_diff($pendingOwned, $deletedIds));
-        $remainingKnown = array_values(array_diff($knownIds, $deletedIds));
+        $remainingPending = array_values(array_diff($pendingOwned, $deletedIds, $releasedIds));
+        $remainingKnown = array_values(array_diff($knownIds, $deletedIds, $releasedIds));
         sort($remainingKnown);
         $pendingCycles = empty($remainingPending) ? 0 : ((int) $provenance['pending_cycles'] + 1);
         if (!empty($remainingPending) && $pendingCycles >= self::VARIANT_MEDIA_PENDING_MAX_CYCLES && $pendingCycles % self::VARIANT_MEDIA_PENDING_MAX_CYCLES === 0) {
@@ -16857,7 +16958,7 @@ class ImportProducts extends CommonObject
         $this->queueVariantMediaStatePatch(
             $carrierId,
             $shopifyProductId,
-            array('ids' => $remainingKnown) + (empty($remainingPending) ? array() : array(
+            array('ids' => $remainingKnown) + (empty($releasedIds) ? array() : array(self::MODULE_MEDIA_DOUBT_KEY => $provenance['doubt'])) + (empty($remainingPending) ? array() : array(
                 'media_pending_delete' => array_map(array($this, 'toMediaIdBare'), $remainingPending),
                 'media_pending_cycles' => $pendingCycles,
             )),
@@ -17306,82 +17407,419 @@ class ImportProducts extends CommonObject
     }
 
     /**
-     * Détermine si un média Shopify EXISTANT (snapshot pris AVANT le cycle en cours) a été posé
-     * par le module, et est donc un candidat légitime à la suppression lors d'un remplacement.
+     * Ce média Shopify EXISTANT est-il CANDIDAT à la preuve « posé par le module » ? Un candidat n'est PAS une preuve et n'autorise aucune suppression : voir
+     * judgeModuleMedia(), seule à décider (hotfix 2.6.15).
      *
-     * HIGH (review 3 couches 27/09/2026) : la sélection ne doit JAMAIS reposer sur la POSITION —
-     * un array_slice sur l'ordre de POSITION pouvait supprimer une photo ajoutée à la main et
-     * promue en tête par le client. Trois preuves de PROVENANCE, dans l'ordre :
-     *
-     *  (a) l'identifiant du média est enregistré comme créé par le module (colonne
-     *      `shopify_media_ids`, alimentée UNIQUEMENT par les créations réelles du module — voir
-     *      syncProductAllImages(), jamais par (b)/(c) ci-dessous) ;
-     *  (b) le texte alternatif est EXACTEMENT égal à l'une des chaînes que buildImageAltText()
-     *      construirait pour le libellé COURANT du produit et le nombre d'images COURANT (N et M
-     *      cohérents — re-review 27/09/2026 : ancien critère bien trop large, un simple suffixe
-     *      « - photo N sur M » matchait n'importe quel libellé, y compris celui d'un AUTRE
-     *      produit) ;
-     *  (c) comportement PRÉ-2.5.5 : le texte alternatif est ÉGAL (pas seulement contenu) au nom de
-     *      fichier d'une image Dolibarr COURANTE du produit.
-     *
-     * Un média à alt VIDE, ou qui ne correspond à AUCUNE de ces preuves, est CONSERVÉ — même s'il
-     * en reste plus que d'images Dolibarr après un cycle. Mieux vaut un doublon visible qu'une
-     * photo client effacée par erreur (AC5).
-     *
-     * ⚠️ (b)/(c) ne sont JAMAIS promus en provenance explicite (a) — voir syncProductAllImages(),
-     * suppression de l'auto-guérison (re-review 27/09/2026, HIGH) : un média reconnu SEULEMENT par
-     * heuristique reste reconnu par heuristique à chaque cycle, il n'est jamais écrit dans
-     * `shopify_media_ids`. Seuls les identifiants que le module vient RÉELLEMENT de créer y sont
-     * écrits.
-     *
-     * Limites résiduelles assumées, DANS LES DEUX SENS :
-     *  - faux négatif (sûr) : un média (a)/(b)/(c) renommé manuellement par le client avec un alt
-     *    ne correspondant plus à aucun motif échappe à la détection et reste conservé comme un
-     *    surplus — aucune perte, juste un doublon ;
-     *  - faux positif (risque nommé, jugé acceptable) : un client qui écrirait à la main,
-     *    EXACTEMENT, l'alt que le module aurait posé (même libellé, même « photo N sur M ») ferait
-     *    reconnaître son média comme provenant du module. La reproduction EXACTE d'un texte généré
-     *    est jugée improbable en pratique, et le premier passage sans provenance explicite (a)
-     *    conserve désormais TOUT média non reconnu — ce faux positif ne peut donc se produire que
-     *    sur un média déjà reconnu par (b)/(c) lors d'un cycle où la création réussit, jamais sur
-     *    un média totalement inconnu.
+     * Jusqu'à la 2.6.15, cette fonction (isExistingMediaCreatedByModule()) décidait seule : un texte alternatif égal au libellé du produit suffisait à supprimer une photo du
+     * marchand. Ses trois conditions sont conservées à l'identique, pour borner les suppressions à celles d'avant (jamais une de plus) :
+     *  (a) l'identifiant est enregistré dans `shopify_media_ids` ;
+     *  (b) le texte alternatif est EXACTEMENT celui de buildImageAltText() pour le libellé et le nombre d'images courants ;
+     *  (c) le texte alternatif est le nom de fichier d'une image Dolibarr courante.
      *
      * @param object   $media                    Média Shopify (id, alt, ...) du snapshot AVANT le cycle
-     * @param string[] $knownModuleMediaIds      Provenance explicite (a)
-     * @param object   $dolParentProduct         Produit parent Dolibarr (pour le libellé courant)
-     * @param string[] $currentDolibarrFilenames Noms de fichiers des images Dolibarr actuelles du produit (c)
-     * @param int      $currentImageCount        Nombre d'images Dolibarr uniques COURANT (M, pour (b))
+     * @param string[] $knownModuleMediaIds      Identifiants enregistrés (a)
+     * @param object   $dolParentProduct         Produit parent Dolibarr (libellé courant)
+     * @param string[] $currentDolibarrFilenames Noms de fichiers des images Dolibarr actuelles (c)
+     * @param int      $currentImageCount        Nombre d'images Dolibarr uniques courant (M, pour (b))
      * @return bool
      */
-    private function isExistingMediaCreatedByModule($media, array $knownModuleMediaIds, $dolParentProduct, array $currentDolibarrFilenames, int $currentImageCount)
+    private function isModuleMediaCandidate($media, array $knownModuleMediaIds, $dolParentProduct, array $currentDolibarrFilenames, int $currentImageCount)
     {
         if (isset($media->id) && in_array($media->id, $knownModuleMediaIds, true)) {
             return true;
         }
-
         $alt = isset($media->alt) ? trim((string) $media->alt) : '';
         if ($alt === '') {
             return false;
         }
-
-        // (b) égalité EXACTE avec la forme construite par buildImageAltText() pour le libellé
-        // COURANT et CHAQUE position possible 1..M du compte d'images COURANT M — jamais un
-        // simple test de suffixe. Réutilise buildImageAltText() elle-même (au lieu de
-        // recalculer la résolution de libellé/troncature) pour garantir une comparaison
-        // BYTE POUR BYTE avec ce que le module aurait réellement posé.
         $positionsToCheck = max(1, $currentImageCount);
         for ($n = 0; $n < $positionsToCheck; $n++) {
             if ($alt === $this->buildImageAltText($dolParentProduct, $n, $currentImageCount)) {
                 return true;
             }
         }
+        return in_array($alt, $currentDolibarrFilenames, true);
+    }
 
-        // (c) comportement PRÉ-2.5.5 : alt == nom de fichier d'une image Dolibarr courante.
-        if (in_array($alt, $currentDolibarrFilenames, true)) {
-            return true;
+    /**
+     * Le texte alternatif est-il EXACTEMENT « <libellé courant> - photo N sur M », M >= 2 et 1 <= N <= M ?
+     *
+     * @param object $media            Média Shopify
+     * @param object $dolParentProduct Produit parent
+     * @return bool
+     * @since 2.6.15
+     */
+    private function hasNumberedModuleAlt($media, $dolParentProduct)
+    {
+        $alt = isset($media->alt) ? trim((string) $media->alt) : '';
+        if (preg_match('/ - photo (\d{1,4}) sur (\d{1,4})$/D', $alt, $matches) !== 1) {
+            return false;
         }
+        $rank = (int) $matches[1];
+        $total = (int) $matches[2];
+        return $total >= 2 && $rank >= 1 && $rank <= $total && $alt === $this->buildImageAltText($dolParentProduct, $rank - 1, $total);
+    }
 
-        return false;
+    /**
+     * Médias du registre au contenu IDENTIQUE, dont un au moins n'est ni cité par `order` ni marqué : rien ne dit lequel vient du module (un registre d'avant la 2.6.15 peut contenir la
+     * photo du marchand, et `order` a pu être dérivé d'elle). Aucun n'est une preuve, sauf ceux que porte la marque explicite `media_own`. Fonction pure.
+     *
+     * @param string[]             $ids     Registre (gid)
+     * @param string[]             $own     Médias cités ou marqués (gid)
+     * @param string[]             $marked  Médias portant la marque explicite (gid)
+     * @param array<string,string> $mediaFp Empreintes connues (gid => empreinte)
+     * @param array|null           $order   Paires {h, m}
+     * @return string[] Médias en doute (gid)
+     * @since 2.6.15
+     */
+    private function findIndistinguishableTwins(array $ids, array $own, array $marked, array $mediaFp, $order)
+    {
+        foreach (is_array($order) ? $order : array() as $pair) {
+            $mediaFp += array($this->toMediaGid($pair['m']) => $pair['h']);
+        }
+        $groups = array();
+        foreach (array_intersect_key($mediaFp, array_flip($ids)) as $gid => $fingerprint) {
+            $groups[$fingerprint][] = $gid;
+        }
+        $doubt = array();
+        foreach ($groups as $twins) {
+            if (count($twins) > 1 && count(array_diff($twins, $own)) > 0) {
+                $doubt = array_merge($doubt, array_diff($twins, $marked));
+            }
+        }
+        return $doubt;
+    }
+
+    /**
+     * findIndistinguishableTwins() sur des empreintes que l'adoption vient de lire : les médias en doute perdent leur preuve pour ce cycle et les suivants.
+     *
+     * @param array $provenance Provenance décodée (modifiée : `doubt`, `own`)
+     * @return void
+     * @since 2.6.15
+     */
+    private function flagIndistinguishableTwins(array &$provenance)
+    {
+        // `own` déjà épuré du doute à la lecture : ce qui y reste est prouvé.
+        $this->addDoubt($provenance, $this->findIndistinguishableTwins($provenance['ids'], $provenance['own'], $provenance['own'], $provenance['media_fp'], $provenance['order']));
+    }
+
+    /**
+     * @param array    $provenance Provenance (modifiée)
+     * @param string[] $mediaIds   Médias à mettre en doute (gid)
+     * @return void
+     * @since 2.6.15
+     */
+    private function addDoubt(array &$provenance, array $mediaIds)
+    {
+        $provenance['doubt'] = array_values(array_unique(array_merge($provenance['doubt'], $mediaIds)));
+        $provenance['own'] = array_values(array_diff($provenance['own'], $mediaIds));
+        $this->provenModuleMedia = array_diff_key($this->provenModuleMedia, array_flip($mediaIds));
+    }
+
+    /**
+     * À la lecture de l'état : tout identifiant du registre que `order` ne cite pas et que rien ne prouve rejoint les médias en attente (`pending_delete`). Un registre d'avant la 2.6.15
+     * peut contenir une photo du marchand. Il reste REMPLAÇABLE pour une déclinaison (elle suit Dolibarr) mais jamais supprimable : une fois libre, il quitte le registre et est signalé
+     * (deletePendingStaleMedia()). Sans correspondance ordonnée, le registre reste entier pour l'adoption par contenu.
+     *
+     * @param array $provenance Provenance décodée (modifiée : `pending_delete` ; `uncited` = médias ajoutés ici)
+     * @return void
+     * @since 2.6.15
+     */
+    private function holdUncitedKnownMedia(array &$provenance)
+    {
+        $provenance['uncited'] = array();
+        if (empty($provenance['order'])) {
+            return;
+        }
+        $cited = array_map(array($this, 'toMediaGid'), array_column($provenance['order'], 'm'));
+        $provenance['pending_delete'] = array_values(array_diff($provenance['pending_delete'], array_intersect($provenance['doubt'], $cited)));   // en doute mais voulu : il sert
+        $provenance['uncited'] = array_values(array_diff($provenance['ids'], $cited, $provenance['own'], $provenance['pending_delete']));
+        $provenance['pending_delete'] = array_merge($provenance['pending_delete'], $provenance['uncited']);
+    }
+
+    /**
+     * Avant qu'un ancien identifiant non cité (`uncited`) ne quitte le registre : s'il porte le même contenu qu'un média cité par `order`, celui-ci passe en doute, car `order` a pu être
+     * dérivé de la photo du marchand (2.6.9 à 2.6.14). Contenu illisible pour de bon : tous les médias cités passent en doute (dans le doute, garder). Panne passagère : il reste au registre.
+     *
+     * @param array  $provenance       Provenance (modifiée)
+     * @param string $shopifyProductId Produit Shopify
+     * @return void
+     * @since 2.6.15
+     */
+    private function doubtCitedTwinsOfUncitedMedia(array &$provenance, $shopifyProductId)
+    {
+        $read = $this->readOriginalFingerprints($shopifyProductId, array_values(array_diff($provenance['uncited'], array_keys($provenance['media_fp']))));
+        $provenance['media_fp'] += $read['fp'];
+        $uncitedFp = array_intersect_key($provenance['media_fp'], array_flip($provenance['uncited']));
+        $refused = in_array('refus', $read['unread'], true);
+        foreach (is_array($provenance['order']) ? $provenance['order'] : array() as $pair) {
+            if ($refused || in_array($pair['h'], $uncitedFp, true)) {
+                $this->addDoubt($provenance, array($this->toMediaGid($pair['m'])));
+            }
+        }
+        $later = array_keys(array_diff($read['unread'], array('refus')));
+        $provenance['pending_delete'] = array_values(array_diff($provenance['pending_delete'], $later));
+        $provenance['uncited'] = array_values(array_diff($provenance['uncited'], $later));
+    }
+
+    /**
+     * Seuls médias de `$mediaIds` dont la preuve « posé par le module » a été établie PENDANT ce cycle de ce produit (R0 à la lecture de l'état, R1 par judgeModuleMedia()).
+     *
+     * @param string[] $mediaIds Médias (gid)
+     * @return string[]
+     * @since 2.6.15
+     */
+    private function keepProvenModuleMedia(array $mediaIds)
+    {
+        return array_values(array_filter($mediaIds, function ($mediaId) {
+            return isset($this->provenModuleMedia[$this->toMediaGid($mediaId)]);
+        }));
+    }
+
+    /**
+     * SHA-256 des originaux des médias demandés, dans le budget de téléchargement de l'adoption par contenu (IMAGE_ADOPTION_CYCLE_BUDGET_SECONDS, partagé par le cycle).
+     *
+     * @param string         $shopifyProductId Produit Shopify
+     * @param string[]       $mediaIds         Médias (gid)
+     * @param array<int,int> $wantedSizes      Tailles recherchées (clés) : un original d'une autre taille n'est pas téléchargé ; vide = toutes
+     * @return array{fp: array<string,string>, unread: array<string,string>} `unread` : médias en ligne non lus, avec la cause (`budget` : lu au prochain cycle ; `transport` ; `refus`)
+     * @since 2.6.15
+     */
+    private function readOriginalFingerprints($shopifyProductId, array $mediaIds, array $wantedSizes = array())
+    {
+        $out = array('fp' => array(), 'unread' => array());
+        if (empty($mediaIds)) {
+            return $out;
+        }
+        try {
+            $mediaList = $this->shopifyApi->getProductImagesChecked($shopifyProductId, true);
+        } catch (\Throwable $e) {
+            $mediaList = null;
+        }
+        if (!is_array($mediaList)) {
+            $out['unread'] = array_fill_keys($mediaIds, 'transport');
+            return $out;
+        }
+        $transportDown = false;
+        foreach ($mediaList as $mediaNode) {
+            $gid = (string) $mediaNode->id;
+            $source = (isset($mediaNode->originalSource) && is_object($mediaNode->originalSource)) ? $mediaNode->originalSource : null;
+            $url = ($source !== null && isset($source->url) && is_string($source->url)) ? $source->url : '';
+            $size = ($source !== null && isset($source->fileSize) && is_numeric($source->fileSize) && (float) $source->fileSize > 0) ? (int) $source->fileSize : null;
+            if (!in_array($gid, $mediaIds, true) || ($size !== null && !empty($wantedSizes) && !isset($wantedSizes[$size]))) {
+                continue;
+            }
+            $budgetRemaining = $this->adoptionBudgetRemainingSeconds();
+            if ($url === '' || ($size !== null && $size > self::IMAGE_ADOPTION_MAX_BYTES) || $transportDown || $budgetRemaining < 1) {
+                $out['unread'][$gid] = $transportDown ? 'transport' : ($url !== '' && $budgetRemaining < 1 ? 'budget' : 'refus');
+                continue;
+            }
+            $deadline = (int) min((float) self::IMAGE_ADOPTION_FILE_DEADLINE_SECONDS, floor($budgetRemaining));
+            $startedAt = $this->adoptionClockNow();
+            try {
+                $outcome = $this->fetchOriginalMediaFingerprint($url, $size, $deadline);
+            } catch (\Throwable $e) {
+                $outcome = array('hash' => null, 'reason' => 'transport');
+            }
+            $this->adoptionDownloadSecondsUsed += max(0.0, $this->adoptionClockNow() - $startedAt);
+            if (!empty($outcome['hash'])) {
+                $out['fp'][$gid] = (string) $outcome['hash'];
+                continue;
+            }
+            $reason = isset($outcome['reason']) ? (string) $outcome['reason'] : '';
+            $transportDown = $reason === 'transport';
+            $out['unread'][$gid] = $transportDown ? 'transport' : ($reason === 'timeout' && $deadline < self::IMAGE_ADOPTION_FILE_DEADLINE_SECONDS ? 'budget' : 'refus');
+        }
+        return $out;
+    }
+
+    /**
+     * Juste avant une création : quels médias en ligne, que rien ne prouve, portent EXACTEMENT le contenu d'une photo à envoyer (cycle interrompu dont l'état est perdu, table de
+     * synchronisation purgée, fichier déjà posé par le marchand) ? Seuls les originaux de même taille qu'une photo à envoyer sont téléchargés.
+     *
+     * Lecture impossible : budget de téléchargement du cycle épuisé alors que d'AUTRES produits l'avaient entamé = ATTENDRE un cycle (créer doublerait tout un catalogue après une purge).
+     * Toute autre cause (fichier refusé, réseau, liste illisible, produit qui dépasse à lui seul un budget plein) = réutiliser ce qui est reconnu et CRÉER le reste : elle peut durer et
+     * priverait le produit de sa photo, au prix d'un doublon visible au pire. Le premier produit à lire dans un cycle aboutit donc toujours : pas de report sans fin.
+     *
+     * @param string   $shopifyProductId Produit Shopify
+     * @param object[] $existingMedia    Médias en ligne avant l'envoi
+     * @param string[] $excludedIds      Médias prouvés ou déjà reconnus (gid)
+     * @param string[] $contents         Octets des photos à envoyer
+     * @return array<string,string>|null gid => empreinte ; null = attendre un cycle
+     * @since 2.6.15
+     */
+    private function readIdenticalOnlineMedia($shopifyProductId, array $existingMedia, array $excludedIds, array $contents)
+    {
+        if (empty($contents)) {
+            return array();
+        }
+        $candidateIds = array();
+        foreach ($existingMedia as $media) {
+            if (!in_array($media->id, $excludedIds, true) && (!isset($media->status) || $media->status === 'READY') && (!isset($media->mediaContentType) || $media->mediaContentType === 'IMAGE')) {
+                $candidateIds[] = (string) $media->id;
+            }
+        }
+        $read = $this->readOriginalFingerprints($shopifyProductId, $candidateIds, array_flip(array_map('strlen', $contents)));
+        return $this->downloadBudgetStartedByOthers && in_array('budget', $read['unread'], true) ? null : array_intersect($read['fp'], array_keys($contents));
+    }
+
+    /**
+     * LA preuve qu'un média Shopify a été posé par le module (hotfix 2.6.15) ; SEUL un média rendu ici, ou prouvé à la lecture de l'état, peut être supprimé :
+     *  - R0 : identifiant du registre cité par `order` / `order_candidate` de l'état LU, ou portant la marque `media_own` écrite à la création ;
+     *  - R1 : texte alternatif exactement « <libellé> - photo N sur M » ET même contenu, à l'octet près, qu'une photo voulue portée par un AUTRE média qui reste.
+     * Ni le texte alternatif seul, ni `media_fp`, ni l'absence dans Dolibarr ne sont des preuves : une photo du marchand les réunit toutes les trois.
+     *
+     * @param array<string,object> $candidates       Médias candidats (gid => nœud du snapshot)
+     * @param array                $provenance       Provenance décodée (modifiée : R1 y reçoit sa marque, le doute l'enlève)
+     * @param object               $dolParentProduct Produit parent
+     * @param string               $shopifyProductId Produit Shopify
+     * @param array<string,string> $twins            Empreinte => média qui reste en ligne (gid)
+     * @param array<string,string> $onlineFp         Empreintes déjà lues ce cycle (gid => empreinte)
+     * @return string[] Médias prouvés (gid), donc supprimables sous les autres gardes (variante liée, plafonds...)
+     * @since 2.6.15
+     */
+    private function judgeModuleMedia(array $candidates, array &$provenance, $dolParentProduct, $shopifyProductId, array $twins, array $onlineFp = array())
+    {
+        $this->doubtCitedTwinsOfUncitedMedia($provenance, $shopifyProductId);
+        $fingerprints = $onlineFp + $provenance['media_fp'];
+        $numbered = array();
+        $toRead = array();
+        foreach ($candidates as $gid => $node) {
+            if (in_array($gid, $provenance['own'], true) || (isset($node->status) && $node->status !== 'READY') || (isset($node->mediaContentType) && $node->mediaContentType !== 'IMAGE')) {
+                continue;
+            }
+            if ($this->hasNumberedModuleAlt($node, $dolParentProduct)) {
+                $numbered[] = $gid;
+                if (!isset($fingerprints[$gid])) {
+                    $toRead[] = $gid;
+                }
+            }
+        }
+        $fingerprints += $this->readOriginalFingerprints($shopifyProductId, $toRead)['fp'];
+        foreach ($numbered as $gid) {
+            if (isset($fingerprints[$gid], $twins[$fingerprints[$gid]]) && $twins[$fingerprints[$gid]] !== $gid) {
+                $this->provenModuleMedia[$gid] = 'R1';
+                $provenance['own'][] = $gid;
+                $provenance['ids'] = array_values(array_unique(array_merge($provenance['ids'], array($gid))));
+                $provenance['doubt'] = array_values(array_diff($provenance['doubt'], array($gid)));
+            }
+        }
+        return array_values(array_intersect(array_keys($candidates), $provenance['own']));
+    }
+
+    /**
+     * Signale (journal, résumé du cycle) les médias gardés chez Shopify faute de preuve.
+     *
+     * @param object   $dolParentProduct Produit parent
+     * @param string   $shopifyProductId Produit Shopify
+     * @param string[] $mediaIds         Médias gardés (gid)
+     * @return void
+     * @since 2.6.15
+     */
+    private function reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, array $mediaIds)
+    {
+        if (empty($mediaIds)) {
+            return;
+        }
+        $this->imagesUnprovenKeptCount += count($mediaIds);
+        $ref = (string) $dolParentProduct->ref;
+        if (count($this->imagesUnprovenKeptRefs) < 20 && !in_array($ref, $this->imagesUnprovenKeptRefs, true)) {
+            $this->imagesUnprovenKeptRefs[] = $ref;
+        }
+        $this->log("ImportProducts::reportUnprovenKeptMedia - produit " . $ref . " (Shopify " . $shopifyProductId . ") : " . count($mediaIds)
+            . " média(s) GARDÉ(s) chez Shopify, rien ne prouve que le module les a posés : " . implode(', ', array_slice($mediaIds, 0, 20)) . ". Un doublon éventuel se retire dans Shopify.", LOG_WARNING);
+    }
+
+    /**
+     * Supprime les médias FAILED du registre avant une nouvelle création. Seulement ceux dont la preuve est faite ; les autres sont gardés, signalés, et sortent du registre.
+     *
+     * @param object   $dolParentProduct Produit parent
+     * @param string[] $failedIds        Médias FAILED (gid)
+     * @param string   $shopifyProductId Produit Shopify
+     * @param string[] $knownIds         Registre (modifié)
+     * @return array{success: bool, deletedIds: string[], errorCount: int} Voir deleteSpecificProductMedia()
+     * @since 2.6.15
+     */
+    private function deleteFailedModuleMedia($dolParentProduct, array $failedIds, $shopifyProductId, array &$knownIds)
+    {
+        $provenIds = $this->keepProvenModuleMedia($failedIds);
+        $unprovenIds = array_values(array_diff($failedIds, $provenIds));
+        $this->reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, $unprovenIds);
+        $knownIds = array_values(array_diff($knownIds, $unprovenIds));
+        return $this->deleteSpecificProductMedia($provenIds, $shopifyProductId);
+    }
+
+    /**
+     * Anciens médias après une création (ou la reprise d'un lot) RÉUSSIE : ceux dont la preuve est faite sont à supprimer ; ceux du registre sans preuve sont seulement REMPLAÇABLES pour
+     * une déclinaison (elle passe à la nouvelle photo, eux restent en ligne) ; les autres sont signalés.
+     *
+     * @param object[]             $existingMedia    Snapshot d'avant l'envoi
+     * @param string[]             $lotIds           Médias du lot courant, jamais candidats
+     * @param array                $provenance       Provenance (modifiée, voir judgeModuleMedia())
+     * @param string[]             $filenames        Noms des fichiers Dolibarr courants
+     * @param int                  $imageCount       Images uniques courantes
+     * @param object               $dolParentProduct Produit parent
+     * @param string               $shopifyProductId Produit Shopify
+     * @param array<string,string> $twins            Voir judgeModuleMedia()
+     * @param array<string,string> $onlineFp         Voir judgeModuleMedia()
+     * @return array{proven: string[], registry: string[]} `registry` : médias du registre sans preuve
+     * @since 2.6.15
+     */
+    private function selectReplacedModuleMedia(array $existingMedia, array $lotIds, array &$provenance, array $filenames, $imageCount, $dolParentProduct, $shopifyProductId, array $twins, array $onlineFp = array())
+    {
+        $candidates = array();
+        foreach ($existingMedia as $media) {
+            if (!in_array($media->id, $lotIds, true) && $this->isModuleMediaCandidate($media, $provenance['ids'], $dolParentProduct, $filenames, (int) $imageCount)) {
+                $candidates[(string) $media->id] = $media;
+            }
+        }
+        $registry = $provenance['ids'];
+        $proven = $this->judgeModuleMedia($candidates, $provenance, $dolParentProduct, $shopifyProductId, $twins, $onlineFp);
+        $unproven = array_diff(array_keys($candidates), $proven);
+        $this->reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, array_values(array_diff($unproven, $registry)));
+        return array('proven' => $proven, 'registry' => array_values(array_intersect($unproven, $registry)));
+    }
+
+    /**
+     * Marque `media_own` réduite à l'utile : identifiants de `ids` que ni `order` ni `order_candidate` ne citent déjà ; `media_doubt` réduit à `ids`. Vide : clé omise (état normal inchangé).
+     *
+     * @param array $payload Charge utile `shopify_media_ids`
+     * @return array
+     * @since 2.6.15
+     */
+    private function compactOwnMediaKey(array $payload)
+    {
+        $bareList = function ($mediaIds) {
+            return array_map(array($this, 'toMediaIdBare'), array_filter($mediaIds, function ($mediaId) {
+                return (is_string($mediaId) || is_int($mediaId)) && (string) $mediaId !== '';
+            }));
+        };
+        $doubt = isset($payload[self::MODULE_MEDIA_DOUBT_KEY]) && is_array($payload[self::MODULE_MEDIA_DOUBT_KEY])
+            ? array_values(array_intersect(array_unique($bareList($payload[self::MODULE_MEDIA_DOUBT_KEY])), $bareList($payload['ids']))) : array();
+        unset($payload[self::MODULE_MEDIA_DOUBT_KEY]);
+        if (!empty($doubt)) {
+            sort($doubt);
+            $payload[self::MODULE_MEDIA_DOUBT_KEY] = $doubt;
+        }
+        if (!isset($payload[self::MODULE_MEDIA_OWN_KEY]) || !is_array($payload[self::MODULE_MEDIA_OWN_KEY])) {
+            unset($payload[self::MODULE_MEDIA_OWN_KEY]);
+            return $payload;
+        }
+        $cited = array();
+        foreach (array(isset($payload['order']) ? $payload['order'] : null, isset($payload['order_candidate']['pairs']) ? $payload['order_candidate']['pairs'] : null) as $pairs) {
+            foreach (is_array($pairs) ? $pairs : array() as $pair) {
+                $cited[] = is_array($pair) && isset($pair['m']) ? $pair['m'] : '';
+            }
+        }
+        $own = array_unique($bareList($payload[self::MODULE_MEDIA_OWN_KEY]));
+        $own = array_values(array_diff(array_intersect($own, $bareList($payload['ids'])), $bareList($cited)));
+        sort($own);
+        if (empty($own)) {
+            unset($payload[self::MODULE_MEDIA_OWN_KEY]);
+        } else {
+            $payload[self::MODULE_MEDIA_OWN_KEY] = $own;
+        }
+        return $payload;
     }
 
     /**
@@ -17429,6 +17867,8 @@ class ImportProducts extends CommonObject
 
         // Report 2.6.9 (A9) : aucun contexte d'un produit précédent ne doit servir à un report de celui-ci.
         $this->imagesReconcileContext = null;
+        $this->provenModuleMedia = array();   // 2.6.15 : une preuve ne vaut que pour CE produit et CE cycle
+        $this->downloadBudgetStartedByOthers = $this->adoptionDownloadSecondsUsed > 0.0;
 
         // Re-review 6 (M1) : profondeur de transaction AVANT notre begin(), pour la rééquilibrer coûte que coûte dans le catch (voir plus bas).
         $transactionDepthBeforeBegin = $this->getDbTransactionDepth();
@@ -17489,7 +17929,7 @@ class ImportProducts extends CommonObject
             // Get Shopify data from the mapping table
             // HIGH (review 3 couches 27/09/2026) : shopify_media_ids (colonne migration
             // 2.6.0d_2.6.0e) lue ici — provenance EXPLICITE des médias créés par le module,
-            // condition (a) de isExistingMediaCreatedByModule(). Peut être NULL sur une ligne
+            // condition (a) de isModuleMediaCandidate(). Peut être NULL sur une ligne
             // pas encore alimentée par cette story ; decodeKnownModuleMediaIds() gère ce cas.
             $sql = $this->buildImagesProductMappingSelectSql();
 
@@ -17517,6 +17957,9 @@ class ImportProducts extends CommonObject
                     $stateRowId = (int) $fallbackMediaState['fk_product'];
                 }
             }
+            // 2.6.15 : R0, provenance prouvée par l'état LU ; le reste du registre est remplaçable, jamais supprimable.
+            $this->provenModuleMedia = array_fill_keys($knownModuleMediaProvenance['own'], 'R0');
+            $this->holdUncitedKnownMedia($knownModuleMediaProvenance);
             $knownModuleMediaIds = $knownModuleMediaProvenance['ids'];
             $knownModuleMediaHash = $knownModuleMediaProvenance['hash'];
             // 2.7.0 : le lot réutilisable (ci-dessous) est écarté quand le renvoi est forcé par l'ordre (correspondance absente ou périmée).
@@ -17647,7 +18090,7 @@ class ImportProducts extends CommonObject
             $this->log("ImportProducts::syncProductAllImages - Total images collected: " . count($allImages), LOG_INFO);
 
             // HIGH (review 3 couches 27/09/2026) : noms de fichiers Dolibarr COURANTS — condition
-            // (c) de isExistingMediaCreatedByModule() (comportement pré-2.5.5 : alt == nom de
+            // (c) de isModuleMediaCandidate() (comportement pré-2.5.5 : alt == nom de
             // fichier). Calculé sur $allImages (parent + variantes), avant dédoublonnage.
             $currentDolibarrFilenames = [];
             foreach ($allImages as $imageEntry) {
@@ -17782,6 +18225,7 @@ class ImportProducts extends CommonObject
                             $this->associateKnownMediaWhileAdoptionDeferred($knownModuleMediaProvenance);
                             return $this->commitImageSyncOrFail($dolParentProduct, "Adoption par contenu reportée (aucun renvoi)");
                         }
+                        $this->flagIndistinguishableTwins($knownModuleMediaProvenance);
                         $provenanceForOrder = $knownModuleMediaProvenance;
                         // Seules les empreintes ADOPTÉES ou écrites (jamais celles dérivées d'un lot candidat) et de médias tous READY servent à dériver l'ordre :
                         // un lot non confirmé ne reçoit jamais de `order` (D3).
@@ -17929,7 +18373,7 @@ class ImportProducts extends CommonObject
             // TRONQUÉE ne consomme ainsi AUCUNE tentative de renvoi (compteurs, créneau du cycle, `resend_attempts`).
             $this->log("📸 Snapshot des médias existants avant envoi (produit " . $shopifyProductId . ")", LOG_DEBUG);
             // 2.6.9 (review 4 couches, LOW) : getProductImages() est CONSERVÉE ici et non remplacée par getProductImagesChecked() : le
-            // snapshot a besoin de champs que la lecture fiable ne rend pas (alt, nom de fichier, URL : isExistingMediaCreatedByModule()).
+            // snapshot a besoin de champs que la lecture fiable ne rend pas (alt, nom de fichier, URL : isModuleMediaCandidate()).
             // Une erreur Shopify rend `[]` : aucun candidat à la suppression, donc rien n'est supprimé (échec sûr, jamais destructif) ;
             // les médias créés ce cycle sont de toute façon recensés par `ids` et supprimés plus tard par la provenance.
             $existingMediaBeforeSync = $this->shopifyApi->getProductImages($shopifyProductId);
@@ -18141,7 +18585,7 @@ class ImportProducts extends CommonObject
                     $this->clearStaleFlightStamps($dolibarrProductId, $knownModuleMediaProvenance, true, false);
                 }
                 if (!empty($bypassFailedIds)) {
-                    $bypassDeletion = $this->deleteSpecificProductMedia($bypassFailedIds, $shopifyProductId);
+                    $bypassDeletion = $this->deleteFailedModuleMedia($dolParentProduct, $bypassFailedIds, $shopifyProductId, $knownModuleMediaIds);
                     $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $bypassDeletion['deletedIds']));
                     $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $bypassDeletion['deletedIds'])));
                     $existingMediaBeforeSync = array_values(array_filter($existingMediaBeforeSync, function ($m) use ($bypassFailedIds) {
@@ -18198,18 +18642,17 @@ class ImportProducts extends CommonObject
                         . " média(s) créé(s) lors d'un cycle précédent sont maintenant CONFIRMÉS READY pour le produit "
                         . $dolParentProduct->ref . " : réutilisés comme lot courant, aucune recréation.", LOG_INFO);
 
-                    $mediaIdsToDeleteNow = [];
-                    $keptMediaIdsNow = [];
-                    foreach ($existingMediaBeforeSync as $existingMedia) {
-                        if (in_array($existingMedia->id, $pendingKnownMediaIds, true)) {
-                            continue; // fait partie du lot réutilisé — jamais candidat à la suppression
-                        }
-                        if ($this->isExistingMediaCreatedByModule($existingMedia, $knownModuleMediaIds, $dolParentProduct, $currentDolibarrFilenames, count($uniqueImages))) {
-                            $mediaIdsToDeleteNow[] = $existingMedia->id;
-                        } else {
-                            $keptMediaIdsNow[] = $existingMedia->id;
-                        }
+                    // 2.6.15 : seuls les médias dont la preuve est faite sont remplacés (ou « remplaçables » pour une variante) ; les autres restent.
+                    $reusedTwins = array();
+                    $reusedOrderPairs = $candidateBatch !== null ? $candidateBatch : array_flip(array_intersect_key($knownModuleMediaProvenance['media_fp'], array_flip($pendingKnownMediaIds)));
+                    foreach ($reusedOrderPairs as $reusedFingerprint => $reusedMediaId) {
+                        $reusedTwins[(string) $reusedFingerprint] = $this->toMediaGid($reusedMediaId);
                     }
+                    $replacedNow = $this->selectReplacedModuleMedia($existingMediaBeforeSync, $pendingKnownMediaIds, $knownModuleMediaProvenance, $currentDolibarrFilenames, count($uniqueImages),
+                        $dolParentProduct, $shopifyProductId, $reusedTwins);
+                    $mediaIdsToDeleteNow = $replacedNow['proven'];
+                    $replaceableNow = array_merge($replacedNow['proven'], $replacedNow['registry']);
+                    $keptMediaIdsNow = array_values(array_diff($existingMediaBeforeIds, $pendingKnownMediaIds, $mediaIdsToDeleteNow));
 
                     // 2.6.9 : `media_fp` du lot réutilisé (restreint aux médias conservés, c'est-à-dire ceux du lot : les médias à supprimer n'en
                     // font jamais partie) rétabli par l'écriture différée (saveKnownModuleMediaIds() réécrit le JSON sans les clés de
@@ -18241,8 +18684,9 @@ class ImportProducts extends CommonObject
                     // Octets Dolibarr libérés AVANT l'adoption (story b) : cette branche retourne plus bas, ils ne servent plus.
                     unset($imageContents);
                     $reuseReconcile = $this->reconcileExistingLotVariantMedia($dolParentProduct, $dolVariants, $shopifyProductId, $dolibarrProductId, $priorityRequeueProductId,
-                        $reusedProvenance, $pendingKnownMediaIds, $allImages, $indexHashes, $allVariantShopifyIds, $mediaIdsToDeleteNow);
-                    $heldNowIds = $this->selectHeldMediaIds($mediaIdsToDeleteNow, $reuseReconcile, $shopifyProductId);
+                        $reusedProvenance, $pendingKnownMediaIds, $allImages, $indexHashes, $allVariantShopifyIds, $replaceableNow);
+                    $heldNowIds = $this->selectHeldMediaIds($replaceableNow, $reuseReconcile, $shopifyProductId);
+                    $this->reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, array_values(array_diff($replacedNow['registry'], $heldNowIds)));
                     if (!empty($heldNowIds)) {
                         $mediaIdsToDeleteNow = array_values(array_diff($mediaIdsToDeleteNow, $heldNowIds));
                         $this->log("ImportProducts::syncProductAllImages - " . count($heldNowIds) . " ancien(s) média(s) GARDÉ(s) (encore liés à une variante dont l'association n'est pas confirmée) pour le produit "
@@ -18270,6 +18714,7 @@ class ImportProducts extends CommonObject
 
                     // 2.6.9 : les anciens médias GARDÉS (encore liés à une variante) restent connus du module jusqu'à leur suppression.
                     $finalKnownIds = array_values(array_diff(array_unique(array_merge($pendingKnownMediaIds, $heldNowIds)), $deletedNowIds));
+                    $finalOwnKeys = array(self::MODULE_MEDIA_OWN_KEY => $knownModuleMediaProvenance['own'], self::MODULE_MEDIA_DOUBT_KEY => $knownModuleMediaProvenance['doubt']);
                     // 2.7.0 (review 4 couches) : lot candidat complet et READY -> promu en `order` (order_applied=false : le cycle suivant
                     // aligne l'ordre par UNE mutation). Sans candidat (ou ensemble différent), `order` reste OMIS comme avant (D3) : jamais
                     // une séquence supposée. Cela casse l'alternance « polling expiré -> lot réutilisé sans order -> renvoi -> polling expiré ».
@@ -18279,7 +18724,7 @@ class ImportProducts extends CommonObject
                         $this->log("ImportProducts::syncProductAllImages - Lot candidat complet et READY adopté pour le produit " . $dolParentProduct->ref . " : correspondance ordonnée promue (" . count($promotedOrder) . " médias), ordre aligné au prochain cycle.", LOG_INFO);
                     }
                     $adoptionToken = $this->newWriteToken(true);
-                    if (!$this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $finalKnownIds, $compositeHash, $promotedOrder, false, null, 0, 0, null, 0, $adoptionToken)) {
+                    if (!$this->saveKnownModuleMediaIds($dolibarrProductId, (int) $this->entity, $finalKnownIds, $compositeHash, $promotedOrder, false, null, 0, 0, null, 0, $adoptionToken, $finalOwnKeys)) {
                         // Portage 2.6.11 (review R1, Edge M1 ; ADAPTE) : écriture refusée (borne de 60 000 o du JSON, ou requête en échec) : l'état précédent est CONSERVÉ (jamais tronqué).
                         // Rien n'a été créé ici (lot réutilisé) : on poursuit, mais le refus est nommé.
                         $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " (fk_product=" . (int) $dolibarrProductId
@@ -18309,7 +18754,7 @@ class ImportProducts extends CommonObject
                     $this->log("ImportProducts::syncProductAllImages - " . count($failedPendingIds)
                         . " média(s) d'un cycle précédent ont échoué (FAILED) pour le produit "
                         . $dolParentProduct->ref . " : suppression puis recréation.", LOG_WARNING);
-                    $failedDeletionResult = $this->deleteSpecificProductMedia($failedPendingIds, $shopifyProductId);
+                    $failedDeletionResult = $this->deleteFailedModuleMedia($dolParentProduct, $failedPendingIds, $shopifyProductId, $knownModuleMediaIds);
                     $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $failedDeletionResult['deletedIds']));
                     $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $failedDeletionResult['deletedIds'])));
                     // Le snapshot pré-cycle contenait ces médias FAILED : les retirer aussi de
@@ -18388,7 +18833,7 @@ class ImportProducts extends CommonObject
                                 . " (" . $decayStatusError->getMessage() . ") : aucun nettoyage de médias FAILED ce cycle.", LOG_WARNING);
                         }
                         if (!empty($decayFailedIds)) {
-                            $decayDeletion = $this->deleteSpecificProductMedia($decayFailedIds, $shopifyProductId);
+                            $decayDeletion = $this->deleteFailedModuleMedia($dolParentProduct, $decayFailedIds, $shopifyProductId, $knownModuleMediaIds);
                             $knownModuleMediaIds = array_values(array_diff($knownModuleMediaIds, $decayDeletion['deletedIds']));
                             $deletedThisCycleIds = array_values(array_unique(array_merge($deletedThisCycleIds, $decayDeletion['deletedIds'])));
                             $existingMediaBeforeSync = array_values(array_filter($existingMediaBeforeSync, function ($m) use ($decayFailedIds) {
@@ -18436,6 +18881,7 @@ class ImportProducts extends CommonObject
                     }
                 }
             }
+            $this->flagIndistinguishableTwins($knownModuleMediaProvenance);
             $knownHashToMedia = $forcedFullResend ? array() : $this->collectKnownHashMedia($knownModuleMediaProvenance, $existingMediaBeforeSync, array_values(array_unique($individualHashes)));
             // R1 (Blind LOW, re-review) : un média connu mais PAS ENCORE READY n'est pas « inconnu » : le produit est reporté (lot en vol, borne de 24 h de
             // 2.7.0), jamais renvoyé. « Connu » = empreinte `media_fp` OU, quand l'adoption vient de constater des médias pas READY, un id du module du snapshot
@@ -18467,6 +18913,48 @@ class ImportProducts extends CommonObject
                 }
                 if ($knownInFlight && $this->classifyInFlightMedia($dolibarrProductId, $knownModuleMediaProvenance, $dolParentProduct, true) === 'wait') {
                     return $this->deferInFlightAndCommit($dolParentProduct, $priorityRequeueProductId, "Un média déjà connu pour une image voulue n'est pas encore READY");
+                }
+            }
+            // 2.6.15 : ne pas RECRÉER une photo déjà en ligne à l'octet près. Le média non prouvé est utilisé tel quel (ordre, déclinaisons), en doute : jamais supprimé. Sauf s'il porte le
+            // texte numéroté du module : la photo est alors renvoyée et lui retiré (preuve R1), ce qui laisse un lot entièrement prouvé.
+            $identicalOnlineMedia = array();
+            if (!$deferAdoption && !$resendThisProduct) {
+                $contentsToSend = array_map(function ($imageContent) {
+                    return $imageContent['content'];
+                }, array_diff_key($imageContents, $knownHashToMedia));
+                $identicalOnlineMedia = $this->readIdenticalOnlineMedia($shopifyProductId, $existingMediaBeforeSync,
+                    array_merge($knownModuleMediaProvenance['own'], array_values($knownHashToMedia), isset($knownModuleMediaProvenance['adoption_done']) ? $knownModuleMediaIds : array()), $contentsToSend);
+                if ($identicalOnlineMedia === null) {
+                    $this->setImagePriorityRequeue($priorityRequeueProductId, (int) $this->entity, true);
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : une photo en ligne est peut-être déjà celle à envoyer, budget de téléchargement du cycle épuisé :"
+                        . " aucune création, produit REPORTÉ en priorité au prochain cycle.", LOG_INFO);
+                    return $this->commitImageSyncOrFail($dolParentProduct, "Report : photos en ligne pas encore comparées");
+                }
+                $resentFp = array();
+                foreach (array(true, false) as $numberedFirst) {
+                    foreach ($existingMediaBeforeSync as $onlineMedia) {
+                        if (!isset($identicalOnlineMedia[$onlineMedia->id]) || $this->hasNumberedModuleAlt($onlineMedia, $dolParentProduct) !== $numberedFirst) {
+                            continue;
+                        }
+                        $onlineFp = $identicalOnlineMedia[$onlineMedia->id];
+                        if ($numberedFirst) {
+                            $resentFp[$onlineFp] = true;
+                        } elseif (!isset($resentFp[$onlineFp]) && !isset($knownHashToMedia[$onlineFp])) {
+                            $knownHashToMedia[$onlineFp] = (string) $onlineMedia->id;
+                        }
+                    }
+                }
+                $reusedMedia = array_values(array_intersect($knownHashToMedia, array_keys($identicalOnlineMedia)));
+                if (!empty($reusedMedia)) {
+                    // Registre d'avant la 2.6.11 (aucune preuve pour aucun média) : même règle que l'adoption par contenu, `order` fera foi ; sinon, en doute.
+                    $this->addDoubt($knownModuleMediaProvenance, empty($knownModuleMediaProvenance['own']) ? array_diff($reusedMedia, $knownModuleMediaIds) : $reusedMedia);
+                    $knownModuleMediaProvenance['ids'] = $knownModuleMediaIds = array_values(array_unique(array_merge($knownModuleMediaIds, $reusedMedia)));
+                    $knownModuleMediaProvenance['media_fp'] = array_intersect_key($identicalOnlineMedia, array_flip($knownModuleMediaIds)) + $knownModuleMediaProvenance['media_fp'];
+                    $this->flagIndistinguishableTwins($knownModuleMediaProvenance);
+                    $knownModuleMediaProvenance['pending_delete'] = array_values(array_diff($knownModuleMediaProvenance['pending_delete'], $reusedMedia));
+                    $knownModuleMediaProvenance['uncited'] = array_values(array_diff($knownModuleMediaProvenance['uncited'], $reusedMedia));
+                    $this->log("ImportProducts::syncProductAllImages - produit " . $dolParentProduct->ref . " : " . count($reusedMedia)
+                        . " photo(s) déjà en ligne à l'identique, utilisée(s) sans nouvel envoi et jamais supprimée(s) par le module : " . implode(', ', $reusedMedia), LOG_INFO);
                 }
             }
             $uploadIndexes = array();
@@ -18503,9 +18991,20 @@ class ImportProducts extends CommonObject
                 // différée sous `hold`) ; ils restent connus (`ids`) mais ne sont pas « retirés » une seconde fois par ce chemin.
                 $pendingModuleMedia = array_values(array_intersect($knownModuleMediaProvenance['pending_delete'], $knownModuleMediaIds, $existingMediaBeforeIds));
                 $removedModuleMedia = array_values(array_diff(array_intersect($knownModuleMediaIds, $existingMediaBeforeIds), array_values($knownHashToMedia), $pendingModuleMedia));
-                $others = array_values(array_diff($existingMediaBeforeIds, $knownModuleMediaIds));
+                if ($dedupFailedCount === 0) {
+                    // 2.6.15 : « image retirée » exige elle aussi la preuve. Sans elle, un média du registre passe en attente : la réconciliation en détache les déclinaisons, puis il quitte
+                    // le registre, gardé en ligne et signalé.
+                    $removedSnapshot = array_column($existingMediaBeforeSync, null, 'id');
+                    $removedCandidates = array_merge($removedModuleMedia, $knownModuleMediaProvenance['uncited']);
+                    $removedModuleMedia = $this->judgeModuleMedia(array_intersect_key($removedSnapshot, array_flip($removedCandidates)), $knownModuleMediaProvenance, $dolParentProduct, $shopifyProductId, $knownHashToMedia);
+                    $pendingModuleMedia = array_values(array_unique(array_merge(array_diff($pendingModuleMedia, $removedModuleMedia), array_diff($removedCandidates, $removedModuleMedia))));
+                    $knownModuleMediaProvenance['pending_delete'] = $pendingModuleMedia;
+                }
+                // 2.6.15 : un ancien média gardé faute de preuve passe APRÈS les photos voulues (il ne reste pas photo principale).
+                $others = array_values(array_diff($existingMediaBeforeIds, array_values($knownHashToMedia), $removedModuleMedia));
                 $canonicalKnown = $this->buildCanonicalMediaOrder(array_values($individualHashes), $knownHashToMedia, $others);
                 $knownOnlyProvenance = $knownModuleMediaProvenance;
+                $knownOnlyProvenance['force_resend'] = false;   // renvoi forcé sans rien à renvoyer (photos déjà en ligne à l'identique) : accompli
                 $knownOnlyProvenance['ids'] = array_values(array_unique(array_merge(array_values($knownHashToMedia), $removedModuleMedia, $pendingModuleMedia)));
                 // Re-review R1 (Edge N5) : une image Dolibarr illisible CE cycle : le hash écrit dans le JSON reste celui d'avant (jamais le hash d'un contenu
                 // incomplet, qui ferait conclure « inchangé » alors qu'une image manque).
@@ -18749,6 +19248,8 @@ class ImportProducts extends CommonObject
                         'mediaIds' => array_merge($knownModuleMediaIds, $createdBatchIds),
                         // Re-review 7 : ids créés / supprimés chez Shopify CE cycle, portés explicitement ; l'écriture les FUSIONNE avec la ligne en base.
                         'createdIds' => $createdBatchIds,
+                        'ownIds' => array_merge($knownModuleMediaProvenance['own'], $createdBatchIds),   // 2.6.15 : provenance prouvée, distincte des ids seulement connus
+                        'doubtIds' => $knownModuleMediaProvenance['doubt'],
                         'deletedIds' => $deletedThisCycleIds,
                         'creationAttemptsBefore' => $creationAttemptsBefore,
                         'creationAttemptsTotalBefore' => $creationAttemptsTotalBefore,
@@ -18982,21 +19483,21 @@ class ImportProducts extends CommonObject
                     // HIGH (review 3 couches 27/09/2026) : la sélection ne repose PLUS sur la
                     // POSITION/le COMPTE (un array_slice sur l'ordre de POSITION pouvait supprimer
                     // une photo ajoutée à la main et promue en tête) mais sur la PROVENANCE — voir
-                    // isExistingMediaCreatedByModule(). Un média Shopify non reconnu comme posé par
+                    // isModuleMediaCandidate(). Un média Shopify non reconnu comme posé par
                     // le module est un SURPLUS : il n'est JAMAIS supprimé par défaut ici (AC5),
                     // quel qu'en soit le nombre. Seule l'action explicite « forcer le renvoi
                     // complet » (2.5.5) invalide le hash et redéclenche ce même chemin.
+                    //
+                    // 2.6.15 : le texte alternatif et le registre ne désignent plus que des CANDIDATS ; seul un média dont la preuve est faite (judgeModuleMedia()) est
+                    // remplacé. Jugé AVANT la réconciliation des variantes (un média du registre sans preuve est « remplaçable », jamais supprimable) et avant l'écriture de la nouvelle empreinte.
                     if ($creationFullySuccessful) {
-                        $mediaIdsToDelete = [];
-                        $keptMediaIds = [];
-                        foreach ($existingMediaBeforeSync as $existingMedia) {
-                            if ($this->isExistingMediaCreatedByModule($existingMedia, $knownModuleMediaIds, $dolParentProduct, $currentDolibarrFilenames, count($uniqueImages))) {
-                                $mediaIdsToDelete[] = $existingMedia->id;
-                            } else {
-                                $keptMediaIds[] = $existingMedia->id;
-                            }
-                        }
+                        $replacedMedia = $this->selectReplacedModuleMedia($existingMediaBeforeSync, array_values($knownHashToMedia), $knownModuleMediaProvenance, $currentDolibarrFilenames,
+                            count($uniqueImages), $dolParentProduct, $shopifyProductId, array_map(array($this, 'toMediaGid'), $createdHashToMediaId), $identicalOnlineMedia);
+                        $mediaIdsToDelete = $replacedMedia['proven'];
+                        $keptMediaIds = array_values(array_diff($existingMediaBeforeIds, $mediaIdsToDelete));
+                        $knownModuleMediaIds = array_values(array_intersect($knownModuleMediaProvenance['ids'], array_merge($knownModuleMediaProvenance['own'], array_values($knownHashToMedia))));
                     } else {
+                        $replacedMedia = array('proven' => array(), 'registry' => array());
                         $mediaIdsToDelete = [];
                         $keptMediaIds = $existingMediaBeforeIds;
                     }
@@ -19043,7 +19544,7 @@ class ImportProducts extends CommonObject
                         null,
                         null,
                         $knownModuleMediaIds,
-                        $creationFullySuccessful ? $mediaIdsToDelete : array(),
+                        array_merge($mediaIdsToDelete, $replacedMedia['registry']),
                         true,
                         !$creationFullySuccessful,
                         // 2.7.0 (A3) : le média voulu d'une empreinte est celui que CE cycle vient de créer pour elle (jamais la position).
@@ -19057,7 +19558,8 @@ class ImportProducts extends CommonObject
                     // encore lié à une variante dont la nouvelle association n'est PAS confirmée (échec, report, plafond 10 produits / 50
                     // variantes, lecture impossible) n'est pas supprimé. Il est gardé comme média connu du module (`ids`) et listé dans
                     // `media_pending_delete` ; sa suppression est retentée au cycle où l'association est confirmée.
-                    $heldMediaIds = $creationFullySuccessful ? $this->selectHeldMediaIds($mediaIdsToDelete, $creationReconcile, $shopifyProductId) : array();
+                    $heldMediaIds = $creationFullySuccessful ? $this->selectHeldMediaIds(array_merge($mediaIdsToDelete, $replacedMedia['registry']), $creationReconcile, $shopifyProductId) : array();
+                    $this->reportUnprovenKeptMedia($dolParentProduct, $shopifyProductId, array_values(array_diff($replacedMedia['registry'], $heldMediaIds)));
                     if (!empty($heldMediaIds)) {
                         $mediaIdsToDelete = array_values(array_diff($mediaIdsToDelete, $heldMediaIds));
                         $this->log("ImportProducts::syncProductAllImages - " . count($heldMediaIds) . " ancien(s) média(s) GARDÉ(s) (encore liés à une variante dont l'association n'est pas confirmée) pour le produit "
@@ -19120,6 +19622,10 @@ class ImportProducts extends CommonObject
                                 . $dolParentProduct->ref, LOG_INFO);
                         }
                     }
+
+                    // 2.6.15 : provenance prouvée, écrite avec les ids.
+                    $deferCarryKeys = array_diff_key($deferCarryKeys, array(self::MODULE_MEDIA_OWN_KEY => 1, self::MODULE_MEDIA_DOUBT_KEY => 1))
+                        + array(self::MODULE_MEDIA_OWN_KEY => array_merge($knownModuleMediaProvenance['own'], $allMediaIds), self::MODULE_MEDIA_DOUBT_KEY => $knownModuleMediaProvenance['doubt']);
 
                     // HIGH : persistance INCONDITIONNELLE (succès complet, partiel, ou échec de
                     // création) — tout média que le module vient de créer doit être reconnu comme
@@ -19294,6 +19800,17 @@ class ImportProducts extends CommonObject
     {
         if (empty($mediaIds)) {
             return array('success' => true, 'deletedIds' => [], 'errorCount' => 0);
+        }
+
+        // 2.6.15 : DERNIER VERROU. Aucun média ne part chez Shopify sans preuve établie ce cycle pour ce produit, quel que soit l'appelant.
+        $unprovenIds = array_values(array_diff($mediaIds, $this->keepProvenModuleMedia($mediaIds)));
+        if (!empty($unprovenIds)) {
+            $this->log("ImportProducts::deleteSpecificProductMedia - produit Shopify " . $shopifyProductId . " : suppression REFUSÉE pour " . count($unprovenIds)
+                . " média(s) sans preuve de création par le module (" . implode(', ', array_slice($unprovenIds, 0, 20)) . ") : gardé(s)", LOG_WARNING);
+            $mediaIds = array_values(array_diff($mediaIds, $unprovenIds));
+            if (empty($mediaIds)) {
+                return array('success' => false, 'deletedIds' => [], 'errorCount' => count($unprovenIds));
+            }
         }
 
         // Story variante-image-restauration-echouee-sans-image (P7) : RELECTURE juste avant la suppression (une seule, avant le premier lot) : un candidat encore lié
