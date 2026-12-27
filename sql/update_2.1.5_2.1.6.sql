@@ -409,8 +409,26 @@ DELETE FROM llx_cronjob WHERE classesname LIKE '%/shopifyintegration/%';
 
 -- Suppression des CRONs doli2shop existants pour permettre la recréation propre
 -- (Dolibarr les recréera lors de l'activation du module)
-DELETE FROM llx_cronjob WHERE module_name = 'doli2shop';
-DELETE FROM llx_cronjob WHERE module_name = 'Doli2Shop';
+-- 2.6.15 : le coeur rejoue ce fichier a CHAQUE activation, dans toutes les entites : la suppression n'a lieu que si la migration
+-- 2.1.6 n'est tracee comme reussie pour AUCUNE entite (elle traite toutes les entites d'un coup). Une instruction par ligne :
+-- run_sql() du coeur envoie une requete par fin de ligne.
+SET @d2s_done := 1;
+SET @d2s_hist := (SELECT COUNT(*) FROM information_schema.COLUMNS
+                  WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'llx_doli2shop_migrations'
+                  AND COLUMN_NAME IN ('migration_version', 'success'));
+SET @sqlstmt := IF(@d2s_hist = 2,
+    'SELECT COUNT(*) INTO @d2s_done FROM llx_doli2shop_migrations WHERE success = 1 AND migration_version IN (''2.1.6'', ''2.1.5_2.1.6'')',
+    'SELECT 0 INTO @d2s_done');
+PREPARE stmt FROM @sqlstmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SET @sqlstmt := IF(@d2s_done = 0,
+    'DELETE FROM llx_cronjob WHERE module_name IN (''doli2shop'', ''Doli2Shop'')',
+    'SELECT "Taches du module conservees : migration 2.1.6 deja appliquee"');
+PREPARE stmt FROM @sqlstmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
 
 
 -- ============================================================================
@@ -437,8 +455,10 @@ EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 
 -- Enregistrer cette migration
+-- 2.6.15 : FROM DUAL obligatoire, MariaDB 10.3 refuse un WHERE sans FROM ; sans ce marqueur, la partie 5 rejouee supprime les taches.
 INSERT INTO llx_doli2shop_migrations (migration_version, migration_file, applied_date, success, entity)
 SELECT '2.1.6', 'update_2.1.5_2.1.6.sql', NOW(), 1, 1
+FROM DUAL
 WHERE NOT EXISTS (
     SELECT 1 FROM llx_doli2shop_migrations
     WHERE migration_version = '2.1.6' AND entity = 1

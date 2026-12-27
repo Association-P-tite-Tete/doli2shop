@@ -146,25 +146,27 @@ class modDoli2Shop extends DolibarrModules
         $this->boxes = array();
         
         // Constants
+        // 2.6.15 : 7e valeur a 0 (deleteonunactive) pour TOUTES : init() appelle remove(), donc une constante a 1 perdait le reglage du
+        // client a chaque reactivation et a chaque mise a jour. insert_const() du coeur ne cree que les constantes absentes.
         $this->const = array(
             // v2.2.0: Traitement immédiat des webhooks activé par défaut (temps réel)
             // Le CRON sert de filet de sécurité pour les events non traités
-            array('SHOPIFY_WEBHOOK_IMMEDIATE_PROCESS', 'chaine', '1', 'Process webhooks immediately upon reception', 0, 'current', 1),
+            array('SHOPIFY_WEBHOOK_IMMEDIATE_PROCESS', 'chaine', '1', 'Process webhooks immediately upon reception', 0, 'current', 0),
             // v2.3.0: Politique de retry webhook configurable (Story 36.2 / 36.3)
-            array('DOLI2SHOP_WEBHOOK_MAX_TRIES', 'chaine', '5', 'Max webhook retry attempts before dead_letter', 0, 'current', 1),
-            array('DOLI2SHOP_WEBHOOK_STUCK_TIMEOUT_MIN', 'chaine', '15', 'Minutes before stuck processing events are reset to pending', 0, 'current', 1),
+            array('DOLI2SHOP_WEBHOOK_MAX_TRIES', 'chaine', '5', 'Max webhook retry attempts before dead_letter', 0, 'current', 0),
+            array('DOLI2SHOP_WEBHOOK_STUCK_TIMEOUT_MIN', 'chaine', '15', 'Minutes before stuck processing events are reset to pending', 0, 'current', 0),
             // v2.2.1: Système d'alertes proactif (Story 30.1)
-            array('DOLI2SHOP_ALERT_ENABLED', 'chaine', '0', 'Enable proactive alert emails on critical errors', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_EMAIL', 'chaine', '', 'Email address for alert notifications', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_THRESHOLD', 'chaine', '3', 'Number of consecutive errors before sending alert', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_TYPES', 'chaine', 'webhook,health', 'Comma-separated list of active alert types', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_COOLDOWN', 'chaine', '60', 'Minimum minutes between alert emails (throttling)', 0, 'current', 1),
-            // v2.2.1: Timestamps dernière alerte par type — créés dynamiquement par sendAlert(), déclarés ici pour cleanup uninstall
-            array('DOLI2SHOP_ALERT_LAST_SENT_WEBHOOK', 'chaine', '0', 'Last webhook alert sent timestamp', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_LAST_SENT_HEALTH', 'chaine', '0', 'Last health alert sent timestamp', 0, 'current', 1),
-            array('DOLI2SHOP_ALERT_LAST_SENT_SYNC', 'chaine', '0', 'Last sync alert sent timestamp', 0, 'current', 1),
+            array('DOLI2SHOP_ALERT_ENABLED', 'chaine', '0', 'Enable proactive alert emails on critical errors', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_EMAIL', 'chaine', '', 'Email address for alert notifications', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_THRESHOLD', 'chaine', '3', 'Number of consecutive errors before sending alert', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_TYPES', 'chaine', 'webhook,health', 'Comma-separated list of active alert types', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_COOLDOWN', 'chaine', '60', 'Minimum minutes between alert emails (throttling)', 0, 'current', 0),
+            // v2.2.1: Timestamps dernière alerte par type — écrits par sendAlert()
+            array('DOLI2SHOP_ALERT_LAST_SENT_WEBHOOK', 'chaine', '0', 'Last webhook alert sent timestamp', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_LAST_SENT_HEALTH', 'chaine', '0', 'Last health alert sent timestamp', 0, 'current', 0),
+            array('DOLI2SHOP_ALERT_LAST_SENT_SYNC', 'chaine', '0', 'Last sync alert sent timestamp', 0, 'current', 0),
             // v2.3.0 Story 40.1: Flag activation persistance FulfillmentEvents (défaut=0, opt-in)
-            array('DOLI2SHOP_FETCH_FULFILLMENT_EVENTS', 'chaine', '0', 'Persist Shopify FulfillmentEvents tracking history (Story 40.1)', 0, 'current', 1),
+            array('DOLI2SHOP_FETCH_FULFILLMENT_EVENTS', 'chaine', '0', 'Persist Shopify FulfillmentEvents tracking history (Story 40.1)', 0, 'current', 0),
         );
 
         // Cronjobs - Standard Dolibarr CRON definition
@@ -391,8 +393,20 @@ class modDoli2Shop extends DolibarrModules
 
 		$sql = array();
 
+		// 2.6.15 : tâches planifiées déjà en place dans l'entité (fréquence, état, priorité et libellé appartiennent au client). Lues APRÈS
+		// _load_tables() : la reprise d'une version antérieure à la 2.1.6 y supprime les anciennes tâches. Le cœur ne reconnaît une
+		// tâche qu'à son libellé : celles que le client a renommées sont retirées de la liste à créer (sinon doublon).
+		$existingCronKeys = $this->readExistingCronKeys((int) $conf->entity);
+		$declaredCronjobs = $this->cronjobs;
+		if (!empty($existingCronKeys)) {
+			$this->cronjobs = array_filter($declaredCronjobs, function ($cron) use ($existingCronKeys) {
+				return !in_array($cron['objectname'] . '::' . $cron['method'], $existingCronKeys, true);
+			});
+		}
+
 		// Exécuter l'installation standard avec les scripts SQL
 		$result = $this->_init($sql, $options);
+		$this->cronjobs = $declaredCronjobs;
 
 		// Si l'installation a réussi, exécuter la migration de configuration
 		if ($result > 0) {
@@ -1038,8 +1052,12 @@ class modDoli2Shop extends DolibarrModules
 			// v2.1.6: Nettoyage de l'ancien dossier shopifyintegration (migration de nom)
 			$this->cleanupOldModuleFolder($langs);
 
-			// v2.1.6: Restaurer le status des CRONs selon les constantes mémorisées
-			$this->restoreCronStatuses($conf->entity);
+			// 2.6.15 : aligner l'export et l'import produits qui viennent d'être créés, jamais une tâche déjà présente (la réactivation
+			// relancerait un export ou un import mis en pause). Lecture en échec (null) : rien.
+			if ($existingCronKeys !== null) {
+				$this->restoreCronStatuses($conf->entity, $existingCronKeys);
+			}
+			$this->unlockStuckCrons((int) $conf->entity);
 
 			// v2.2.1: Nettoyage CRONs orphelins et création CRONs manquants
 			// Fix bug d'un client : l'upgrade v2.1.x→v2.2.0 laisse des CRONs
@@ -1131,12 +1149,45 @@ class modDoli2Shop extends DolibarrModules
 	}
 
 	/**
-	 * Restaure le status des CRONs selon les constantes mémorisées
-	 * v2.1.6 - Permet de conserver l'état des CRONs lors réactivation module
+	 * Tâches planifiées du module présentes dans l'entité, quel que soit leur libellé ou leur état.
 	 *
-	 * @param int $entity Entité Dolibarr
-	 * @return void
+	 * @param  int $entity Entité
+	 * @return string[]|null Clés `objectname::methodename` ; tableau vide : aucune tâche ; null : lecture impossible
+	 * @since  2.6.15
 	 */
+	private function readExistingCronKeys($entity)
+	{
+		$sql = "SELECT objectname, methodename FROM " . MAIN_DB_PREFIX . "cronjob";
+		$sql .= " WHERE module_name = 'doli2shop' AND entity = " . ((int) $entity);
+		$resql = $this->db->query($sql);
+		if (!$resql) {
+			dol_syslog("Doli2Shop: tâches planifiées illisibles (entité " . ((int) $entity) . "), état non aligné : " . $this->db->lasterror(), LOG_WARNING);
+			return null;
+		}
+		$keys = array();
+		while ($obj = $this->db->fetch_object($resql)) {
+			$keys[] = $obj->objectname . '::' . $obj->methodename;
+		}
+		return $keys;
+	}
+
+	/**
+	 * Débloque les tâches du module restées « en cours » après un arrêt brutal : le cœur ne lance que celles à `processing = 0`.
+	 * La réactivation le faisait en supprimant puis recréant les tâches (avant la 2.6.15).
+	 *
+	 * @param  int $entity Entité
+	 * @return void
+	 * @since  2.6.15
+	 */
+	private function unlockStuckCrons($entity)
+	{
+		$sql = "UPDATE " . MAIN_DB_PREFIX . "cronjob SET processing = 0";
+		$sql .= " WHERE module_name = 'doli2shop' AND entity = " . ((int) $entity) . " AND processing <> 0";
+		if (!$this->db->query($sql)) {
+			dol_syslog("Doli2Shop: tâches planifiées bloquées non débloquées (entité " . ((int) $entity) . ") : " . $this->db->lasterror(), LOG_WARNING);
+		}
+	}
+
 	/**
 	 * v2.2.1: Nettoyage CRONs orphelins lors de l'upgrade
 	 *
@@ -1167,20 +1218,29 @@ class modDoli2Shop extends DolibarrModules
 	}
 
 	/**
-	 * Aligne les CRONs produits sur l'état attendu à l'activation du module (alignement COMPLET : les CRONs
-	 * viennent d'être recréés, il n'y a pas de pause à préserver).
+	 * Aligne les CRONs produits sur l'état attendu à la création des tâches. Aucune tâche avant l'activation : alignement COMPLET.
+	 * Sinon (2.6.15), seul l'export ou l'import absent avant l'activation, donc tout juste recréé, est aligné ; l'autre n'est pas touché.
 	 *
 	 * 2.6.3 : même point unique que l'onglet Produits et l'écran Options de synchronisation
 	 * (lib/doli2shop.lib.php) — état attendu = union des sens des boutiques que le CRON traitera, CRONs retrouvés
 	 * par `objectname` (jamais par libellé), toutes les lignes d'un même objet, statut archivé jamais touché.
 	 * Appelée APRÈS ensureDefaultStore() (les boutiques existent). Le changement d'état est dit à l'utilisateur.
 	 *
-	 * @param  int $entity Entité
+	 * @param  int      $entity           Entité
+	 * @param  string[] $existingCronKeys Clés `objectname::methodename` des tâches présentes avant l'activation (readExistingCronKeys())
 	 * @return void
 	 */
-	private function restoreCronStatuses($entity)
+	private function restoreCronStatuses($entity, $existingCronKeys = array())
 	{
 		global $langs;
+
+		$existingObjects = array_map(function ($key) {
+			return explode('::', $key)[0];
+		}, $existingCronKeys);
+		$recreated = array_keys(array_diff(array('export' => 'ImportProductsCron', 'import' => 'ShopifyProductImportCron'), $existingObjects));
+		if (empty($recreated)) {
+			return;
+		}
 
 		try {
 			// v2.2.0: CRON OrdersImport supprimé — plus de restauration nécessaire
@@ -1191,9 +1251,19 @@ class modDoli2Shop extends DolibarrModules
 				dol_syslog("Doli2Shop: CRONs produits non restaurés (boutiques illisibles)", LOG_WARNING);
 				return;
 			}
-			$result = doli2shopApplyProductCrons($this->db, (int) $entity, null, $expected, 0, true);
-			if (empty($result['failed']) && empty($result['notFound'])) {
-				doli2shopProductCronsStoreExpected($this->db, (int) $entity, $expected); // état « avant » des prochains événements (alignement complet seulement)
+			if (empty($existingCronKeys)) {
+				$result = doli2shopApplyProductCrons($this->db, (int) $entity, null, $expected, 0, true);
+				if (empty($result['failed']) && empty($result['notFound'])) {
+					doli2shopProductCronsStoreExpected($this->db, (int) $entity, $expected); // état « avant » des prochains événements (alignement complet seulement)
+				}
+			} else {
+				// L'état « avant » n'est présenté comme différent que pour la tâche recréée : elle seule est traitée.
+				$before = $expected;
+				foreach ($recreated as $role) {
+					$before[$role] = !$expected[$role];
+				}
+				$result = doli2shopApplyProductCrons($this->db, (int) $entity, $before, $expected);
+				$result['differs'] = array(); // une tâche déjà présente appartient au client : ni modifiée, ni signalée
 			}
 			if (is_object($langs)) {
 				doli2shopEmitProductCronMessages($langs, $result);

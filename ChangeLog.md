@@ -23,7 +23,7 @@
 
 ## 2.6.15 — 22 décembre 2026 (date à ajuster à la publication) : CHAQUE DÉCLINAISON A SON PRIX, 0,00 N'EST PLUS ENVOYÉ VERS UN PRODUIT DÉJÀ EN LIGNE, LE STOCK N'EST PLUS DÉCOMPTÉ DEUX FOIS (DOLIBARR 20 À 24)
 
-> **Mise à jour depuis la 2.6.14 : remplacez les fichiers du module, rien d'autre.** Aucune migration, aucun nouvel écran. Depuis une version antérieure à la 2.6.14, désactivez puis réactivez aussi le module dans chaque entité. **Après la mise à jour, vérifiez les prix de vos déclinaisons et de vos articles à 0** : un prix déjà remplacé n'est corrigé qu'à la prochaine mise à jour de son produit venue de Shopify, avec l'import des prix actif.
+> **Mise à jour depuis la 2.6.14 : remplacez les fichiers du module, rien d'autre.** Aucune migration, aucun nouvel écran. Depuis une version antérieure à la 2.6.14, remplacez D'ABORD les fichiers, puis désactivez et réactivez le module dans chaque entité (dans cet ordre, vos réglages sont gardés). **Après la mise à jour, vérifiez les prix de vos déclinaisons et de vos articles à 0** : un prix déjà remplacé n'est corrigé qu'à la prochaine mise à jour de son produit venue de Shopify, avec l'import des prix actif.
 
 **Ce qui change pour vous :**
 1. Import des prix actif (c'est le cas par défaut) : chaque déclinaison prend le prix de SA variante Shopify, et un prix saisi dans Dolibarr est remplacé. Si vous fixez vos prix dans Dolibarr, lisez « Pour garder vos prix Dolibarr » avant d'installer.
@@ -33,6 +33,7 @@
 5. Une facture créée depuis une commande Shopify a toutes ses lignes, ou n'est pas créée : plus de facture incomplète validée puis payée.
 6. Collections : l'import ne s'interrompt plus sur une catégorie renommée, et garde le nom donné dans Dolibarr (une exception possible au premier import, voir plus bas).
 7. Photos ajoutées à la main dans Shopify : le module ne les supprime plus. En contrepartie, une ancienne photo du module peut rester en double, à supprimer vous-même dans Shopify.
+8. Désactiver puis réactiver le module garde vos réglages et vos tâches planifiées, et une première installation a tout de suite ses 12 tâches.
 
 ### Corrigé
 
@@ -93,6 +94,13 @@
   - **Limite** : si vous revenez à la 2.6.14, elle peut de nouveau supprimer vos photos.
 - **Libellés affichés avec leurs codes HTML** (« Bo&amp;icirc;te de r&amp;eacute;ception » au lieu de « Boîte de réception ») : noms des canaux de vente et message sur le sens de synchronisation de l'onglet Produits, boutons et titres des fenêtres de confirmation, états de livraison sur la fiche commande. Seul l'affichage était en cause.
 - **Onglet Produits : « Tout sélectionner », « Tout désélectionner » et l'activation des champs liés ne faisaient rien** (erreur dans le script de la page). Ils fonctionnent. « Tout sélectionner » ne coche ni les prix ni la vente en rupture de stock, à choisir vous-même. Cocher ou décocher les collections puis enregistrer ne vide plus la liste des canaux de vente, et décocher les prix garde le niveau de prix choisi.
+- **Réactiver le module ne change plus vos réglages ni vos tâches planifiées.** Désactiver le module effaçait les réglages d'alerte (activation, adresse, seuil, types, délai), de traitement des notifications Shopify et de suivi des livraisons, remis à leur valeur par défaut à la réactivation. Réactiver supprimait puis recréait les tâches planifiées du module : pauses, fréquences et dates étaient perdues, et les autres entités se retrouvaient sans aucune tâche. Tout est maintenant gardé, dans toutes les entités.
+  - **Première installation : les 12 tâches planifiées sont là dès la première activation**, y compris avec MariaDB 10.3. Il fallait jusqu'ici activer le module deux fois.
+  - **Tâche supprimée** : elle revient à la réactivation, comme avant, sans toucher aux autres. L'export et l'import des produits reviennent actifs ou arrêtés selon votre sens de synchronisation des produits, et Dolibarr l'affiche quand une tâche est relancée. Pour arrêter une tâche, désactivez-la au lieu de la supprimer.
+  - **Tâche restée « en cours » après un arrêt brutal du serveur** : réactiver le module la débloque toujours, dans l'entité où vous le réactivez. Faites-le quand aucune tâche du module ne tourne.
+  - **Limite : ce qui est déjà perdu n'est pas retrouvé.** Contrôlez une fois ces réglages et l'état de vos tâches (Accueil > Outils d'administration > Travaux planifiés). Une entité restée sans tâche les retrouve quand vous y réactivez le module.
+  - **Désactiver le module AVANT de remplacer les fichiers efface ces réglages une dernière fois**, car c'est encore l'ancienne version qui s'exécute.
+  - Le module désactivé laisse ces réglages en base, comme ses autres réglages ; aucune de ses tâches ne s'exécute.
 
 ## 2.6.14 — 18 décembre 2026 : LES COMMANDES SHOPIFY PORTANT UN TAG D'EXCLUSION NE SONT PLUS IMPORTÉES
 
